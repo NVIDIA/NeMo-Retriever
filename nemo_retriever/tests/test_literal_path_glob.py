@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-25, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -10,15 +10,15 @@ from nemo_retriever.ingest.service import expand_service_file_patterns
 
 
 def test_service_keeps_existing_file_with_glob_chars_in_name(tmp_path: Path) -> None:
-    f = tmp_path / "Invoice [2024].pdf"
-    f.write_bytes(b"%PDF-1.4")
-    assert expand_service_file_patterns([str(f)]) == [str(f)]
+    file_path = tmp_path / "Invoice [2024].pdf"
+    file_path.write_bytes(b"%PDF-1.4")
+    assert expand_service_file_patterns([str(file_path)]) == [str(file_path)]
 
 
 def test_input_patterns_keep_existing_file_with_glob_chars_in_name(tmp_path: Path) -> None:
-    f = tmp_path / "Invoice [2024].pdf"
-    f.write_bytes(b"%PDF-1.4")
-    assert expand_input_file_patterns([str(f)]) == [str(f)]
+    file_path = tmp_path / "Invoice [2024].pdf"
+    file_path.write_bytes(b"%PDF-1.4")
+    assert expand_input_file_patterns([str(file_path)]) == [str(file_path)]
 
 
 def test_directory_with_bracketed_and_plain_names_is_not_collapsed(tmp_path: Path) -> None:
