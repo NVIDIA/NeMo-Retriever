@@ -915,6 +915,11 @@ DataFrames. Token limits and other numeric configuration remain visible.
 Review prompts, paths, and other application-specific settings before sharing
 a report.
 
+Missing fields and unsupported runtime objects produce unavailable-value
+descriptors. Unexpected configuration inspection errors propagate from
+`get_config()` or `ingest()` with their traceback. Preserve the traceback for
+diagnosis, and review exception text before sharing diagnostics.
+
 `get_config()` reads instance state without fetching URLs, starting Ray,
 loading a model, or probing remote endpoints. Worker-internal model defaults
 and remote deployment settings are not fully observed; coverage identifies

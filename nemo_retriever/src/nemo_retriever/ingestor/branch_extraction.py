@@ -168,7 +168,7 @@ class ExtractionBranchExecutor:
         for branch in self.branches:
             effective_extraction = self._resolve_branch(branch)
             if self.config_report is not None:
-                self.config_report.plan(family=branch.family, extraction=effective_extraction)
+                self.config_report._plan(family=branch.family, extraction=effective_extraction)
             logger.info(
                 "Retriever ingest extraction branch family=%s files=%d graph_mode=%s",
                 branch.family,
@@ -213,7 +213,7 @@ class ExtractionBranchExecutor:
                     ),
                 )
                 if self.config_report is not None:
-                    self.config_report.attach(executor, branch.family)
+                    self.config_report._attach(executor, branch.family)
                 branch_executors.append(executor)
                 branch_inputs.append((executor, input_data))
 
@@ -233,7 +233,7 @@ class ExtractionBranchExecutor:
             source_cpu_reservation=0,
         )
         if self.config_report is not None:
-            self.config_report.attach(post_executor, "post_extract")
+            self.config_report._attach(post_executor, "post_extract")
         if hasattr(cluster_resources, "available_cpu_count"):
             normalization_cpus = 1.0 if len(branch_inputs) > 1 else 0.0
             preflight_executors(
@@ -267,7 +267,7 @@ class ExtractionBranchExecutor:
         for branch in self.branches:
             effective_extraction = self._resolve_branch(branch)
             if self.config_report is not None:
-                self.config_report.plan(family=branch.family, extraction=effective_extraction)
+                self.config_report._plan(family=branch.family, extraction=effective_extraction)
             logger.info(
                 "Retriever ingest extraction branch family=%s files=%d graph_mode=%s",
                 branch.family,
@@ -277,7 +277,7 @@ class ExtractionBranchExecutor:
             graph = self._build_extraction_only_graph(effective_extraction)
             executor = InprocessExecutor(graph, show_progress=self.show_progress)
             if self.config_report is not None:
-                self.config_report.attach(executor, branch.family)
+                self.config_report._attach(executor, branch.family)
             frames.append(
                 restore_source_urls(executor.ingest(self._inprocess_branch_input(branch)), source_map=self.source_map)
             )
@@ -296,7 +296,7 @@ class ExtractionBranchExecutor:
         )
         executor = InprocessExecutor(post_graph, show_progress=self.show_progress)
         if self.config_report is not None:
-            self.config_report.attach(executor, "post_extract")
+            self.config_report._attach(executor, "post_extract")
         return executor.ingest(combined)
 
     def _should_reshape_content_before_embed(self) -> bool:

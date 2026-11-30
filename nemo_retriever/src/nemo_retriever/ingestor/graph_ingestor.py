@@ -64,7 +64,7 @@ from nemo_retriever.ingestor.plans import (
     resolve_effective_extract_params,
 )
 from nemo_retriever.ingestor import ingestor
-from nemo_retriever.ingestor.config_report import RunConfigReport, current_report
+from nemo_retriever.ingestor.config_report import _RunConfigReport, _current_report
 from nemo_retriever.common.inline_text import (
     inline_text_source_id,
     is_blank_inline_corpus,
@@ -575,8 +575,8 @@ class GraphIngestor(ingestor):
         # Ordered list of stage names; "extract" is tracked but excluded from
         # the post-extraction stage_order passed to graph builders.
         self._stage_order: List[str] = []
-        self._last_config_report: RunConfigReport | None = None
-        self._active_config_report: RunConfigReport | None = None
+        self._last_config_report: _RunConfigReport | None = None
+        self._active_config_report: _RunConfigReport | None = None
 
     # ------------------------------------------------------------------
     # Input configuration
@@ -903,7 +903,7 @@ class GraphIngestor(ingestor):
         have descriptors. Worker-internal and remote settings are not observed.
         """
         if scope == "current":
-            return current_report(self)
+            return _current_report(self)
         if scope == "last_run":
             return deepcopy(self._last_config_report.data) if self._last_config_report is not None else None
         raise ValueError("scope must be 'current' or 'last_run'")
@@ -960,15 +960,15 @@ class GraphIngestor(ingestor):
         """
         if self._active_config_report is not None:
             raise RuntimeError("Concurrent ingest() calls on the same ingestor are not supported.")
-        report = RunConfigReport(self)
+        report = _RunConfigReport(self)
         self._last_config_report = self._active_config_report = report
         try:
             result = self._ingest_configured(params, **kwargs)
         except BaseException:
-            report.finish("failed")
+            report._finish("failed")
             raise
         else:
-            report.finish("succeeded")
+            report._finish("succeeded")
             return result
         finally:
             self._active_config_report = None
@@ -1044,7 +1044,7 @@ class GraphIngestor(ingestor):
 
         post_extract_order = tuple(s for s in effective_stage_order if s != "extract")
         if self._active_config_report is not None:
-            self._active_config_report.plan(
+            self._active_config_report._plan(
                 extraction=single_effective,
                 dedup_params=effective_dedup_params,
                 post_extract_order=post_extract_order,
@@ -1165,7 +1165,7 @@ class GraphIngestor(ingestor):
             ),
         )
         if self._active_config_report is not None:
-            self._active_config_report.attach(executor, "pipeline")
+            self._active_config_report._attach(executor, "pipeline")
         executor_input = self._inline_text_dataset(ray.data) if self._inline_texts else self._documents
         if return_results:
             result = executor.ingest(executor_input, return_results=True)
@@ -1206,7 +1206,7 @@ class GraphIngestor(ingestor):
         )
         executor = InprocessExecutor(graph, show_progress=self._show_progress)
         if self._active_config_report is not None:
-            self._active_config_report.attach(executor, "pipeline")
+            self._active_config_report._attach(executor, "pipeline")
         self._rd_dataset = None
         if self._inline_texts:
             return executor.ingest(self._inline_text_dataframe())

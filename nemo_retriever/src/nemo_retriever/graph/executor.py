@@ -546,12 +546,12 @@ class InprocessExecutor(AbstractExecutor):
         resources = _rrh.gather_local_resources()
         resolved_graph = resolve_graph(self.graph, resources)
         if self._config_capture is not None:
-            self._config_capture.resolved(resolved_graph, resources)
+            self._config_capture._resolved(resolved_graph, resources)
         nodes = self._linearize(resolved_graph)
         operators = []
         for node in nodes:
             if self._config_capture is not None:
-                self._config_capture.scheduling(node, mode="inprocess", show_progress=self._show_progress)
+                self._config_capture._scheduling(node, mode="inprocess", show_progress=self._show_progress)
             op = node.operator_class(**node.operator_kwargs)
             operators.append((node.name, op))
 
@@ -801,7 +801,7 @@ class RayDataExecutor(AbstractExecutor):
 
         with sink_node.operator._worker_write() as writer:
             if self._config_capture is not None:
-                self._config_capture.stream_sink(
+                self._config_capture._stream_sink(
                     sink_node,
                     mode="ray_worker_write",
                     concurrency=_WORKER_WRITE_ACTORS,
@@ -878,7 +878,7 @@ class RayDataExecutor(AbstractExecutor):
         )
 
         if self._config_capture is not None:
-            self._config_capture.stream_sink(
+            self._config_capture._stream_sink(
                 nodes[sink_index], mode="driver_stream", prefetch_batches=_STREAM_INGEST_PREFETCH_BATCHES
             )
         if sink_operator._supports_worker_write():
@@ -1021,7 +1021,7 @@ class RayDataExecutor(AbstractExecutor):
         available_gpus = cluster.available_gpu_count()
         resolved_graph = resolve_graph(self.graph, cluster)
         if self._config_capture is not None:
-            self._config_capture.resolved(resolved_graph, cluster)
+            self._config_capture._resolved(resolved_graph, cluster)
         all_nodes = self._linearize(resolved_graph)
         sink_index = self._stream_ingest_index(all_nodes)
         if sink_index is not None and segment == "before_stream_ingest":
@@ -1069,7 +1069,7 @@ class RayDataExecutor(AbstractExecutor):
                 cluster = effective_resources
                 available_gpus = cluster.available_gpu_count()
         if self._config_capture is not None:
-            self._config_capture.resolved(resolved_graph, cluster)
+            self._config_capture._resolved(resolved_graph, cluster)
         preserve_pandas_output = input_preserves_pandas_output
         for node in nodes:
             overrides = dict(self._node_overrides.get(node.name, {}))
@@ -1191,7 +1191,7 @@ class RayDataExecutor(AbstractExecutor):
                 scheduling.update(overrides)
                 if pool is not None:
                     scheduling["actor_pool"] = pool
-                self._config_capture.scheduling(node, **scheduling)
+                self._config_capture._scheduling(node, **scheduling)
 
             ds = ds.map_batches(
                 map_operator_class,

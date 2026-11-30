@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
+import traceback
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pandas as pd
@@ -17,7 +20,7 @@ from nemo_retriever.common.params import CaptionParams, ExtractParams
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources, Resources
 from nemo_retriever.graph import Graph
 from nemo_retriever.graph.executor import RayDataExecutor, preflight_executors
-from nemo_retriever.ingestor.config_report import RunConfigReport, json_value
+from nemo_retriever.ingestor.config_report import _RunConfigReport, _json_value
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.operators.abstract_operator import AbstractOperator
 from nemo_retriever.operators.cpu_operator import CPUOperator
@@ -176,7 +179,7 @@ def test_redaction_preserves_token_configuration_and_handles_opaque_values():
         "not_finite": float("nan"),
     }
     value["cycle"] = value
-    report = json_value(value)
+    report = _json_value(value)
     assert report["max_tokens"] == 42
     assert report["overlap_tokens"] == 7
     assert report["tokenizer_model_id"] == "tokenizer"
@@ -239,7 +242,7 @@ def fake_ray(monkeypatch):
 
 def test_batch_capture_uses_shared_preflight_and_final_scheduling(fake_ray):
     ingestor = GraphIngestor(run_mode="batch")
-    report = RunConfigReport(ingestor)
+    report = _RunConfigReport(ingestor)
     graph = Graph() >> Identity()
     first = RayDataExecutor(
         graph,
@@ -249,8 +252,8 @@ def test_batch_capture_uses_shared_preflight_and_final_scheduling(fake_ray):
     second = RayDataExecutor(
         graph, node_overrides={"Identity": {"concurrency": (1, 8, 1)}}, auto_concurrency_nodes={"Identity"}
     )
-    report.attach(first, "branch")
-    report.attach(second, "post_extract")
+    report._attach(first, "branch")
+    report._attach(second, "post_extract")
     resources = Resources(cpu_count=4, gpu_count=0)
     cluster = ClusterResources(total_resources=resources, available_resources=resources)
     preflight_executors([first, second], cluster)
@@ -349,11 +352,11 @@ def test_batch_capture_includes_final_thread_pool_and_global_batch(fake_ray, req
     ray.data.ActorPoolStrategy = lambda **kwargs: kwargs
     resources = Resources(cpu_count=8, gpu_count=0)
     cluster = ClusterResources(total_resources=resources, available_resources=resources)
-    report = RunConfigReport(GraphIngestor(run_mode="batch"))
+    report = _RunConfigReport(GraphIngestor(run_mode="batch"))
     executor = RayDataExecutor(
         Graph() >> Threaded(), node_overrides={"Threaded": {"concurrency": (1, 3, 1), "batch_size": 19}}
     )
-    report.attach(executor, "pipeline")
+    report._attach(executor, "pipeline")
     preflight_executors([executor], cluster)
     dataset = fake_ray()
     executor.build_dataset(dataset)
@@ -401,7 +404,7 @@ def test_real_cpu_ray_ingestion_keeps_report_on_driver(monkeypatch):
 
 
 def test_redacts_credentials_in_multiple_endpoints_and_embedded_urls():
-    value = json_value(
+    value = _json_value(
         {
             "invoke_url": (
                 "https://user:first-secret@one.example/v1," "https://user:second-secret@two.example/v1?sig=third-secret"
@@ -421,17 +424,92 @@ def test_redacts_credentials_in_multiple_endpoints_and_embedded_urls():
 
 
 def test_streaming_sink_capture_preserves_settings_across_segments():
-    from nemo_retriever.ingestor.config_report import GraphConfigCapture
+    from nemo_retriever.ingestor.config_report import _GraphConfigCapture
 
     entry = {"nodes": []}
-    capture = GraphConfigCapture(entry, {})
+    capture = _GraphConfigCapture(entry, {})
     graph = Graph() >> Identity()
     resources = Resources(cpu_count=4, gpu_count=0)
-    capture.resolved(graph, resources)
-    capture.scheduling(graph.roots[0], mode="ray_map_batches", batch_size=12)
+    capture._resolved(graph, resources)
+    capture._scheduling(graph.roots[0], mode="ray_map_batches", batch_size=12)
     # A second resolution uses different node objects but retains stable IDs.
     second = Graph() >> Identity()
-    capture.resolved(second, resources)
+    capture._resolved(second, resources)
     assert entry["nodes"][0]["execution"]["batch_size"] == 12
-    capture.stream_sink(graph.roots[0], mode="driver_stream", prefetch_batches=1)
+    capture._stream_sink(graph.roots[0], mode="driver_stream", prefetch_batches=1)
     assert entry["nodes"][0]["execution"] == {"mode": "driver_stream", "prefetch_batches": 1}
+
+
+def test_missing_declared_field_logs_traceback_without_values(caplog):
+    sensitive_message = "sensitive-runtime-configuration"
+
+    @dataclass
+    class MissingField:
+        setting: int = 1
+
+        def __getattribute__(self, name):
+            if name == "setting":
+                raise AttributeError(sensitive_message)
+            return super().__getattribute__(name)
+
+    with caplog.at_level(logging.WARNING, logger="nemo_retriever.ingestor.config_report"):
+        report = _json_value(MissingField())
+
+    assert report["setting"] == {"unavailable": "configuration field could not be inspected"}
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.exc_info is not None
+    assert "__getattribute__" in caplog.text
+    assert sensitive_message not in caplog.text
+    assert sensitive_message not in json.dumps(report)
+    assert record.exc_info[1].__context__ is None
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, TypeError, ValueError, AttributeError])
+def test_unexpected_mapping_errors_propagate_with_traceback(error_type, caplog):
+    failure = error_type("inspection implementation failed")
+
+    class BrokenMapping(dict):
+        def items(self):
+            raise failure
+
+    active = set()
+    with pytest.raises(error_type) as raised:
+        _json_value({"nested": BrokenMapping()}, _active=active)
+
+    assert raised.value is failure
+    assert "items" in [frame.name for frame in traceback.extract_tb(raised.tb)]
+    assert active == set()
+    assert not caplog.records
+
+
+def test_unexpected_field_errors_are_not_unavailable_descriptors():
+    @dataclass
+    class BrokenField:
+        setting: int = 1
+
+        def __getattribute__(self, name):
+            if name == "setting":
+                raise RuntimeError("unexpected field inspection error")
+            return super().__getattribute__(name)
+
+    with pytest.raises(RuntimeError, match="unexpected field inspection error"):
+        _json_value(BrokenField())
+
+
+def test_signature_default_inspection_errors_are_not_hidden(monkeypatch):
+    import inspect
+    from nemo_retriever.ingestor.config_report import _GraphConfigCapture
+
+    class BrokenDefault(dict):
+        def items(self):
+            raise ValueError("unexpected default inspection error")
+
+    signature = inspect.Signature(
+        [inspect.Parameter("setting", inspect.Parameter.POSITIONAL_OR_KEYWORD, default=BrokenDefault())]
+    )
+    graph = Graph() >> Identity()
+    monkeypatch.setattr("nemo_retriever.ingestor.config_report.inspect.signature", lambda _: signature)
+    capture = _GraphConfigCapture({"nodes": []}, {})
+    with pytest.raises(ValueError, match="unexpected default inspection error"):
+        capture._resolved(graph, Resources(cpu_count=4, gpu_count=0))

@@ -11,6 +11,7 @@ It never resolves a graph, starts a runtime, or inspects a live model.
 from __future__ import annotations
 
 import inspect
+import logging
 import math
 import os
 import platform
@@ -23,6 +24,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 _REDACTED = "[REDACTED]"
 _ENVIRONMENT = (
@@ -95,11 +98,28 @@ def _safe_url(value: str) -> str:
         return _REDACTED
 
 
-def json_value(value: Any, *, name: str = "", _active: set[int] | None = None) -> Any:
+def _field_value(value: Any, name: str, active: set[int]) -> Any:
+    """Describe missing declared fields without hiding recursive inspection bugs."""
+    try:
+        item = getattr(value, name)
+    except AttributeError as exc:
+        # Custom AttributeError messages can contain credentials. Keep the
+        # traceback for diagnosis, but substitute a value-free exception.
+        diagnostic = AttributeError("A declared configuration field is unavailable.")
+        logger.warning(
+            "A declared configuration field could not be inspected.",
+            exc_info=(AttributeError, diagnostic, exc.__traceback__),
+        )
+        return {"unavailable": "configuration field could not be inspected"}
+    return _json_value(item, name=name, _active=active)
+
+
+def _json_value(value: Any, *, name: str = "", _active: set[int] | None = None) -> Any:
     """Normalize without invoking repr, custom serializers, or opaque iterators.
 
     Unknown objects, cycles, and nonfinite floats have explicit descriptors.
     Raw document payloads are never passed to this function by the recorder.
+    Unexpected inspection failures propagate with their original traceback.
     """
     if _secret(name):
         return None if value is None else _REDACTED
@@ -120,27 +140,24 @@ def json_value(value: Any, *, name: str = "", _active: set[int] | None = None) -
     active.add(identity)
     try:
         if isinstance(value, BaseModel):
-            return {key: json_value(getattr(value, key), name=key, _active=active) for key in type(value).model_fields}
+            return {key: _field_value(value, key, active) for key in type(value).model_fields}
         if is_dataclass(value) and not isinstance(value, type):
-            return {f.name: json_value(getattr(value, f.name), name=f.name, _active=active) for f in fields(value)}
+            return {f.name: _field_value(value, f.name, active) for f in fields(value)}
         if isinstance(value, dict):
             return {
-                str(key) if isinstance(key, (str, int, float, bool)) else "<opaque key>": json_value(
+                str(key) if isinstance(key, (str, int, float, bool)) else "<opaque key>": _json_value(
                     item, name=key if isinstance(key, str) else "", _active=active
                 )
                 for key, item in value.items()
             }
         if isinstance(value, (list, tuple)):
-            return [json_value(item, _active=active) for item in value]
+            return [_json_value(item, _active=active) for item in value]
         return {"unavailable": "opaque value", "type": f"{type(value).__module__}.{type(value).__qualname__}"}
-    except Exception:
-        # Reporting extensions must not replace the result/error of ingestion.
-        return {"unavailable": "configuration could not be inspected"}
     finally:
         active.remove(identity)
 
 
-def configured(ingestor: Any) -> dict[str, Any]:
+def _configured(ingestor: Any) -> dict[str, Any]:
     """Project the existing fluent state; no second mutable settings store."""
     stage_names = (
         "extract",
@@ -170,7 +187,7 @@ def configured(ingestor: Any) -> dict[str, Any]:
         "show_progress",
         "error_policy",
     )
-    return json_value(
+    return _json_value(
         {
             "constructor": {name: getattr(ingestor, "_" + name) for name in constructor},
             "stages": {name: getattr(ingestor, "_" + name + "_params") for name in stage_names},
@@ -188,19 +205,19 @@ def configured(ingestor: Any) -> dict[str, Any]:
     )
 
 
-def current_report(ingestor: Any) -> dict[str, Any]:
-    return {"schema_version": 1, "run_mode": ingestor._run_mode, "configured": configured(ingestor)}
+def _current_report(ingestor: Any) -> dict[str, Any]:
+    return {"schema_version": 1, "run_mode": ingestor._run_mode, "configured": _configured(ingestor)}
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-class RunConfigReport:
+class _RunConfigReport:
     """One bounded report, enriched at the actual planning/execution boundaries."""
 
     def __init__(self, ingestor: Any) -> None:
-        self.data = current_report(ingestor)
+        self.data = _current_report(ingestor)
         self.data.update(
             {
                 "run": {"id": str(uuid4()), "status": "running", "started_at": _now(), "finished_at": None},
@@ -209,7 +226,7 @@ class RunConfigReport:
                 "runtime": {
                     "python": platform.python_version(),
                     "packages": {},
-                    "driver_environment": json_value(
+                    "driver_environment": _json_value(
                         {key: os.environ[key] for key in _ENVIRONMENT if key in os.environ}
                     ),
                 },
@@ -231,21 +248,21 @@ class RunConfigReport:
             except PackageNotFoundError:
                 self.data["runtime"]["packages"][package] = None
 
-    def plan(self, **values: Any) -> None:
-        self.data["effective"]["plans"].append(json_value(values))
+    def _plan(self, **values: Any) -> None:
+        self.data["effective"]["plans"].append(_json_value(values))
 
-    def attach(self, executor: Any, phase: str) -> Any:
+    def _attach(self, executor: Any, phase: str) -> Any:
         graphs = self.data["effective"]["graphs"]
         entry = {"graph_id": f"graph_{len(graphs)}", "phase": phase, "resolved": False, "nodes": []}
         graphs.append(entry)
-        executor._config_capture = GraphConfigCapture(entry, self.data["coverage"])
+        executor._config_capture = _GraphConfigCapture(entry, self.data["coverage"])
         return executor
 
-    def finish(self, status: str) -> None:
+    def _finish(self, status: str) -> None:
         self.data["run"].update(status=status, finished_at=_now())
 
 
-class GraphConfigCapture:
+class _GraphConfigCapture:
     """Capture concrete graph kwargs and final scheduling without live objects."""
 
     def __init__(self, entry: dict[str, Any], coverage: dict[str, Any]) -> None:
@@ -253,8 +270,8 @@ class GraphConfigCapture:
         self.coverage = coverage
         self._nodes: dict[int, dict[str, Any]] = {}
 
-    def resolved(self, graph: Any, resources: Any) -> None:
-        self.entry["resources"] = json_value(resources)
+    def _resolved(self, graph: Any, resources: Any) -> None:
+        self.entry["resources"] = _json_value(resources)
         self.entry["resolved"] = True
         # Streaming executors may resolve the graph again for a second segment.
         self._nodes = {}
@@ -279,34 +296,36 @@ class GraphConfigCapture:
                 {
                     "name": node.name,
                     "operator_class": f"{node.operator_class.__module__}.{node.operator_class.__qualname__}",
-                    "operator_kwargs": json_value(node.operator_kwargs),
+                    "operator_kwargs": _json_value(node.operator_kwargs),
                     "children": [self._nodes[id(child)]["node_id"] for child in node.children],
                 }
             )
             if record["node_id"] in old and "execution" in old[record["node_id"]]:
                 record["execution"] = old[record["node_id"]]["execution"]
             try:
-                record["constructor_defaults"] = json_value(
+                signature = inspect.signature(node.operator_class.__init__)
+            except (TypeError, ValueError):
+                record["constructor_defaults"] = {"unavailable": "signature unavailable"}
+            else:
+                record["constructor_defaults"] = _json_value(
                     {
                         key: param.default
-                        for key, param in inspect.signature(node.operator_class.__init__).parameters.items()
+                        for key, param in signature.parameters.items()
                         if key != "self" and param.default is not inspect.Parameter.empty
                     }
                 )
-            except (TypeError, ValueError):
-                record["constructor_defaults"] = {"unavailable": "signature unavailable"}
             records.append(record)
         self.entry["roots"] = [self._nodes[id(node)]["node_id"] for node in graph.roots]
         self.entry["nodes"] = records
         self.coverage["graphs"] = "resolved_driver_configuration"
 
-    def scheduling(self, node: Any, **values: Any) -> None:
-        self._nodes[id(node)]["execution"] = json_value(values)
+    def _scheduling(self, node: Any, **values: Any) -> None:
+        self._nodes[id(node)]["execution"] = _json_value(values)
 
-    def stream_sink(self, node: Any, **values: Any) -> None:
+    def _stream_sink(self, node: Any, **values: Any) -> None:
         # The streaming sink runs from the original graph on the driver rather
         # than from the cloned graph used to build the Ray dataset.
         for record in self.entry["nodes"]:
             if record["name"] == node.name:
-                record["execution"] = json_value(values)
+                record["execution"] = _json_value(values)
                 break
