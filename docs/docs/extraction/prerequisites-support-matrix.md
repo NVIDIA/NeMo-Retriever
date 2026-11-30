@@ -33,9 +33,11 @@ Before you begin using [NeMo Retriever Library](overview.md), confirm your softw
 
 Local vLLM inference uses FlashInfer. After installing `nemo-retriever[local]`
 and matching CUDA-enabled Torch, install precompiled kernels in the same Python
-environment with the following command:
+environment with the following commands. The pinned FlashInfer `0.7.0.post1`
+minimal installer requires `pip` for provider discovery, even in a `uv` environment.
 
 ```bash
+uv pip install pip
 python -m flashinfer install-jit-cache-wheel --mode minimal
 ```
 
@@ -43,7 +45,8 @@ This separate installation step downloads the matching `flashinfer-jit-cache`
 package and providers for the visible GPUs from FlashInfer's wheel index.
 The `[local]` extra does not install these packages automatically. FlashInfer
 selects versions using its installed version and Torch's CUDA version.
-On a build host without a visible GPU, specify the deployment architecture.
+On a build host without a visible GPU, install `pip` as above and specify
+the deployment architecture.
 For example, the following command selects the `sm120f` provider:
 
 ```bash

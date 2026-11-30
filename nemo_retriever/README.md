@@ -129,9 +129,11 @@ Skip this step if you are using remote NIM inference only.
 3. Install precompiled FlashInfer kernels (local GPU only)
 
 After installing `[local]` and matching CUDA-enabled Torch, run the following
-command in the same Python environment:
+commands in the same Python environment. The pinned FlashInfer `0.7.0.post1`
+minimal installer requires `pip` for provider discovery, even in a `uv` environment.
 
 ```bash
+uv pip install pip
 python -m flashinfer install-jit-cache-wheel --mode minimal
 ```
 
