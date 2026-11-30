@@ -133,6 +133,7 @@ class ExtractionBranchExecutor:
     ensure_batch_runtime: Callable[[], tuple[Any, Any]]
     return_results: bool | None = None
     validate_batch: Callable[[Any], None] | None = None
+    config_report: Any | None = None
 
     def execute(self) -> Any:
         logger.info(
@@ -157,6 +158,8 @@ class ExtractionBranchExecutor:
             reshape_content_before_embed=self._should_reshape_content_before_embed(),
         )
         return_results = resolve_batch_return_results(post_graph, self.return_results)
+        if self.config_report is not None:
+            self.config_report.data["execution"]["return_results"] = return_results
         ray_module, cluster_resources = self.ensure_batch_runtime()
         effective_allow_no_gpu = self.allow_no_gpu or cluster_resources.total_gpu_count() == 0
         branch_datasets: list[Any] = []
@@ -164,6 +167,8 @@ class ExtractionBranchExecutor:
         branch_inputs: list[tuple[RayDataExecutor, Any]] = []
         for branch in self.branches:
             effective_extraction = self._resolve_branch(branch)
+            if self.config_report is not None:
+                self.config_report.plan(family=branch.family, extraction=effective_extraction)
             logger.info(
                 "Retriever ingest extraction branch family=%s files=%d graph_mode=%s",
                 branch.family,
@@ -207,6 +212,8 @@ class ExtractionBranchExecutor:
                         1 if file_paths and (ray_managed_paths or isinstance(input_data, list)) else 0
                     ),
                 )
+                if self.config_report is not None:
+                    self.config_report.attach(executor, branch.family)
                 branch_executors.append(executor)
                 branch_inputs.append((executor, input_data))
 
@@ -225,6 +232,8 @@ class ExtractionBranchExecutor:
             default_concurrency_node_names(None, self.embed_params, self.store_params, self.caption_params),
             source_cpu_reservation=0,
         )
+        if self.config_report is not None:
+            self.config_report.attach(post_executor, "post_extract")
         if hasattr(cluster_resources, "available_cpu_count"):
             normalization_cpus = 1.0 if len(branch_inputs) > 1 else 0.0
             preflight_executors(
@@ -257,6 +266,8 @@ class ExtractionBranchExecutor:
         frames = []
         for branch in self.branches:
             effective_extraction = self._resolve_branch(branch)
+            if self.config_report is not None:
+                self.config_report.plan(family=branch.family, extraction=effective_extraction)
             logger.info(
                 "Retriever ingest extraction branch family=%s files=%d graph_mode=%s",
                 branch.family,
@@ -265,6 +276,8 @@ class ExtractionBranchExecutor:
             )
             graph = self._build_extraction_only_graph(effective_extraction)
             executor = InprocessExecutor(graph, show_progress=self.show_progress)
+            if self.config_report is not None:
+                self.config_report.attach(executor, branch.family)
             frames.append(
                 restore_source_urls(executor.ingest(self._inprocess_branch_input(branch)), source_map=self.source_map)
             )
@@ -281,7 +294,10 @@ class ExtractionBranchExecutor:
             stage_order=self.post_extract_order,
             reshape_content_before_embed=self._should_reshape_content_before_embed(),
         )
-        return InprocessExecutor(post_graph, show_progress=self.show_progress).ingest(combined)
+        executor = InprocessExecutor(post_graph, show_progress=self.show_progress)
+        if self.config_report is not None:
+            self.config_report.attach(executor, "post_extract")
+        return executor.ingest(combined)
 
     def _should_reshape_content_before_embed(self) -> bool:
         return any(branch.family in {"pdf", "image"} for branch in self.branches)

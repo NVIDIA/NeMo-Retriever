@@ -100,6 +100,10 @@ class ingestor:
         self._url_fetch_params = UrlFetchParams()
         self._buffers: List[Tuple[str, BytesIO]] = []
 
+    def get_config(self, scope: str = "current") -> dict[str, Any] | None:
+        """Return configuration reports in supported graph run modes."""
+        self._not_implemented("get_config")
+
     def _not_implemented(self, method_name: str) -> "None":
         raise NotImplementedError(
             f"{self.__class__.__name__}.{method_name}() is not implemented yet " f"(run_mode={self.RUN_MODE})."

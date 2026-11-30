@@ -27,6 +27,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 import os
 from dataclasses import dataclass, replace
 from io import BytesIO
@@ -63,6 +64,7 @@ from nemo_retriever.ingestor.plans import (
     resolve_effective_extract_params,
 )
 from nemo_retriever.ingestor import ingestor
+from nemo_retriever.ingestor.config_report import RunConfigReport, current_report
 from nemo_retriever.common.inline_text import (
     inline_text_source_id,
     is_blank_inline_corpus,
@@ -573,6 +575,8 @@ class GraphIngestor(ingestor):
         # Ordered list of stage names; "extract" is tracked but excluded from
         # the post-extraction stage_order passed to graph builders.
         self._stage_order: List[str] = []
+        self._last_config_report: RunConfigReport | None = None
+        self._active_config_report: RunConfigReport | None = None
 
     # ------------------------------------------------------------------
     # Input configuration
@@ -888,6 +892,22 @@ class GraphIngestor(ingestor):
     # Execution
     # ------------------------------------------------------------------
 
+    def get_config(self, scope: str = "current") -> dict[str, Any] | None:
+        """Return a detached JSON-compatible configuration report.
+
+        ``current`` projects the configured fluent state without resolving or
+        executing a graph. ``last_run`` returns the latest attempted run,
+        including resolved graph and scheduling decisions, or ``None`` before
+        ingestion. Capture is always enabled; exporting the returned dictionary
+        is up to the caller. Credentials are redacted and unsupported values
+        have descriptors. Worker-internal and remote settings are not observed.
+        """
+        if scope == "current":
+            return current_report(self)
+        if scope == "last_run":
+            return deepcopy(self._last_config_report.data) if self._last_config_report is not None else None
+        raise ValueError("scope must be 'current' or 'last_run'")
+
     def ingest(self, params: Any = None, **kwargs: Any) -> Any:
         """Fetch configured URLs and execute the configured ingestion graph.
 
@@ -938,6 +958,22 @@ class GraphIngestor(ingestor):
             If URL fetching or a collected graph stage fails and
             ``return_failures`` is false.
         """
+        if self._active_config_report is not None:
+            raise RuntimeError("Concurrent ingest() calls on the same ingestor are not supported.")
+        report = RunConfigReport(self)
+        self._last_config_report = self._active_config_report = report
+        try:
+            result = self._ingest_configured(params, **kwargs)
+        except BaseException:
+            report.finish("failed")
+            raise
+        else:
+            report.finish("succeeded")
+            return result
+        finally:
+            self._active_config_report = None
+
+    def _ingest_configured(self, params: Any = None, **kwargs: Any) -> Any:
         return_failures = self._resolve_execute_flag(params, kwargs, "return_failures", default=False)
         return_results = resolve_return_results_option(params, kwargs)
         summary_eligible = (
@@ -948,6 +984,11 @@ class GraphIngestor(ingestor):
         )
         if return_results is None and not summary_eligible:
             return_results = True
+        if self._active_config_report is not None:
+            self._active_config_report.data["execution"] = {
+                "return_failures": return_failures,
+                "return_results": return_results,
+            }
         if return_results is False:
             if self._run_mode != "batch" or self._vdb_upload_params is None:
                 raise ValueError("return_results=False requires run_mode='batch' with a VDB upload")
@@ -1002,6 +1043,13 @@ class GraphIngestor(ingestor):
             effective_stage_order.insert(idx, "dedup")
 
         post_extract_order = tuple(s for s in effective_stage_order if s != "extract")
+        if self._active_config_report is not None:
+            self._active_config_report.plan(
+                extraction=single_effective,
+                dedup_params=effective_dedup_params,
+                post_extract_order=post_extract_order,
+                branch_families=[branch.family for branch in default_branches or ()],
+            )
 
         if execute_branches:
             result = self._execute_extraction_branches(
@@ -1071,6 +1119,8 @@ class GraphIngestor(ingestor):
             stage_order=post_extract_order,
         )
         return_results = resolve_batch_return_results(graph, return_results)
+        if self._active_config_report is not None:
+            self._active_config_report.data["execution"]["return_results"] = return_results
         if (
             not self._documents
             and not self._url_documents()
@@ -1114,6 +1164,8 @@ class GraphIngestor(ingestor):
                 - {name for name, override in self._node_overrides.items() if "concurrency" in override}
             ),
         )
+        if self._active_config_report is not None:
+            self._active_config_report.attach(executor, "pipeline")
         executor_input = self._inline_text_dataset(ray.data) if self._inline_texts else self._documents
         if return_results:
             result = executor.ingest(executor_input, return_results=True)
@@ -1153,6 +1205,8 @@ class GraphIngestor(ingestor):
             stage_order=post_extract_order,
         )
         executor = InprocessExecutor(graph, show_progress=self._show_progress)
+        if self._active_config_report is not None:
+            self._active_config_report.attach(executor, "pipeline")
         self._rd_dataset = None
         if self._inline_texts:
             return executor.ingest(self._inline_text_dataframe())
@@ -1205,6 +1259,7 @@ class GraphIngestor(ingestor):
             ensure_batch_runtime=self._ensure_batch_runtime,
             return_results=return_results,
             validate_batch=self._raise_for_stage_errors,
+            config_report=self._active_config_report,
         ).execute()
         self._rd_dataset = result if self._run_mode == "batch" else None
         return result

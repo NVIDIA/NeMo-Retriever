@@ -475,6 +475,7 @@ class AbstractExecutor(ABC):
         if not isinstance(graph, Graph):
             raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
         self.graph = graph
+        self._config_capture: Any = None
 
     @abstractmethod
     def ingest(self, data: Any, **kwargs: Any) -> Any:
@@ -542,10 +543,15 @@ class InprocessExecutor(AbstractExecutor):
                 f"data must be a pandas.DataFrame, file path, or list of paths, " f"got {type(data).__name__}"
             )
 
-        resolved_graph = resolve_graph(self.graph, _rrh.gather_local_resources())
+        resources = _rrh.gather_local_resources()
+        resolved_graph = resolve_graph(self.graph, resources)
+        if self._config_capture is not None:
+            self._config_capture.resolved(resolved_graph, resources)
         nodes = self._linearize(resolved_graph)
         operators = []
         for node in nodes:
+            if self._config_capture is not None:
+                self._config_capture.scheduling(node, mode="inprocess", show_progress=self._show_progress)
             op = node.operator_class(**node.operator_kwargs)
             operators.append((node.name, op))
 
@@ -794,6 +800,17 @@ class RayDataExecutor(AbstractExecutor):
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
         with sink_node.operator._worker_write() as writer:
+            if self._config_capture is not None:
+                self._config_capture.stream_sink(
+                    sink_node,
+                    mode="ray_worker_write",
+                    concurrency=_WORKER_WRITE_ACTORS,
+                    num_cpus=0,
+                    batch_size=writer._vdb.worker_write_rows,
+                    batch_format="pandas" if preserve_pandas_blocks else "pyarrow",
+                    zero_copy_batch=True,
+                    scheduling="driver_node_affinity",
+                )
 
             class PartitionWriter:
                 def __call__(self, block: pa.Table | pd.DataFrame) -> pd.DataFrame:
@@ -860,6 +877,10 @@ class RayDataExecutor(AbstractExecutor):
             segment="before_stream_ingest",
         )
 
+        if self._config_capture is not None:
+            self._config_capture.stream_sink(
+                nodes[sink_index], mode="driver_stream", prefetch_batches=_STREAM_INGEST_PREFETCH_BATCHES
+            )
         if sink_operator._supports_worker_write():
             preserve_pandas_blocks = _requires_stable_pandas_blocks(nodes[:sink_index])
             if return_results:
@@ -999,6 +1020,8 @@ class RayDataExecutor(AbstractExecutor):
         cluster = self._preflight_cluster_resources or gather_cluster_resources(ray)
         available_gpus = cluster.available_gpu_count()
         resolved_graph = resolve_graph(self.graph, cluster)
+        if self._config_capture is not None:
+            self._config_capture.resolved(resolved_graph, cluster)
         all_nodes = self._linearize(resolved_graph)
         sink_index = self._stream_ingest_index(all_nodes)
         if sink_index is not None and segment == "before_stream_ingest":
@@ -1045,6 +1068,8 @@ class RayDataExecutor(AbstractExecutor):
             if effective_resources is not None:
                 cluster = effective_resources
                 available_gpus = cluster.available_gpu_count()
+        if self._config_capture is not None:
+            self._config_capture.resolved(resolved_graph, cluster)
         preserve_pandas_output = input_preserves_pandas_output
         for node in nodes:
             overrides = dict(self._node_overrides.get(node.name, {}))
@@ -1136,6 +1161,7 @@ class RayDataExecutor(AbstractExecutor):
                     constructor_kwargs = {"operator_class": map_operator_class, "operator_kwargs": constructor_kwargs}
                     map_operator_class = with_placement_report(map_operator_class, node.name)
 
+            pool = None
             udf_threads = int(getattr(node.operator_class, "UDF_THREADS", 1))
             if udf_threads > 1 and "compute" not in overrides:
                 from ray.data import ActorPoolStrategy
@@ -1148,6 +1174,24 @@ class RayDataExecutor(AbstractExecutor):
                     pool = {"size": int(pool_concurrency)}
                 overrides["compute"] = ActorPoolStrategy(**pool, enable_true_multi_threading=True)
                 overrides.setdefault("max_concurrency", udf_threads)
+
+            if self._config_capture is not None:
+                scheduling = dict(
+                    mode="ray_map_batches",
+                    batch_size=batch_size,
+                    batch_format=map_batch_format,
+                    num_cpus=num_cpus,
+                    num_gpus=num_gpus,
+                    target_num_rows_per_block=target_num_rows_per_block,
+                    requires_global_batch=requires_global_batch,
+                    global_batch_num_blocks=n_blocks if requires_global_batch else None,
+                    udf_threads=udf_threads,
+                    concurrency=concurrency,
+                )
+                scheduling.update(overrides)
+                if pool is not None:
+                    scheduling["actor_pool"] = pool
+                self._config_capture.scheduling(node, **scheduling)
 
             ds = ds.map_batches(
                 map_operator_class,
