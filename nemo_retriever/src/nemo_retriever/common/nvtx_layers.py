@@ -261,7 +261,8 @@ def _to_blocks_on_cpu(args: tuple, kwargs: dict) -> bool:
     """Return whether ``Tensor.to`` waits for a CPU copy, without formatting tensor arguments."""
     import torch
 
-    if kwargs.get("non_blocking"):
+    non_blocking_index = 1 if args and isinstance(args[0], (torch.Tensor, torch.dtype)) else 2
+    if kwargs.get("non_blocking") or (len(args) > non_blocking_index and args[non_blocking_index] is True):
         return False
     target = kwargs.get("device", args[0] if args else None)
     if isinstance(target, torch.Tensor):
