@@ -152,8 +152,9 @@ def test_local_extra_is_stable_and_uv_dev_group_uses_nightly_nemotron_specs() ->
     assert str(nightly_ocr_requirement.marker) == str(stable_ocr_requirement.marker)
 
     assert not any(dep.startswith("nemotron-ocr-v2") for dep in local_deps + dev_nemotron_deps)
-    assert "nemotron-ocr" in uv_tool["no-build-package"]
-    assert "nemotron-ocr-v2" not in uv_tool["no-build-package"]
+    assert uv_tool["no-binary-package"] == ["nemotron-ocr"]
+    assert uv_tool["extra-build-dependencies"]["nemotron-ocr"] == [{"requirement": "torch", "match-runtime": True}]
+    assert uv_tool["extra-build-variables"]["nemotron-ocr"]["NVCC_APPEND_FLAGS"] == "-std=c++20"
     assert "nemotron-ocr" not in uv_sources
     assert "nemotron-ocr-v2" not in uv_sources
     assert "test-pypi" not in {index["name"] for index in uv_indexes}

@@ -33,10 +33,11 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install unit test dependencies
-        run: |
-          uv pip install --system -e nemo_retriever[all,dev]
+        env:
+          BUILD_CPP_EXTENSION: "0"
+        run: uv sync --project nemo_retriever --locked
 
       - name: Run retriever unit tests
         env:
           PYTHONPATH: nemo_retriever/src
-        run: python -m pytest nemo_retriever/tests -q
+        run: nemo_retriever/.venv/bin/python -m pytest nemo_retriever/tests -q

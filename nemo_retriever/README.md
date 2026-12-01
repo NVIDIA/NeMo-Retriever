@@ -42,29 +42,30 @@ In your terminal, run the following commands from any location.
 
 **Local GPU (Linux)**
 
-> **Candidate source upgrade.** This branch targets vLLM 0.32.0, Torch 2.13.0,
-> and Torchvision 0.28.0. Its `[local]` extra requires
-> `nemotron-ocr>=2.0.3,<3`, including the published stable Torch 2.13 wheels.
-> The checked-in `uv.lock` resolves dependencies from public package indexes.
-> The PyPI commands below install published NeMo
-> Retriever Library releases; use this source tree and its lockfile to validate
-> the candidate upgrade.
+> **Source checkout.** Use the lockfile for local GPU inference with vLLM 0.34,
+> Torch 2.14, Torchvision 0.29, and Transformers 5.19. It builds the Nemotron
+> OCR extension from source against the locked Torch version. Plain pip
+> installation of this checkout's `[local]` extra requires an OCR release
+> that supports Torch 2.14.
 
 On Linux, the candidate lockfile also upgrades FastMCP to 4.1.6 and MCP to
-2.3.0 for vLLM 0.32 compatibility. This affects base and service installs
+2.3.0 for vLLM compatibility. This affects base and service installs
 from the lockfile, including installs without the `[local]` extra. Supported
 Windows and macOS installs retain FastMCP 3.4.0 and MCP 1.28.1.
 
-To validate this source checkout, run the following commands from the repository root:
+Install a CUDA 13 toolkit (including `nvcc`), Clang with OpenMP support, and
+Boost headers before syncing this source checkout. On Ubuntu the compiler
+and headers are available in the `clang`, `libomp-dev`, and `libboost-dev`
+packages. Run the following commands from the repository root:
 
 ```bash
 uv sync --project nemo_retriever --locked --extra local --no-default-groups
 source nemo_retriever/.venv/bin/activate
 ```
 
-The lockfile selects matching CUDA builds of Torch and Torchvision, plus the
-OCR native extension built for Torch 2.13. Upgrading Torch alone does not
-rebuild that extension.
+The lockfile selects matching CUDA builds of Torch and Torchvision. If you
+build the extension without a visible GPU, set `TORCH_CUDA_ARCH_LIST` to
+match the deployment GPUs.
 
 For a published release, install the `[local]` extra, which includes Nemotron
 model packages, Transformers, and GPU tooling:
@@ -114,14 +115,14 @@ For local GPU inference with Nemotron Parse, combine the extras as `nemo-retriev
 
 2. Verify CUDA builds for Torch and Torchvision (local GPU only)
 
-The candidate source upgrade requires Torch 2.13.0 and Torchvision 0.28.0.
+The source checkout requires Torch 2.14.0 and Torchvision 0.29.0 on Linux.
 If you need to replace CPU wheels, reinstall matching CUDA 13.0 builds with
 the following commands. For a published release, use the versions required
 by that release instead.
 
 ```bash
 uv pip uninstall torch torchvision
-uv pip install torch==2.13.0 torchvision==0.28.0 -i https://download.pytorch.org/whl/cu130
+uv pip install torch==2.14.0 torchvision==0.29.0 -i https://download.pytorch.org/whl/cu130
 ```
 
 Skip this step if you are using remote NIM inference only.

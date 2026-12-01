@@ -9,6 +9,7 @@ from importlib.metadata import PackageNotFoundError, requires
 from pathlib import Path
 
 import pytest
+from packaging.markers import Marker
 from packaging.requirements import Requirement
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -28,12 +29,13 @@ def test_local_runtime_requirements_and_uv_overrides_agree() -> None:
     assert local["vllm"].specifier == overrides["vllm"].specifier
     assert local["vllm"].marker == overrides["vllm"].marker
     assert "nvidia-cutlass-dsl" not in overrides
-    assert local["vllm"].specifier.contains("0.32.0")
+    assert local["vllm"].specifier.contains("0.34.0")
     assert not local["transformers"].specifier.contains("5.20.0")
     assert not overrides["transformers"].specifier.contains("5.20.0")
     assert local["transformers"].specifier.contains("5.19.0")
-    assert local["transformers"].specifier.contains("5.17.0")
-    assert overrides["transformers"].specifier.contains("5.17.0")
+    assert not local["transformers"].specifier.contains("5.17.0")
+    assert not overrides["transformers"].specifier.contains("5.17.0")
+    assert local["transformers"].specifier == overrides["transformers"].specifier
     assert not local["transformers"].specifier.contains("6.0.0")
 
 
@@ -44,7 +46,7 @@ def test_flashinfer_does_not_install_mismatched_cubin_wheel() -> None:
         requirement.name: requirement
         for requirement in map(Requirement, project["project"]["optional-dependencies"]["local"])
     }
-    assert local["flashinfer-python"].specifier.contains("0.7.0.post1")
+    assert local["flashinfer-python"].specifier.contains("0.7.3")
     assert "flashinfer-cubin" not in local
     lock = tomllib.loads((PROJECT_ROOT / "uv.lock").read_text())
     assert "flashinfer-cubin" not in {package["name"] for package in lock["package"]}
@@ -60,8 +62,13 @@ def test_lock_uses_quack_compatible_with_vllm_required_cutlass() -> None:
 
 
 def test_locked_cuda_stack_satisfies_vendor_requirements() -> None:
-    """Detect overrides that make a project lock installable but break plain pip resolution."""
+    """Only the Torch pins of the OCR wheel are replaced when rebuilding from source."""
+    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
     lock = tomllib.loads((PROJECT_ROOT / "uv.lock").read_text())
+    overrides = {
+        requirement.name: requirement
+        for requirement in map(Requirement, project["tool"]["uv"]["override-dependencies"])
+    }
     runtime_names = {"torch", "torchvision", "nvidia-cutlass-dsl", "quack-kernels", "flashinfer-python"}
     for vendor in ("vllm", "quack-kernels", "nemotron-ocr"):
         try:
@@ -72,11 +79,36 @@ def test_locked_cuda_stack_satisfies_vendor_requirements() -> None:
             requirement = Requirement(requirement_text)
             if requirement.name not in runtime_names or (requirement.marker and not requirement.marker.evaluate()):
                 continue
-            locked_versions = [package["version"] for package in lock["package"] if package["name"] == requirement.name]
+            if vendor == "nemotron-ocr" and requirement.name in {"torch", "torchvision"}:
+                requirement = overrides[requirement.name]
+            locked_versions = [
+                package["version"]
+                for package in lock["package"]
+                if package["name"] == requirement.name
+                and (
+                    not package.get("resolution-markers")
+                    or any(Marker(marker).evaluate() for marker in package["resolution-markers"])
+                )
+            ]
             assert locked_versions, requirement.name
             assert all(
                 requirement.specifier.contains(version) for version in locked_versions
             ), f"Locked {requirement.name}={locked_versions} conflicts with {vendor}'s {requirement}"
+
+
+def test_lock_keeps_macos_torch_wheels() -> None:
+    lock = tomllib.loads((PROJECT_ROOT / "uv.lock").read_text())
+    for name, prefix in (("torch", "2.14."), ("torchvision", "0.29.")):
+        assert any(
+            package["name"] == name
+            and package["version"].startswith(prefix)
+            and any(
+                Marker(marker).evaluate({"sys_platform": "darwin", "platform_machine": "arm64"})
+                for marker in package.get("resolution-markers", [])
+            )
+            and any("macosx" in wheel["url"] for wheel in package["wheels"])
+            for package in lock["package"]
+        ), name
 
 
 def test_lock_uses_portable_artifact_sources() -> None:

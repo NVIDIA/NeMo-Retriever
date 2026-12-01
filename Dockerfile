@@ -143,12 +143,19 @@ WORKDIR /workspace
 ENV PYTHONUNBUFFERED=1
 ENV VIRTUAL_ENV=/opt/retriever_runtime
 ENV PATH=/opt/retriever_runtime/bin:$PATH
+ENV CUDA_HOME=/usr/local/cuda
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      clang libboost-dev libomp-dev \
+    && apt-get clean
 
 SHELL ["/bin/bash", "-c"]
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/uv \
     . /opt/retriever_runtime/bin/activate \
-    && uv pip install -e "./nemo_retriever[service,local,multimedia]" \
+    && TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0;10.0;12.0+PTX" \
+       uv sync --project nemo_retriever --active --locked --inexact --no-default-groups \
+       --extra service --extra local --extra multimedia \
     && if [ "${DOWNLOAD_DEFAULT_TOKENIZER}" = "True" ]; then \
          python -c "from nemo_retriever.common.modality.txt.split import DEFAULT_TOKENIZER_MODEL_ID; from nemo_retriever.models.inference.embedding_input import resolve_embedding_input_policy; resolve_embedding_input_policy(DEFAULT_TOKENIZER_MODEL_ID, configured_max_tokens=8192, input_type='passage')"; \
        fi

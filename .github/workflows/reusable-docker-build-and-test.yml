@@ -256,9 +256,9 @@ jobs:
             COV_ARGS=""
           fi
 
-          # Use uv so pyproject uv sources are honored for nightly Nemotron packages.
+          INSTALL_CMD="BUILD_CPP_EXTENSION=0 uv sync --project nemo_retriever --active --locked --inexact && uv pip install pytest-cov"
           if [ "${{ inputs.test-selection }}" = "full" ]; then
-            CMD="set -euo pipefail; source /opt/retriever_runtime/bin/activate; uv pip install -e \"./nemo_retriever[all,dev]\" && uv pip install pytest pytest-cov && python -m pytest -m \"$MARKERS\" $COV_ARGS nemo_retriever/tests"
+            CMD="set -euo pipefail; source /opt/retriever_runtime/bin/activate; $INSTALL_CMD && python -m pytest -m \"$MARKERS\" $COV_ARGS nemo_retriever/tests"
           else
             N="${{ inputs.random-count }}"
             # Read node IDs into an array instead of word-splitting the file, so
@@ -267,7 +267,7 @@ jobs:
             # silently collect the whole suite, which never finishes under QEMU.
             CMD="set -euo pipefail; \
               source /opt/retriever_runtime/bin/activate; \
-              uv pip install -e \"./nemo_retriever[all,dev]\" && uv pip install pytest pytest-cov; \
+              $INSTALL_CMD; \
               python -m pytest --collect-only -q $TEST_PATHS | grep '::' | shuf -n \"$N\" > /tmp/selected-tests.txt; \
               SELECTED=(); while IFS= read -r t; do SELECTED+=(\"\$t\"); done < /tmp/selected-tests.txt; \
               if [ \${#SELECTED[@]} -eq 0 ]; then echo 'No tests were selected' >&2; exit 1; fi; \

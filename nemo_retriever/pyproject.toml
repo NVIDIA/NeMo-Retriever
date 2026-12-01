@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 managed = true
 package = true
-no-build-package = ["nemotron-ocr"]
+no-binary-package = ["nemotron-ocr"]
 # The complete dependency graph, including `local`, must resolve on both Linux
 # architectures. Windows x64 and macOS ARM64 support only the base install
 # and are validated separately by CI.
@@ -31,8 +31,11 @@ override-dependencies = [
   "requests>=2.33.0",
   "idna>=3.15",
   "pydantic-settings>=2.14.2",
-  "vllm==0.32.0; sys_platform == 'linux'",
-  "transformers>=5.17.0,<5.20",
+  "vllm==0.34.0; sys_platform == 'linux'",
+  "transformers>=5.19.0,<5.20",
+  # nemotron-ocr 2.0.3 declares the Torch versions used for its published wheels.
+  "torch>=2.14.0,<2.15",
+  "torchvision>=0.29.0,<0.30",
   "ray>=2.56.1",
   "nltk>=3.10.3",
   "litellm>=1.102.0rc2",
@@ -42,6 +45,15 @@ override-dependencies = [
   # The 'never' marker makes uv treat this as unsatisfiable on all platforms.
   "opencv-python ; sys_platform == 'never'",
 ]
+
+[tool.uv.extra-build-dependencies]
+nemotron-ocr = [{ requirement = "torch", match-runtime = true }]
+
+[tool.uv.extra-build-variables]
+# OCR 2.0.3 hard-codes C++17 after CXXFLAGS; Torch 2.14 requires C++20.
+# Match GCC's handling of narrowing conversions in the OCR sources.
+# OCR passes -fopenmp only at compile time, so explicitly link Clang's OpenMP runtime.
+nemotron-ocr = { CXX = "clang++", CCC_OVERRIDE_OPTIONS = "#x-std=c++17 +-std=c++20 +-Wno-c++11-narrowing", NVCC_APPEND_FLAGS = "-std=c++20", LDFLAGS = "-Wl,--no-as-needed,-l:libomp.so.5,--as-needed" }
 
 [project]
 name = "nemo-retriever"
@@ -146,17 +158,16 @@ service = [
 
 # ── Local model inference (GPU assumed; torch resolves to CUDA on Linux) ─────
 # OCR requires a native-extension rebuild for the pinned Torch minor version.
-# Select the published Torch 2.13 build or a newer compatible OCR release.
 local = [
-  "transformers>=5.17.0,<5.20",
+  "transformers>=5.19.0,<5.20",
   "accelerate==1.15.0",
   "opencv-python-headless>=4.8.0",
-  "torch==2.13.0; sys_platform == 'linux'",
-  "torch==2.13.0; sys_platform == 'win32'",
-  "torch==2.13.0; sys_platform == 'darwin'",
-  "torchvision==0.28.0; sys_platform == 'linux'",
-  "torchvision==0.28.0; sys_platform == 'win32'",
-  "torchvision==0.28.0; sys_platform == 'darwin'",
+  "torch==2.14.0; sys_platform == 'linux'",
+  "torch==2.14.0; sys_platform == 'win32'",
+  "torch>=2.14.0,<2.15; sys_platform == 'darwin'",
+  "torchvision==0.29.0; sys_platform == 'linux'",
+  "torchvision==0.29.0; sys_platform == 'win32'",
+  "torchvision>=0.29.0,<0.30; sys_platform == 'darwin'",
   "tritonclient",
   "einops",
   "easydict",
@@ -172,10 +183,10 @@ local = [
   # vLLM compiles CUDA kernels at runtime via torch inductor (requires Python.h).
   # Use a uv-managed Python (`uv python install 3.12`) so headers are available;
   # system Python installs typically omit them and will fail with InductorError.
-  "vllm==0.32.0; sys_platform == 'linux'",
+  "vllm==0.34.0; sys_platform == 'linux'",
   # Keep CUDA kernel packages aligned with the vLLM runtime.
   "quack-kernels==0.6.5; sys_platform == 'linux'",
-  "flashinfer-python==0.7.0.post1; sys_platform == 'linux'",
+  "flashinfer-python==0.7.3; sys_platform == 'linux'",
 ]
 
 # ── Multimedia — audio/ASR and SVG rendering ────────────────────────────────
