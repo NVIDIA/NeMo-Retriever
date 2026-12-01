@@ -11,9 +11,7 @@ When you omit the local embedding model, the library selects a checkpoint as fol
 - For in-process inference with the default `vllm` backend, it selects `nvidia/Nemotron-3.5-Embed-1B-NVFP4` when every visible CUDA device supports native NVFP4.
 - On other supported local GPUs, it selects `nvidia/Nemotron-3.5-Embed-1B-BF16`.
 - With the `hf` backend, it selects the BF16 checkpoint. The compressed-tensors NVFP4 checkpoint requires vLLM.
-- For Ray batch GPU execution, automatic selection uses BF16 because cluster GPU counts do not establish worker GPU architectures. Explicit Nemotron 3.5 precision checkpoint IDs remain unchanged; select Nemotron 3.5 NVFP4 only when every eligible worker supports it.
-
-The `retriever ingest batch` CLI treats explicit Nemotron 3 precision IDs as the logical Nemotron 3 model and selects BF16.
+- For single-node Ray batch GPU execution with `vllm`, automatic selection uses NVFP4 when every visible CUDA device has compute capability major 10 or later, and BF16 otherwise. Explicit Nemotron 3.5 precision checkpoint IDs remain unchanged.
 
 The default modality remains `text`. Nemotron 3.5 also supports `image` and `text_image` inputs when you explicitly select those modalities.
 
@@ -29,7 +27,7 @@ Before changing an existing index's model or precision, validate retrieval quali
 
 ## Hosted embedding defaults
 
-Hosted embedding retains the text-only Nemotron 3 Embed 1B default, with logical model ID `nvidia/nemotron-3-embed-1b`. An explicitly selected Nemotron 3 model also retains its existing local resolution behavior.
+Hosted embedding retains the text-only Nemotron 3 Embed 1B default, with logical model ID `nvidia/nemotron-3-embed-1b`.
 
 When graph execution selects the CPU embedding actor without an explicit endpoint, it calls `https://integrate.api.nvidia.com/v1/embeddings`. This hosted fallback retains the Nemotron 3 default and records that model on the index. Set `NVIDIA_API_KEY` or `NGC_API_KEY` before ingest.
 
@@ -209,6 +207,26 @@ The embedding stage records per-row counts in
 row, it also logs a summary with `input_rows`, `output_rows`, `overlength`,
 `split`, `split_children`, `truncated`, `failed`, `embedded`, and `unembedded`.
 The deterministic split policy reports `truncated=0`.
+
+## Local Nemotron 3.5 vLLM cache recovery { #local-vllm-multimodal-cache-recovery }
+
+Local Nemotron 3.5 embedding models with the `vllm` backend use the asynchronous embedding adapter.
+When a request through this adapter returns a retryable
+`multimodal_cache_miss` response, the adapter retries that request once.
+The retry reprocesses the original input with a fresh request ID and
+resends the image data without relying on cached processor references.
+Successful requests in the same batch are not repeated, and results retain
+their original input order. Recovery does not restart the engine, disable
+caching globally, discard inputs, or substitute embedding vectors.
+
+The asynchronous adapter raises `RuntimeError` for other error responses, including
+non-retryable cache misses, or when the retry still reports a cache miss.
+An embedding request that returns no output also raises `RuntimeError`.
+Check the vLLM engine logs for details. If the failure repeats, report it
+with those logs.
+Embedding validation and ingestion failure handling remain active. The vector
+database boundary still refuses mixed partial writes when searchable rows are
+missing embeddings.
 
 ## Example with Embedding Structured Elements as Text + Images { #example-with-embedding-structured-elements-as-text-images }
 
