@@ -10,6 +10,7 @@ Behavior:
   so a platform/Python matrix can emit the identical sdist exactly once).
 - Optional ``--set-requires-python`` relaxes ``[project].requires-python`` so wheels
   built on a Python matrix stay pip-installable on every targeted interpreter.
+- Optional ``--source-revision`` checks out an exact source commit before patching.
 - Optional ``--auditwheel-repair`` rewrites ``linux_*`` wheels to ``manylinux_*`` for PyPI.
 - Optionally uploads to (Test)PyPI via twine.
 
@@ -713,15 +714,91 @@ def _ensure_clean_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _clone_repo(repo_url: str, dest: Path) -> None:
+def _source_revision(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        raise argparse.ArgumentTypeError("source revision must be a full 40-character Git commit SHA")
+    return value.lower()
+
+
+def _clone_repo(repo_url: str, dest: Path, *, revision: str | None = None) -> str:
     env = os.environ.copy()
     # Do not download large LFS objects.
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
     _run(["git", "clone", "--depth", "1", repo_url, str(dest)], env=env)
+    if revision is not None:
+        _run(["git", "fetch", "--depth", "1", "origin", revision], cwd=dest, env=env)
+        _run(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=dest, env=env)
+    resolved = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dest, env=env, text=True).strip()
+    if revision is not None and resolved.lower() != revision.lower():
+        raise RuntimeError(f"Requested source commit {revision}, but checked out {resolved}")
+    return resolved
 
 
 def _looks_like_python_project(project_dir: Path) -> bool:
     return (project_dir / "pyproject.toml").exists() or (project_dir / "setup.cfg").exists()
+
+
+def _patch_hatch_core_metadata_version(project_dir: Path, version: str) -> bool:
+    path = project_dir / "pyproject.toml"
+    original = _read_text(path)
+    config = tomllib.loads(original)
+    if config.get("build-system", {}).get("build-backend") != "hatchling.build":
+        raise ValueError("--hatch-core-metadata-version requires the hatchling.build backend")
+    text = original
+    for target in ("wheel", "sdist"):
+        pattern = rf"(?ms)^(\[tool\.hatch\.build\.targets\.{target}\][^\n]*\n)(.*?)(?=^\[|\Z)"
+        match = re.search(pattern, text)
+        entry = f'core-metadata-version = "{version}"\n'
+        if match:
+            body = match.group(2)
+            if re.search(r"(?m)^core-metadata-version\s*=", body):
+                body = re.sub(r"(?m)^core-metadata-version\s*=.*$", entry.rstrip(), body)
+            else:
+                body = entry + body
+            text = text[: match.start()] + match.group(1) + body + text[match.end() :]
+        else:
+            text = text.rstrip() + f"\n\n[tool.hatch.build.targets.{target}]\n" + entry
+    if text == original:
+        return False
+    tomllib.loads(text)
+    _write_text(path, text)
+    return True
+
+
+def _patch_ocr_cxx_standard(project_dir: Path, standard: str) -> bool:
+    """Set the native OCR extension standard in the packaged build script.
+
+    Args:
+        project_dir: Nemotron OCR Python project containing its build script.
+        standard: "c++17" or "c++20" for both host and CUDA compilation.
+
+    Returns:
+        True when the script changed, or False when it already uses the standard.
+
+    Raises:
+        ValueError: If the standard or project is unsupported, or the upstream
+            build script changed and the adapter must be updated.
+        OSError: If project metadata or the build script cannot be read or written.
+    """
+    if standard not in {"c++17", "c++20"}:
+        raise ValueError("OCR C++ standard must be c++17 or c++20.")
+    metadata = tomllib.loads(_read_text(project_dir / "pyproject.toml"))
+    if metadata.get("project", {}).get("name") != "nemotron-ocr":
+        raise ValueError("--ocr-cxx-standard requires the nemotron-ocr project.")
+    path = project_dir / "scripts" / "build-extension.py"
+    original = _read_text(path)
+    pattern = r'(?m)^common_args = \["-std=c\+\+(?:17|20)"\]$'
+    replacement = f'common_args = ["-std={standard}"]'
+    updated, count = re.subn(pattern, replacement, original)
+    if count != 1:
+        raise ValueError(
+            f"Cannot locate the expected OCR C++ standard in {path}. "
+            "Update the OCR build adapter for the pinned source before publishing."
+        )
+    if updated == original:
+        return False
+    _write_text(path, updated)
+    return True
 
 
 def _auto_project_subdir(repo_dir: Path, repo_id: str) -> str:
@@ -983,6 +1060,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo-id", required=True, help="Short identifier for logs/paths")
     ap.add_argument("--repo-url", required=True, help="HF git repo URL, e.g. https://huggingface.co/nvidia/xxx")
+    ap.add_argument(
+        "--source-revision",
+        type=_source_revision,
+        default=None,
+        help="Build this exact 40-character source Git commit SHA instead of the default branch HEAD.",
+    )
     ap.add_argument("--work-dir", default=".work", help="Workspace temp dir")
     ap.add_argument("--dist-dir", default="dist-out", help="Where to collect artifacts")
     ap.add_argument(
@@ -1086,6 +1169,17 @@ def main() -> int:
         help="Patch hatch_build.py so hatchling emits a platform-specific wheel (not py3-none-any)",
     )
     ap.add_argument(
+        "--hatch-core-metadata-version",
+        default=None,
+        help="Set Hatch's wheel and sdist core metadata version explicitly (e.g. '2.4').",
+    )
+    ap.add_argument(
+        "--ocr-cxx-standard",
+        choices=("c++17", "c++20"),
+        default=None,
+        help="Set the packaged OCR extension's C++ standard for host and CUDA compilation.",
+    )
+    ap.add_argument(
         "--auditwheel-repair",
         action="store_true",
         help="Run auditwheel repair on built wheels (manylinux tag; needed for PyPI)",
@@ -1118,7 +1212,8 @@ def main() -> int:
         shutil.rmtree(repo_dir)
 
     print(f"=== Cloning {args.repo_url} -> {repo_dir} ===")
-    _clone_repo(args.repo_url, repo_dir)
+    resolved_revision = _clone_repo(args.repo_url, repo_dir, revision=args.source_revision)
+    print(f"=== Source commit: {resolved_revision} ===", flush=True)
 
     version_mode = "release" if args.release_version is not None else "nightly"
     print(f"=== Attempting {version_mode} version patch ===")
@@ -1179,6 +1274,11 @@ def main() -> int:
     if args.hatch_force_platform_wheel:
         if not _patch_hatch_build_force_platform_wheel(project_dir):
             print("hatch-force-platform-wheel: no applicable hatch_build.py patch applied")
+
+    if args.hatch_core_metadata_version is not None:
+        _patch_hatch_core_metadata_version(project_dir, args.hatch_core_metadata_version)
+    if args.ocr_cxx_standard is not None:
+        _patch_ocr_cxx_standard(project_dir, args.ocr_cxx_standard)
 
     print("=== Building sdist + wheel ===")
     out_dir = dist_root / args.repo_id
