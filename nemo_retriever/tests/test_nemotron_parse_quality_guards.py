@@ -272,6 +272,17 @@ def test_fallback_keeps_lines_matched_only_across_structured_rows() -> None:
     assert dropped == 1
 
 
+def test_fallback_keeps_fact_not_present_in_matching_table_row() -> None:
+    from nemo_retriever.operators.extract.parse.nemotron_parse import _drop_structured_lines
+
+    kept, dropped = _drop_structured_lines(
+        "Sales 2024 100\nSales  2023 100 Costs 2024 200",
+        ["| Sales | 2023 | 100 | Costs | 2024 | 200 |"],
+    )
+    assert kept == "Sales 2024 100"
+    assert dropped == 1
+
+
 def test_empty_native_response_falls_back_to_text_layer() -> None:
     class _NativeClient:
         def invoke_parse_pages(self, *, image_b64_list, **kwargs):

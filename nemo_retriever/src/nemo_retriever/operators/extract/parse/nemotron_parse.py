@@ -33,6 +33,7 @@ import traceback
 
 import numpy as np
 import pandas as pd
+from bs4 import BeautifulSoup
 
 from nemo_retriever.common.modality.parse.nemotron_parse_postprocessing import (
     extract_classes_bboxes,
@@ -178,31 +179,34 @@ def _words(text: Any) -> List[str]:
     return _RE_WORD.findall(text.lower()) if isinstance(text, str) else []
 
 
-_RE_TOKEN = re.compile(r"\w+", re.UNICODE)
-_RE_STRUCTURED_ROW = re.compile(r"\n|</tr>", re.IGNORECASE)
+def _structured_lines(text: str) -> List[str]:
+    if "<table" in text.lower():
+        return [
+            " ".join(cell.get_text() for cell in row.find_all(["th", "td"], recursive=False))
+            for row in BeautifulSoup(text, "html.parser").find_all("tr")
+        ]
+    lines = [line.strip() for line in text.splitlines()]
+    return [line[1:-1].replace("|", " ") if line.startswith("|") and line.endswith("|") else line for line in lines]
 
 
 def _drop_structured_lines(native_text: str, structured_texts: List[str]) -> Tuple[str, int]:
     """Remove native text-layer lines already present in Parse table, chart, or infographic text.
 
-    A line is removed only when every one of its tokens occurs in a single
-    structured row (a line, or an HTML table row), so fallback page text does
-    not repeat table cells that the page's structured regions already carry,
-    while tokens matched across different rows or regions keep the line.
+    Remove a line only if it matches one structured line or table row after
+    removing table markup and normalizing whitespace.
     """
-    rows = [set(_RE_TOKEN.findall(row.lower())) for text in structured_texts for row in _RE_STRUCTURED_ROW.split(text)]
-    rows = [row for row in rows if row]
+    rows = {" ".join(line.split()) for text in structured_texts for line in _structured_lines(text)}
+    rows.discard("")
     if not rows:
         return native_text, 0
     kept: List[str] = []
     dropped = 0
     for line in native_text.splitlines():
-        tokens = set(_RE_TOKEN.findall(line.lower()))
-        if tokens and any(tokens <= row for row in rows):
+        if " ".join(line.split()) in rows:
             dropped += 1
             continue
         kept.append(line)
-    return "\n".join(kept), dropped
+    return "\n".join(kept) if dropped else native_text, dropped
 
 
 def _text_layer_fallback(parse_text: Optional[str], native_text: Any, min_overlap: float) -> bool:
