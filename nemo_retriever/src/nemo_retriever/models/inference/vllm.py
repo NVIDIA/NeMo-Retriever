@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 VLLM_DTYPE = "bfloat16"
 VLLM_ATTENTION_BACKEND = "FLASH_ATTN"
 VLLM_DEEP_GEMM_WARMUP_DEFAULT = "skip"
+VLLM_USE_FLASHINFER_SAMPLER_DEFAULT = "0"
 VLLM_BUILD_ATTEMPTS = 3
 ENGINE_EXIT_TIMEOUT_S = 30
 
@@ -54,6 +55,10 @@ def apply_vllm_startup_defaults(*, tensor_parallel_size: int = 1) -> None:
     # ahead-of-time warmup path, which may fail before local inference starts
     # when the optional DeepGEMM/CUDA-toolkit stack is not discoverable.
     os.environ.setdefault("VLLM_DEEP_GEMM_WARMUP", VLLM_DEEP_GEMM_WARMUP_DEFAULT)
+    # FlashInfer's sampling kernels are JIT-compiled with nvcc on first use, so
+    # engines fail to start on hosts without a CUDA toolkit. vLLM's native
+    # sampler needs no compilation.
+    os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", VLLM_USE_FLASHINFER_SAMPLER_DEFAULT)
 
     tp = int(tensor_parallel_size)
     if tp > 1 and not nvlink_is_available(tensor_parallel_size=tp):
@@ -356,6 +361,9 @@ class AsyncEmbedEngine:
 
         Raises
         ------
+        RuntimeError
+            A structured request error, including a retryable multimodal cache
+            miss that persists after one retry with the original media attached.
         Exception
             The first error a prompt raises in the engine. The other prompts of
             this call are cancelled before it propagates.
@@ -368,16 +376,38 @@ class AsyncEmbedEngine:
 
         engine = self.engine
         tok_params = engine.renderer.default_cmpl_tok_params.with_kwargs(**(tokenization_kwargs or {}))
+        failure_guidance = (
+            "Check the vLLM engine logs for details. If this repeats, report the failure with those logs."
+        )
 
         async def one(prompt: Any, request_id: str) -> Any:
-            (engine_input,) = engine.renderer.render_cmpl([parse_model_prompt(engine.model_config, prompt)], tok_params)
-            params = (pooling_params or PoolingParams()).clone()
-            if params.task is None:
-                params.task = "embed"
-            output = None
-            async for output in engine.encode(engine_input, params, request_id):
-                pass
-            return output
+            for attempt in range(2):
+                # A prepared cache reference cannot recover a missing engine-side
+                # image. Rerender the original prompt and attach media on retry.
+                render_options = {"skip_mm_cache": True} if attempt else {}
+                (engine_input,) = engine.renderer.render_cmpl(
+                    [parse_model_prompt(engine.model_config, prompt)], tok_params, **render_options
+                )
+                params = (pooling_params or PoolingParams()).clone()
+                if params.task is None:
+                    params.task = "embed"
+                current_id = request_id if not attempt else f"nrl-embed-{os.getpid()}-{next(self._ids)}"
+                output = None
+                async for output in engine.encode(engine_input, params, current_id):
+                    pass
+                recovery = " after cache-recovery retry" if attempt else ""
+                if output is None:
+                    raise RuntimeError(f"vLLM embedding request returned no output{recovery}. {failure_guidance}")
+                error = getattr(output, "error", None)
+                if error is None:
+                    return output
+                code = getattr(error, "code", "unknown")
+                if not attempt and code == "multimodal_cache_miss" and getattr(error, "retryable", False):
+                    logger.warning("Retrying vLLM embedding request after a multimodal processor cache miss")
+                    continue
+                raise RuntimeError(
+                    f"vLLM embedding request failed{recovery} ({code}): {error.message}. {failure_guidance}"
+                )
 
         async def run_all() -> list[Any]:
             try:
