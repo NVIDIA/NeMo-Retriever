@@ -85,8 +85,8 @@ def dedup_images(
     2. **Bbox IoU dedup** (``bbox_iou=True``): drop images whose
        ``bbox_xyxy_norm`` overlaps a ``table``, ``chart`` or ``infographic``
        entry with IoU >= ``iou_threshold`` (prefer structured content).
-       Each infographic records in ``absorbed_images`` how many dropped images
-       it overlaps, so captioning still describes it.
+       Every infographic records in ``absorbed_images`` how many dropped
+       images it overlaps (0 when none), so captioning still describes it.
 
     Returns a new DataFrame; ``batch_df`` is not modified. Every ``images`` and
     ``infographic`` cell in the result is a plain list.
@@ -119,7 +119,7 @@ def dedup_images(
             [
                 (
                     {**item, "absorbed_images": int(item.get("absorbed_images") or 0) + count}
-                    if count and isinstance(item, dict)
+                    if isinstance(item, dict)
                     else item
                 )
                 for item, count in zip(infographics, absorbed)

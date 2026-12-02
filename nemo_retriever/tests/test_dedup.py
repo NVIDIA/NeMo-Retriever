@@ -103,7 +103,7 @@ class TestBboxIouDedup:
         result = dedup_images(df, content_hash=False, bbox_iou=True, iou_threshold=0.45)
         assert result.iloc[0]["images"] == []
         assert result.iloc[0]["infographic"][0]["absorbed_images"] == 1
-        assert "absorbed_images" not in result.iloc[0]["infographic"][1]
+        assert result.iloc[0]["infographic"][1]["absorbed_images"] == 0
 
     def test_keeps_image_below_threshold(self):
         df = _make_df(
