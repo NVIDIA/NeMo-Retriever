@@ -969,6 +969,12 @@ backend. Standalone scripts that start vLLM must guard execution with
 `if __name__ == "__main__":` to avoid rerunning inference in spawned workers.
 
 The local adapter uses the checkpoint's processor and reranking chat template.
+For Nemotron 3.5 with `vllm`, NRL constructs the scoring head directly and loads
+its trained weights from the checkpoint. It does not require a Transformers
+`AutoModelForSequenceClassification` mapping or separate classifier
+registration. The adapter uses bidirectional attention and mean pooling, and
+returns raw relevance logits without a sigmoid activation.
+
 Text remains the default modality; switching the checkpoint does not
 automatically add page images. Supply images explicitly when you need visual
 reranking. The library's local profile limits input to 10,240 tokens, including

@@ -7,16 +7,47 @@
 from collections.abc import Iterable
 
 import torch
+from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import EncoderOnlyAttention
-from vllm.model_executor.models.transformers import TransformersMultiModalForSequenceClassification
+from vllm.model_executor.layers.pooler import DispatchPooler
+from vllm.model_executor.models.transformers import TransformersMultiModalEmbeddingModel
+from vllm.model_executor.models.transformers.pooling import ClassifierWithReshape
 
 from nemo_retriever.models.inference.nemotron35_vllm import validate_bidirectional_config
 
 
-class NRLNemotron35RerankModel(TransformersMultiModalForSequenceClassification):
+class _RerankClassifier(ClassifierWithReshape, torch.nn.Linear):
+    """Retain the sequence dimension used by vLLM's classification head."""
+
+
+class NRLNemotron35RerankModel(TransformersMultiModalEmbeddingModel):
     """Use mean pooling and the checkpoint's trained head without a sigmoid."""
 
     default_seq_pooling_type: str = "MEAN"
+    score_type = "cross-encoder"
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        """Build the checkpoint's single-logit head without an HF classifier lookup.
+
+        The multimodal backbone still uses vLLM's Transformers integration.
+        Classification metadata may be absent from quantized checkpoints, so
+        construct the known N3.5 head directly instead of asking Transformers
+        to instantiate an entire sequence-classification model on meta.
+
+        Raises:
+            ValueError: If the checkpoint does not have one label; select a compatible
+                single-logit Nemotron 3.5 reranking checkpoint.
+        """
+        if vllm_config.model_config.hf_config.num_labels != 1:
+            raise ValueError("N3.5 reranking requires one label; select a single-logit reranking checkpoint.")
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Register the head before its pooler alias to retain classifier.weight
+        # as the canonical parameter name for loading and model inspection.
+        del self.pooler
+        with torch.device("meta"):
+            self.classifier = _RerankClassifier(self.text_config.hidden_size, 1, bias=False)
+        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
+        self.pooler = DispatchPooler.for_seq_cls(self.model_config.pooler_config, classifier=self.classifier)
 
     def _get_attn_cls(self) -> type[EncoderOnlyAttention]:
         """Select bidirectional attention using the vLLM 0.32 construction hook.
