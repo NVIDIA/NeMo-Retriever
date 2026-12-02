@@ -80,6 +80,9 @@ def test_conform_leaves_undeclared_columns_alone() -> None:
 
 @pytest.fixture(scope="module")
 def local_ray():
+    if ray.is_initialized():
+        yield
+        return
     ray.init(address="local", num_cpus=2, num_gpus=0, include_dashboard=False, log_to_driver=False)
     yield
     ray.shutdown()
