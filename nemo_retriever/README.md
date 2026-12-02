@@ -42,11 +42,12 @@ In your terminal, run the following commands from any location.
 
 **Local GPU (Linux)**
 
-> **Source checkout.** Use the lockfile for local GPU inference with vLLM 0.34,
-> Torch 2.14, Torchvision 0.29, and Transformers 5.19. It builds the Nemotron
-> OCR extension from source against the locked Torch version. Plain pip
-> installation of this checkout's `[local]` extra requires an OCR release
-> that supports Torch 2.14.
+> **Source checkout.** Use `uv sync --locked` for local GPU inference with
+> vLLM 0.34 and Transformers 5.19. On Linux x86_64, the lockfile selects
+> CUDA 13.4 wheels for Torch 2.15, nightly Torchvision 0.30, and TorchAudio
+> 2.11.1. Linux ARM64 retains CUDA 13.0 wheels for Torch 2.14 and
+> Torchvision 0.29. The lockfile rebuilds the Nemotron OCR extension from
+> source. Plain pip does not apply the dependency overrides for this checkout.
 
 On Linux, the candidate lockfile also upgrades FastMCP to 4.1.6 and MCP to
 2.3.0 for vLLM compatibility. This affects base and service installs
@@ -115,14 +116,12 @@ For local GPU inference with Nemotron Parse, combine the extras as `nemo-retriev
 
 2. Verify CUDA builds for Torch and Torchvision (local GPU only)
 
-The source checkout requires Torch 2.14.0 and Torchvision 0.29.0 on Linux.
-If you need to replace CPU wheels, reinstall matching CUDA 13.0 builds with
-the following commands. For a published release, use the versions required
-by that release instead.
+For a source checkout, check the installed versions. If they do not match
+the lockfile for your architecture, repeat the locked sync. For a published
+release, use the versions required by that release.
 
 ```bash
-uv pip uninstall torch torchvision
-uv pip install torch==2.14.0 torchvision==0.29.0 -i https://download.pytorch.org/whl/cu130
+python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__)"
 ```
 
 Skip this step if you are using remote NIM inference only.

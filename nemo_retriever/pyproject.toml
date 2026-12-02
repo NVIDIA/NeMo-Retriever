@@ -6,6 +6,9 @@ build-backend = "setuptools.build_meta"
 managed = true
 package = true
 no-binary-package = ["nemotron-ocr"]
+# Build OCR against the installed CUDA Torch wheel instead of resolving Torch
+# again through Hatch's build hook.
+no-build-isolation-package = ["nemotron-ocr"]
 # The complete dependency graph, including `local`, must resolve on both Linux
 # architectures. Windows x64 and macOS ARM64 support only the base install
 # and are validated separately by CI.
@@ -33,9 +36,13 @@ override-dependencies = [
   "pydantic-settings>=2.14.2",
   "vllm==0.34.0; sys_platform == 'linux'",
   "transformers>=5.19.0,<5.20",
-  # nemotron-ocr 2.0.3 declares the Torch versions used for its published wheels.
-  "torch>=2.14.0,<2.15",
-  "torchvision>=0.29.0,<0.30",
+  # Override the Torch pins from vLLM and the published OCR wheels on Linux x86_64.
+  "torch==2.15.0+cu134; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torchvision==0.30.0.dev20261007+cu134; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torchaudio==2.11.1+cu134; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torchaudio==2.11.0; sys_platform != 'linux' or platform_machine != 'x86_64'",
+  "torch>=2.14.0,<2.15; sys_platform != 'linux' or platform_machine != 'x86_64'",
+  "torchvision>=0.29.0,<0.30; sys_platform != 'linux' or platform_machine != 'x86_64'",
   "ray>=2.56.1",
   "nltk>=3.10.3",
   "litellm>=1.102.0rc2",
@@ -46,11 +53,8 @@ override-dependencies = [
   "opencv-python ; sys_platform == 'never'",
 ]
 
-[tool.uv.extra-build-dependencies]
-nemotron-ocr = [{ requirement = "torch", match-runtime = true }]
-
 [tool.uv.extra-build-variables]
-# OCR 2.0.3 hard-codes C++17 after CXXFLAGS; Torch 2.14 requires C++20.
+# OCR 2.0.3 hard-codes C++17 after CXXFLAGS; the pinned Torch headers require C++20.
 # Match GCC's handling of narrowing conversions in the OCR sources.
 # OCR passes -fopenmp only at compile time, so explicitly link Clang's OpenMP runtime.
 nemotron-ocr = { CXX = "clang++", CCC_OVERRIDE_OPTIONS = "#x-std=c++17 +-std=c++20 +-Wno-c++11-narrowing", NVCC_APPEND_FLAGS = "-std=c++20", LDFLAGS = "-Wl,--no-as-needed,-l:libomp.so.5,--as-needed" }
@@ -162,10 +166,12 @@ local = [
   "transformers>=5.19.0,<5.20",
   "accelerate==1.15.0",
   "opencv-python-headless>=4.8.0",
-  "torch==2.14.0; sys_platform == 'linux'",
+  "torch==2.15.0+cu134; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torch==2.14.0; sys_platform == 'linux' and platform_machine == 'aarch64'",
   "torch==2.14.0; sys_platform == 'win32'",
   "torch>=2.14.0,<2.15; sys_platform == 'darwin'",
-  "torchvision==0.29.0; sys_platform == 'linux'",
+  "torchvision==0.30.0.dev20261007+cu134; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torchvision==0.29.0; sys_platform == 'linux' and platform_machine == 'aarch64'",
   "torchvision==0.29.0; sys_platform == 'win32'",
   "torchvision>=0.29.0,<0.30; sys_platform == 'darwin'",
   "tritonclient",
@@ -178,6 +184,10 @@ local = [
   "nemotron-page-elements-v3>=3.0.1,<4",
   "nemotron-table-structure-v1>=1.0.0,<2",
   "nemotron-ocr>=2.0.3,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "hatchling>=1.33.0; sys_platform == 'linux'",
+  "editables; sys_platform == 'linux'",
+  "setuptools>=68; sys_platform == 'linux'",
+  "ninja; sys_platform == 'linux'",
   "nvidia-ml-py",
   "psutil>=5.9.0",
   # vLLM compiles CUDA kernels at runtime via torch inductor (requires Python.h).
@@ -262,14 +272,29 @@ dev = [
 version = {attr = "nemo_retriever.version.get_build_version"}
 
 [tool.uv.sources]
-# On Linux, resolve torch/torchvision from the CUDA wheel index.
+# Resolve CUDA wheels from the platform-specific PyTorch indexes.
 # On Mac, fall through to PyPI to get CPU wheels.
 torch = [
-  { index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+  { index = "pytorch-cu134", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+  { index = "pytorch-cu130", marker = "(sys_platform == 'linux' and platform_machine == 'aarch64') or sys_platform == 'win32'" },
 ]
 torchvision = [
-  { index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+  { index = "pytorch-nightly-cu134", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+  { index = "pytorch-cu130", marker = "(sys_platform == 'linux' and platform_machine == 'aarch64') or sys_platform == 'win32'" },
 ]
+torchaudio = [
+  { index = "pytorch-cu134", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-nightly-cu134"
+url = "https://download.pytorch.org/whl/nightly/cu134"
+explicit = true
+
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"

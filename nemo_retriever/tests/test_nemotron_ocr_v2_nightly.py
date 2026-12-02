@@ -153,7 +153,13 @@ def test_local_extra_is_stable_and_uv_dev_group_uses_nightly_nemotron_specs() ->
 
     assert not any(dep.startswith("nemotron-ocr-v2") for dep in local_deps + dev_nemotron_deps)
     assert uv_tool["no-binary-package"] == ["nemotron-ocr"]
-    assert uv_tool["extra-build-dependencies"]["nemotron-ocr"] == [{"requirement": "torch", "match-runtime": True}]
+    assert uv_tool["no-build-isolation-package"] == ["nemotron-ocr"]
+    for build_dependency in ("hatchling", "editables", "setuptools", "ninja"):
+        assert any(
+            requirement.name == build_dependency
+            and requirement.marker == Requirement(f"{build_dependency}; sys_platform == 'linux'").marker
+            for requirement in map(Requirement, local_deps)
+        )
     assert uv_tool["extra-build-variables"]["nemotron-ocr"]["NVCC_APPEND_FLAGS"] == "-std=c++20"
     assert "nemotron-ocr" not in uv_sources
     assert "nemotron-ocr-v2" not in uv_sources

@@ -62,14 +62,16 @@ def test_lock_uses_quack_compatible_with_vllm_required_cutlass() -> None:
 
 
 def test_locked_cuda_stack_satisfies_vendor_requirements() -> None:
-    """Only the Torch pins of the OCR wheel are replaced when rebuilding from source."""
+    """Check vendor native dependencies against the platform's runtime overrides."""
     project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
     lock = tomllib.loads((PROJECT_ROOT / "uv.lock").read_text())
     overrides = {
         requirement.name: requirement
         for requirement in map(Requirement, project["tool"]["uv"]["override-dependencies"])
+        if not requirement.marker or requirement.marker.evaluate()
     }
-    runtime_names = {"torch", "torchvision", "nvidia-cutlass-dsl", "quack-kernels", "flashinfer-python"}
+    torch_packages = {"torch", "torchvision", "torchaudio"}
+    runtime_names = torch_packages | {"nvidia-cutlass-dsl", "quack-kernels", "flashinfer-python"}
     for vendor in ("vllm", "quack-kernels", "nemotron-ocr"):
         try:
             vendor_requirements = requires(vendor) or []
@@ -79,7 +81,7 @@ def test_locked_cuda_stack_satisfies_vendor_requirements() -> None:
             requirement = Requirement(requirement_text)
             if requirement.name not in runtime_names or (requirement.marker and not requirement.marker.evaluate()):
                 continue
-            if vendor == "nemotron-ocr" and requirement.name in {"torch", "torchvision"}:
+            if vendor in {"nemotron-ocr", "vllm"} and requirement.name in torch_packages:
                 requirement = overrides[requirement.name]
             locked_versions = [
                 package["version"]
@@ -94,6 +96,25 @@ def test_locked_cuda_stack_satisfies_vendor_requirements() -> None:
             assert all(
                 requirement.specifier.contains(version) for version in locked_versions
             ), f"Locked {requirement.name}={locked_versions} conflicts with {vendor}'s {requirement}"
+
+
+@pytest.mark.parametrize(
+    ("arch", "expected_versions"),
+    [
+        ("x86_64", {"torch": "2.15.0+cu134", "torchvision": "0.30.0.dev20261007+cu134", "torchaudio": "2.11.1+cu134"}),
+        ("aarch64", {"torch": "2.14.0+cu130", "torchvision": "0.29.0+cu130", "torchaudio": "2.11.0"}),
+    ],
+)
+def test_lock_keeps_platform_specific_cuda_wheels(arch: str, expected_versions: dict[str, str]) -> None:
+    lock = tomllib.loads((PROJECT_ROOT / "uv.lock").read_text())
+    platform = {"sys_platform": "linux", "platform_machine": arch}
+    for name, version in expected_versions.items():
+        assert [
+            package["version"]
+            for package in lock["package"]
+            if package["name"] == name
+            and any(Marker(marker).evaluate(platform) for marker in package["resolution-markers"])
+        ] == [version], name
 
 
 def test_lock_keeps_macos_torch_wheels() -> None:
