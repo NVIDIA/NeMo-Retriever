@@ -67,6 +67,8 @@ def nemotron_parse_page_elements(*args: Any, **kwargs: Any):
 class OCRActor(ArchetypeOperator):
     """Graph-facing OCR archetype."""
 
+    PAGE_CONTRACT_OUTPUT = True
+
     _LOCAL_OCR_SELECTOR_KEYS = frozenset({"ocr_version", "ocr_lang"})
 
     @classmethod

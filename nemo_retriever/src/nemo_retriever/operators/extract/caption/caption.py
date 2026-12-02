@@ -338,7 +338,7 @@ def _caption_one(
 
 def _has_replacing_infographic(value: Any) -> bool:
     return isinstance(value, (list, tuple, np.ndarray)) and any(
-        isinstance(item, dict) and item.get("replaces_image") for item in value
+        isinstance(item, dict) and item.get("absorbed_images") for item in value
     )
 
 
@@ -384,7 +384,7 @@ def caption_images(
     When ``caption_infographics`` is True, infographic entries are cropped
     from the page image and captioned.  The VLM caption is written to the
     ``caption`` field, preserving the existing OCR ``text``.  Infographic
-    entries marked ``replaces_image`` (an image crop deduplicated in their
+    entries with ``absorbed_images`` (image crops deduplicated in their
     favor) are captioned the same way even when ``caption_infographics`` is
     False, so the replaced image keeps a visual description.
     """
@@ -476,7 +476,7 @@ def caption_images(
                             continue
                         if item.get("caption"):
                             continue  # already captioned
-                        if not caption_infographics and not item.get("replaces_image"):
+                        if not caption_infographics and not item.get("absorbed_images"):
                             continue
                         bbox = item.get("bbox_xyxy_norm")
                         if bbox is None or len(bbox) < 4:

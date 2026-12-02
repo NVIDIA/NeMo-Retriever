@@ -668,7 +668,9 @@ def _append_ordered_transform_stages(
             graph = graph >> StoreOperator(params=store_params)
         elif stage_name == "dedup" and supports_dedup and dedup_params_enabled(dedup_params):
             dedup_kwargs = cast(dict[str, Any], dedup_params.model_dump(mode="python"))
-            graph = graph >> UDFOperator(partial(dedup_images, **dedup_kwargs), name="DedupImages")
+            graph = graph >> UDFOperator(
+                partial(dedup_images, **dedup_kwargs), name="DedupImages", page_contract_output=True
+            )
         elif stage_name == "caption" and caption_params is not None:
             graph = graph >> CaptionActor(caption_params)
         elif stage_name == "embed" and embed_params is not None:

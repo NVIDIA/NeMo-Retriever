@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -15,65 +15,60 @@ from nemo_retriever.common.params import DedupParams
 
 _STRUCTURED_COLUMNS = ("table", "chart", "infographic")
 
+BBox = Tuple[float, float, float, float]
 
-def _as_element_list(value: Any) -> Optional[List[Any]]:
-    """Return an extracted-element cell as a plain list, or ``None`` if unsupported.
 
-    Batch mode delivers structural-element cells as one-dimensional NumPy
-    object arrays (Arrow list columns converted to pandas), while inprocess
-    mode uses Python lists.
-    """
-    if isinstance(value, list):
-        return value
-    if isinstance(value, tuple):
+def _as_list(value: Any) -> List[Any]:
+    """Return an extracted-element cell as a plain list (empty when missing)."""
+    if isinstance(value, (list, tuple)):
         return list(value)
     if isinstance(value, np.ndarray) and value.ndim == 1:
         return value.tolist()
-    return None
+    return []
 
 
-def _as_bbox(value: Any) -> Optional[Tuple[float, ...]]:
-    """Return the first four bbox coordinates as a plain tuple."""
+def _bbox(item: Any) -> Optional[BBox]:
+    value = item.get("bbox_xyxy_norm") if isinstance(item, dict) else None
     if isinstance(value, np.ndarray):
         value = value.tolist()
     if not isinstance(value, (list, tuple)) or len(value) < 4:
         return None
-    return tuple(value[:4])
+    return tuple(float(v) for v in value[:4])  # type: ignore[return-value]
 
 
-def _collect_structured_bboxes(row: pd.Series) -> List[Tuple[float, ...]]:
-    """Gather all bounding boxes from tables, charts, and infographics columns."""
-    bboxes: List[Tuple[float, ...]] = []
-    for col in _STRUCTURED_COLUMNS:
-        items = _as_element_list(row.get(col))
-        if items is None:
-            continue
-        for item in items:
-            if not isinstance(item, dict):
+def dedup_page_images(
+    images: Sequence[Any],
+    structured_bboxes: Sequence[BBox],
+    infographic_bboxes: Sequence[Optional[BBox]],
+    *,
+    content_hash: bool = True,
+    bbox_iou: bool = True,
+    iou_threshold: float = 0.45,
+) -> Tuple[List[Any], List[int]]:
+    """Decide which of one page's images to keep.
+
+    Returns the kept images in their original order, and for each infographic
+    the number of dropped images it overlaps (so captioning can describe it in
+    their place). Inputs are not mutated.
+    """
+    kept: List[Any] = []
+    absorbed = [0] * len(infographic_bboxes)
+    seen_hashes: set[str] = set()
+    for item in images:
+        b64 = item.get("image_b64") if isinstance(item, dict) else None
+        if content_hash and b64:
+            digest = hashlib.md5(b64.encode("utf-8")).hexdigest()
+            if digest in seen_hashes:
                 continue
-            bbox = _as_bbox(item.get("bbox_xyxy_norm"))
-            if bbox is not None:
-                bboxes.append(bbox)
-    return bboxes
-
-
-def _mark_replacing_infographics(
-    batch_df: pd.DataFrame, row_idx: Any, row: pd.Series, image_bbox: Tuple[float, ...], iou_threshold: float
-) -> None:
-    infographics = _as_element_list(row.get("infographic"))
-    if not infographics:
-        return
-    marked = []
-    changed = False
-    for item in infographics:
-        bbox = _as_bbox(item.get("bbox_xyxy_norm")) if isinstance(item, dict) else None
-        if bbox is not None and calculate_iou(image_bbox, bbox) >= iou_threshold and not item.get("replaces_image"):
-            item = {**item, "replaces_image": True}
-            changed = True
-        marked.append(item)
-    if changed:
-        batch_df.at[row_idx, "infographic"] = marked
-        row["infographic"] = marked
+            seen_hashes.add(digest)
+        image_bbox = _bbox(item) if bbox_iou else None
+        if image_bbox is not None and any(calculate_iou(image_bbox, sb) >= iou_threshold for sb in structured_bboxes):
+            for index, info_bbox in enumerate(infographic_bboxes):
+                if info_bbox is not None and calculate_iou(image_bbox, info_bbox) >= iou_threshold:
+                    absorbed[index] += 1
+            continue
+        kept.append(item)
+    return kept, absorbed
 
 
 def dedup_images(
@@ -85,75 +80,57 @@ def dedup_images(
 ) -> pd.DataFrame:
     """Remove duplicate and overlapping images from the ``images`` column.
 
-    Two passes per row:
+    1. **Content-hash dedup** (``content_hash=True``): drop images whose
+       ``image_b64`` repeats an earlier image on the same page.
+    2. **Bbox IoU dedup** (``bbox_iou=True``): drop images whose
+       ``bbox_xyxy_norm`` overlaps a ``table``, ``chart`` or ``infographic``
+       entry with IoU >= ``iou_threshold`` (prefer structured content).
+       Each infographic records in ``absorbed_images`` how many dropped images
+       it overlaps, so captioning still describes it.
 
-    1. **Content-hash dedup** (``content_hash=True``): MD5-hash each
-       ``image_b64``; remove exact duplicates (keep first).
-    2. **Bbox IoU dedup** (``bbox_iou=True``): Compare each image's
-       ``bbox_xyxy_norm`` against all entries in ``table``, ``chart``,
-       ``infographic``. If IoU >= ``iou_threshold``, drop the image
-       (prefer structured content). Infographics that replace a dropped
-       image are marked ``replaces_image=True`` so captioning still
-       describes them.
+    Returns a new DataFrame; ``batch_df`` is not modified. Every ``images`` and
+    ``infographic`` cell in the result is a plain list.
     """
-    if not isinstance(batch_df, pd.DataFrame) or batch_df.empty:
-        return batch_df
-    if "images" not in batch_df.columns:
+    if not isinstance(batch_df, pd.DataFrame) or batch_df.empty or "images" not in batch_df.columns:
         return batch_df
 
-    # Arrow-backed columns reject assignment of a filtered Python list.
-    for column in ("images", "infographic"):
-        if column in batch_df.columns and isinstance(batch_df[column].dtype, pd.ArrowDtype):
-            batch_df[column] = batch_df[column].astype(object)
+    has_infographic = "infographic" in batch_df.columns
+    out_images: List[List[Any]] = []
+    out_infographics: List[List[Any]] = []
+    for _, row in batch_df.iterrows():
+        images = _as_list(row.get("images"))
+        infographics = _as_list(row.get("infographic")) if has_infographic else []
+        structured = [
+            bbox
+            for column in _STRUCTURED_COLUMNS
+            for item in _as_list(row.get(column))
+            if (bbox := _bbox(item)) is not None
+        ]
+        kept, absorbed = dedup_page_images(
+            images,
+            structured,
+            [_bbox(item) for item in infographics],
+            content_hash=content_hash,
+            bbox_iou=bbox_iou,
+            iou_threshold=iou_threshold,
+        )
+        out_images.append(kept)
+        out_infographics.append(
+            [
+                (
+                    {**item, "absorbed_images": int(item.get("absorbed_images") or 0) + count}
+                    if count and isinstance(item, dict)
+                    else item
+                )
+                for item, count in zip(infographics, absorbed)
+            ]
+        )
 
-    for row_idx, row in batch_df.iterrows():
-        images = _as_element_list(row.get("images"))
-        if not images:
-            continue
-
-        filtered = list(images)
-
-        # Pass 1: content-hash dedup
-        if content_hash:
-            seen_hashes: set[str] = set()
-            deduped: list[dict] = []
-            for item in filtered:
-                if not isinstance(item, dict):
-                    deduped.append(item)
-                    continue
-                b64 = item.get("image_b64", "")
-                if not b64:
-                    deduped.append(item)
-                    continue
-                h = hashlib.md5(b64.encode("utf-8")).hexdigest()
-                if h not in seen_hashes:
-                    seen_hashes.add(h)
-                    deduped.append(item)
-            filtered = deduped
-
-        # Pass 2: bbox IoU dedup against structured content
-        if bbox_iou:
-            structured_bboxes = _collect_structured_bboxes(row)
-            if structured_bboxes:
-                surviving: list[dict] = []
-                for item in filtered:
-                    if not isinstance(item, dict):
-                        surviving.append(item)
-                        continue
-                    img_bbox_t = _as_bbox(item.get("bbox_xyxy_norm"))
-                    if img_bbox_t is None:
-                        surviving.append(item)
-                        continue
-                    overlaps = any(calculate_iou(img_bbox_t, sb) >= iou_threshold for sb in structured_bboxes)
-                    if not overlaps:
-                        surviving.append(item)
-                    else:
-                        _mark_replacing_infographics(batch_df, row_idx, row, img_bbox_t, iou_threshold)
-                filtered = surviving
-
-        batch_df.at[row_idx, "images"] = filtered
-
-    return batch_df
+    out = batch_df.copy(deep=False)
+    out["images"] = pd.Series(out_images, index=batch_df.index, dtype=object)
+    if has_infographic:
+        out["infographic"] = pd.Series(out_infographics, index=batch_df.index, dtype=object)
+    return out
 
 
 class DedupActor:

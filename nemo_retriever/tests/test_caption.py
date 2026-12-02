@@ -53,7 +53,7 @@ def test_caption_images_captions_infographics_that_replace_images():
                 "page_image": {"image_b64": page_b64},
                 "images": [],
                 "infographic": [
-                    {"bbox_xyxy_norm": [0.0, 0.0, 0.5, 0.5], "text": "", "replaces_image": True},
+                    {"bbox_xyxy_norm": [0.0, 0.0, 0.5, 0.5], "text": "", "absorbed_images": 1},
                     {"bbox_xyxy_norm": [0.5, 0.5, 1.0, 1.0], "text": "ocr"},
                 ],
             }
@@ -74,7 +74,7 @@ def test_caption_images_captions_replacing_infographics_in_arrow_backed_column()
     pa = pytest.importorskip("pyarrow")
 
     page_b64 = _make_test_png_b64((200, 200))
-    infographic = [{"bbox_xyxy_norm": [0.0, 0.0, 0.5, 0.5], "text": "", "replaces_image": True, "caption": ""}]
+    infographic = [{"bbox_xyxy_norm": [0.0, 0.0, 0.5, 0.5], "text": "", "absorbed_images": 1, "caption": ""}]
     df = pd.DataFrame(
         {
             "text": ["page"],
@@ -87,7 +87,7 @@ def test_caption_images_captions_replacing_infographics_in_arrow_backed_column()
                             [
                                 ("bbox_xyxy_norm", pa.list_(pa.float64())),
                                 ("text", pa.string()),
-                                ("replaces_image", pa.bool_()),
+                                ("absorbed_images", pa.int64()),
                                 ("caption", pa.string()),
                             ]
                         )

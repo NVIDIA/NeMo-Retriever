@@ -21,6 +21,8 @@ from nemo_retriever.common.modality.ocr.shared import Image, _error_payload, ocr
 class OCRActor(AbstractOperator, GPUOperator):
     """Ray-friendly callable that initializes Nemotron OCR v2 once per actor."""
 
+    PAGE_CONTRACT_OUTPUT = True
+
     @nvtx.annotate("nrl.batch::ocr.startup", color="blue")
     def __init__(self, **ocr_kwargs: Any) -> None:
         super().__init__(**ocr_kwargs)

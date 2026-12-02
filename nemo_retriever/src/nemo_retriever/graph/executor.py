@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     import ray.data
 
 from nemo_retriever.operators.gpu_operator import GPUOperator
+from nemo_retriever.graph.page_contract import conform_to_page_contract
 from nemo_retriever.graph.pipeline_graph import Graph, Node
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.gpu_placement import GpuPlacementCheck, with_placement_report
@@ -94,6 +95,19 @@ def _contains_null_arrow_child(data_type: Any) -> bool:
     return False
 
 
+def _contains_arrow_map(data_type: Any) -> bool:
+    """Return whether a nested Arrow type contains a map, which pandas reads as key/value pairs."""
+    import pyarrow as pa
+
+    if pa.types.is_map(data_type):
+        return True
+    if pa.types.is_struct(data_type):
+        return any(_contains_arrow_map(field.type) for field in data_type)
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type) or pa.types.is_fixed_size_list(data_type):
+        return _contains_arrow_map(data_type.value_type)
+    return False
+
+
 def _is_row_unsafe_arrow_column(field: Any) -> bool:
     """Return whether pandas must not back a column with its Arrow array.
 
@@ -110,7 +124,7 @@ def _is_row_unsafe_arrow_column(field: Any) -> bool:
     """
     if getattr(field.type, "extension_name", None) == "ray.data.arrow_pickled_object":
         return True
-    return _contains_null_arrow_child(field.type)
+    return _contains_null_arrow_child(field.type) or _contains_arrow_map(field.type)
 
 
 def _materialize_row_unsafe_columns(table: Any, frame: pd.DataFrame) -> pd.DataFrame:
@@ -123,8 +137,26 @@ def _materialize_row_unsafe_columns(table: Any, frame: pd.DataFrame) -> pd.DataF
     for index, field in enumerate(table.schema):
         if not _is_row_unsafe_arrow_column(field):
             continue
-        frame[field.name] = pd.Series(table.column(index).to_pylist(), index=frame.index, dtype=object)
+        frame[field.name] = pd.Series(
+            table.column(index).to_pylist(maps_as_pydicts="strict"), index=frame.index, dtype=object
+        )
     return frame
+
+
+def _materialize_arrow_map_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Rewrite Arrow-backed pandas columns holding maps as plain dict objects."""
+    columns = [
+        name
+        for name, dtype in frame.dtypes.items()
+        if isinstance(dtype, pd.ArrowDtype) and _contains_arrow_map(dtype.pyarrow_dtype)
+    ]
+    if not columns:
+        return frame
+    normalized = frame.copy(deep=False)
+    for name in columns:
+        values = frame[name].array._pa_array.to_pylist(maps_as_pydicts="strict")
+        normalized[name] = pd.Series(values, index=frame.index, dtype=object)
+    return normalized
 
 
 def _normalize_object_tensor_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -153,7 +185,7 @@ def arrow_table_to_pandas(table: Any) -> pd.DataFrame:
     Every other column keeps its Arrow-backed dtype.
     """
     if isinstance(table, pd.DataFrame):
-        return _normalize_object_tensor_columns(table)
+        return _materialize_arrow_map_columns(_normalize_object_tensor_columns(table))
 
     from ray.data.block import BlockAccessor
 
@@ -207,9 +239,11 @@ class _ArrowPandasOperatorAdapter:
 
     def __init__(self, operator_class: type, operator_kwargs: dict[str, Any]) -> None:
         self._operator = operator_class(**operator_kwargs)
+        self._conform_output = _emits_page_contract(operator_class, operator_kwargs)
 
     def __call__(self, table: Any) -> Any:
-        return self._operator(arrow_table_to_pandas(table))
+        out = self._operator(arrow_table_to_pandas(table))
+        return conform_to_page_contract(out) if self._conform_output else out
 
 
 def _make_arrow_pandas_operator_adapter(operator_class: type) -> type[_ArrowPandasOperatorAdapter]:
@@ -222,6 +256,13 @@ def _preserves_pandas_output(operator_class: type, operator_kwargs: dict[str, An
     """Return whether an operator's heterogeneous rows should stay in pandas."""
     return bool(
         getattr(operator_class, "PRESERVE_PANDAS_OUTPUT", False) or operator_kwargs.get("preserve_pandas_output", False)
+    )
+
+
+def _emits_page_contract(operator_class: type, operator_kwargs: dict[str, Any]) -> bool:
+    """Return whether an operator's output is cast to the declared page contract."""
+    return bool(
+        getattr(operator_class, "PAGE_CONTRACT_OUTPUT", False) or operator_kwargs.get("page_contract_output", False)
     )
 
 

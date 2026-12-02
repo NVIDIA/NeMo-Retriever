@@ -23,6 +23,8 @@ class OCRCPUActor(AbstractOperator, CPUOperator):
     Defaults to the hosted Nemotron OCR v2 NIM endpoint.
     """
 
+    PAGE_CONTRACT_OUTPUT = True
+
     DEFAULT_INVOKE_URL = "https://ai.api.nvidia.com/v1/cv/nvidia/nemotron-ocr-v2"
 
     @nvtx.annotate("nrl.batch::ocr.startup", color="blue")
