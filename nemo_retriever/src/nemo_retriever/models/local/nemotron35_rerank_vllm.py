@@ -34,6 +34,12 @@ class NRLNemotron35RerankModel(TransformersMultiModalEmbeddingModel):
         construct the known N3.5 head directly instead of asking Transformers
         to instantiate an entire sequence-classification model on meta.
 
+        Args:
+            vllm_config: vLLM model and runtime configuration, including the
+                checkpoint, device, classification-head dtype, and pooling settings.
+            prefix: Module-name prefix forwarded to vLLM's backbone constructor.
+                Defaults to an empty string.
+
         Raises:
             ValueError: If the checkpoint does not have one label; select a compatible
                 single-logit Nemotron 3.5 reranking checkpoint.
