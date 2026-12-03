@@ -24,7 +24,7 @@ class NRLNemotron35RerankModel(TransformersMultiModalEmbeddingModel):
     """Use mean pooling and the checkpoint's trained head without a sigmoid."""
 
     default_seq_pooling_type: str = "MEAN"
-    score_type = "cross-encoder"
+    score_type: str = "cross-encoder"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         """Build the checkpoint's single-logit head without an HF classifier lookup.
