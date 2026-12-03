@@ -445,3 +445,33 @@ def test_builder_checks_out_requested_commit_instead_of_newer_default_branch(tmp
     resolved = builder._clone_repo(str(repo), dest, revision=commits[0] if pinned else None)
     assert resolved == commits[0 if pinned else 1]
     assert (dest / "source.txt").read_text() == ("qualified source" if pinned else "newer default branch")
+
+
+@pytest.mark.parametrize(
+    "job,plan_step",
+    [("  build:", "name: Plan package publication"), ("  build_ocr_cuda:", "name: Plan OCR publication")],
+)
+def test_huggingface_builds_follow_the_publication_plan(job: str, plan_step: str) -> None:
+    workflow = (REPO_ROOT / ".github" / "workflows" / "huggingface-nightly.yml").read_text(encoding="utf-8")
+    section = workflow.split(job, 1)[1].split("\n  build", 1)[0]
+
+    plan = section.index(plan_step)
+    build = section.index("name: Build ", plan)
+    assert "if: ${{ steps.publication.outputs.should_build == 'true' }}" in section[build:]
+    assert "NIGHTLY_DATE_SUFFIX: ${{ steps.publication.outputs.nightly_suffix }}" in section[build:]
+    assert "--wheel-build-id" in section[build:]
+    assert "--source-revision" in section[build:]
+
+
+def test_huggingface_ocr_matrix_shares_one_source_revision_and_report_is_advisory() -> None:
+    workflow = (REPO_ROOT / ".github" / "workflows" / "huggingface-nightly.yml").read_text(encoding="utf-8")
+    coordinate = workflow.split("  nightly_coordinate:", 1)[1].split("\n  build:", 1)[0]
+    ocr_job = workflow.split("build_ocr_cuda:", 1)[1]
+
+    assert "ocr_source_revision: ${{ steps.source.outputs.source_revision }}" in coordinate
+    assert "hf_publication.py resolve-source" in coordinate
+    assert '--source-revision "${{ needs.nightly_coordinate.outputs.ocr_source_revision }}"' in ocr_job
+    report = coordinate.split("name: Report superseded OCR nightlies", 1)[1].split("- name:", 1)[0]
+    assert "continue-on-error: true" in report
+    assert "group: hf-package-publication" in workflow
+    assert "cancel-in-progress: false" in workflow
