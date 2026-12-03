@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import hashlib
 import json
 import re
@@ -116,13 +115,23 @@ def publication_plan(
     }
 
 
-def upload_time(file: dict) -> dt.datetime:
-    return dt.datetime.fromisoformat(file["upload_time_iso_8601"].replace("Z", "+00:00"))
+def _is_final(parsed: Version) -> bool:
+    return not parsed.is_prerelease and not parsed.local
 
 
-def retention_report(data: dict, project: str) -> dict:
-    """Only propose dev releases whose every file predates the latest final release."""
-    stable = []
+def retention_report(data: dict, project: str, keep: tuple[str, ...] = (), keep_newest: int = 0) -> dict:
+    """Propose only dev releases that a published, non-yanked final release supersedes.
+
+    A dev release is a candidate only when its version sorts below the latest
+    non-yanked final release, so range specifiers already prefer a final
+    release over it. Dev releases above that version stay installable through
+    prerelease-enabled specifiers and are never proposed. Upload dates are
+    ignored: a nightly uploaded after a newer final release is still superseded.
+    """
+    if keep_newest < 0:
+        raise ValueError("keep_newest must not be negative")
+    keep_versions = {Version(version) for version in keep}
+    finals, devs = [], []
     total = 0
     for version, files in data["releases"].items():
         total += sum(file["size"] for file in files)
@@ -130,34 +139,57 @@ def retention_report(data: dict, project: str) -> dict:
             parsed = Version(version)
         except InvalidVersion:
             continue
-        if files and not parsed.is_prerelease and not parsed.local:
-            if not all(file.get("yanked") for file in files):
-                stable.append((parsed, version, files))
-    result = {"project": project, "total_bytes": total, "candidates": [], "reclaimable_bytes": 0}
-    if not stable:
-        return result
-    _, version, files = max(stable)
-    cutoff = min(upload_time(file) for file in files)
-    result.update(stable_version=version, stable_uploaded=cutoff.isoformat())
-    for version, files in data["releases"].items():
-        try:
-            parsed = Version(version)
-        except InvalidVersion:
+        if not files:
             continue
-        if parsed.is_devrelease and files and max(upload_time(file) for file in files) < cutoff:
+        if parsed.is_devrelease:
+            devs.append((parsed, version, files))
+        elif _is_final(parsed) and not all(file.get("yanked") for file in files):
+            finals.append((parsed, version))
+    newest = set()
+    for base in {parsed.base_version for parsed, _, _ in devs}:
+        train = sorted((parsed for parsed, _, _ in devs if parsed.base_version == base), reverse=True)
+        newest.update(train[:keep_newest])
+    result = {"project": project, "total_bytes": total, "candidates": [], "retained": [], "reclaimable_bytes": 0}
+    latest = max(finals) if finals else None
+    if latest:
+        result["stable_version"] = latest[1]
+    for parsed, version, files in sorted(devs, key=lambda dev: dev[0]):
+        if latest is None or parsed >= latest[0]:
+            reason = "not superseded by a non-yanked final release"
+        elif parsed in keep_versions:
+            reason = "--keep"
+        elif parsed in newest:
+            reason = "--keep-newest"
+        else:
             size = sum(file["size"] for file in files)
             result["candidates"].append(
                 {
                     "version": version,
+                    "superseded_by": min(final for final in finals if final[0] > parsed)[1],
                     "bytes": size,
                     "files": len(files),
                     "manage_url": f"https://pypi.org/manage/project/{project}/release/{version}/",
                 }
             )
             result["reclaimable_bytes"] += size
-    result["candidates"].sort(key=lambda row: Version(row["version"]))
+            continue
+        result["retained"].append({"version": version, "reason": reason})
     result["remaining_bytes"] = total - result["reclaimable_bytes"]
     return result
+
+
+def _version(value: str) -> str:
+    try:
+        Version(value)
+    except InvalidVersion as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return value
+
+
+def _non_negative(value: str) -> int:
+    if int(value) < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return int(value)
 
 
 def main() -> None:
@@ -185,9 +217,25 @@ def main() -> None:
     report = commands.add_parser("retention-report", help="List obsolete nightlies; never deletes releases")
     report.add_argument("--project", default="nemotron-ocr")
     report.add_argument("--output", type=Path)
+    report.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        type=_version,
+        metavar="VERSION",
+        help="Never propose this version, e.g. one pinned by a lockfile (repeatable)",
+    )
+    report.add_argument(
+        "--keep-newest",
+        type=_non_negative,
+        default=0,
+        metavar="N",
+        help="Never propose the newest N dev releases of each base version",
+    )
     args = parser.parse_args()
     if args.command == "retention-report":
-        rendered = json.dumps(retention_report(project_data(args.project), args.project), indent=2) + "\n"
+        report = retention_report(project_data(args.project), args.project, tuple(args.keep), args.keep_newest)
+        rendered = json.dumps(report, indent=2) + "\n"
         if args.output:
             args.output.write_text(rendered)
         print(rendered, end="")

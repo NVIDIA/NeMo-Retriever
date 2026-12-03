@@ -100,7 +100,10 @@ jobs:
       - name: Report superseded OCR nightlies
         if: ${{ steps.source.outcome == 'success' }}
         continue-on-error: true
-        run: python ci/scripts/hf_publication.py retention-report --output ocr-retention-report.json
+        # Keep versions that branch lockfiles still pin; release/26.08.1 pins 2.0.1.dev20260720042916.
+        run: |
+          python ci/scripts/hf_publication.py retention-report --output ocr-retention-report.json \
+            --keep 2.0.1.dev20260720042916
 
       - name: Upload retention report
         if: ${{ steps.source.outcome == 'success' }}

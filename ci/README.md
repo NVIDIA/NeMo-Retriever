@@ -49,18 +49,40 @@ Generate a read-only report from the repository root with the following command.
 ```bash
 python ci/scripts/hf_publication.py retention-report \
   --project nemotron-ocr \
+  --keep 2.0.1.dev20260720042916 \
   --output ocr-retention-report.json
 ```
 
-The report selects development releases whose every file was uploaded before
-the first file of the latest non-yanked stable version.
-It includes the candidate versions, file counts, reclaimable bytes, and PyPI
-release management links.
-The OCR workflow also uploads this report as the `ocr-retention-report`
-GitHub Actions artifact.
-The report uses public PyPI metadata and does not need the upload token.
+The report proposes a development release only when its version sorts below
+the latest non-yanked final release.
+For example, a `2.0.2.dev…` nightly is a candidate once `2.0.2` or a later final
+release is published, regardless of when the nightly was uploaded.
+Range specifiers such as `>=2.0.0,<3` already prefer the final release.
+The report never proposes a development release that sorts above the latest
+final release, such as `2.1.0.dev…` while `2.0.3` is the latest final release.
+Prerelease-enabled specifiers can still resolve to such a release.
+Yanked final releases do not supersede anything.
 
-Review the candidate releases and any exact version pins before deleting them.
+Development releases can still be pinned exactly, for example in a branch
+`uv.lock`.
+Pass `--keep VERSION` once for each pinned version that must stay installable,
+and `--keep-newest N` to retain the newest N development releases of each base
+version.
+The report lists these and every other skipped development release under
+`retained`, with the reason.
+
+Each candidate includes the final release that supersedes it, its file count
+and bytes, and a PyPI release management link.
+The report also totals the reclaimable bytes.
+The OCR workflow uploads this report as the `ocr-retention-report`
+GitHub Actions artifact.
+Its `--keep` list names the development versions that branch lockfiles pinned
+when the workflow was last updated; it is not refreshed automatically.
+The report uses public PyPI metadata and does not need the upload token.
+A report failure does not block publication.
+
+Review the candidate releases and search branch lockfiles for exact pins before
+deleting them.
 The report does not delete releases or modify PyPI.
 A project owner must use the PyPI release management pages and complete the
 browser authentication and password confirmation required for deletion.
