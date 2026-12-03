@@ -828,6 +828,108 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 `GraphIngestor` methods include `extract_html()`, `extract_audio()`, `extract_video()`, `get_error_rows()`, and `get_dataset()`. `get_error_rows()` filters rows that contain stage error payloads from a pandas DataFrame or Ray Dataset. If you omit `dataset`, it uses the dataset retained from the last `ingest()` call. `get_dataset()` returns that retained dataset.
 
+#### Inspect ingestion configuration { #ingestor-configuration-report }
+
+!!! note "Unreleased API"
+
+    Configuration reporting is under development and is not available in a
+    released package.
+
+Call `get_config()` on an `inprocess` or `batch` ingestor to obtain a
+JSON-compatible configuration snapshot. Capture is always active. The library
+does not write or export reports automatically.
+
+Choose the snapshot with `scope`.
+
+- `get_config()` or `get_config(scope="current")` returns the current
+  configured settings, including defaults and the configured stage order.
+- `get_config(scope="last_run")` returns the report for the most recent
+  attempted `ingest()` call, or `None` before the first call.
+
+Other scope values raise `ValueError`. The current snapshot describes
+configured state without resolving automatic stages or resource-dependent
+defaults. Unconfigured stages remain `None`.
+
+The last-run report preserves the configuration at the start of that call.
+Later fluent configuration changes affect the current snapshot without
+rewriting the previous run. Returned snapshots are detached: changing a
+returned dictionary does not change the ingestor or other snapshots.
+
+The following example writes the last-run report only when your script
+explicitly requests it. Replace `report.pdf` with a PDF that you supply.
+
+```python
+import json
+from pathlib import Path
+
+from nemo_retriever import create_ingestor
+
+ingestor = (
+    create_ingestor(run_mode="inprocess")
+    .files(["report.pdf"])
+    .extract(method="pdfium")
+)
+
+try:
+    result = ingestor.ingest()
+finally:
+    report = ingestor.get_config(scope="last_run")
+    Path("ingestion-config.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+```
+
+The versioned report distinguishes configured settings from effective graph
+settings. Resolved graphs describe concrete operator implementations and
+their parameters. Batch reports also capture the final per-node scheduling
+settings after resource preflight and executor defaults. Mixed-input runs
+retain separate extraction graphs and their common post-extraction graph.
+
+The report has the following top-level fields.
+
+- `schema_version`: The reporting schema version, currently `1`.
+- `run_mode`: The selected graph run mode.
+- `configured`: Constructor settings, stage parameters, extraction mode,
+  split settings, stage order, URL-fetch settings, and input-source counts.
+
+Last-run reports also include the following fields.
+
+- `run`: A run ID, status, start time, and finish time. Status is `running`
+  during the attempt, then `succeeded` or `failed`.
+- `execution`: The applied `return_failures` and `return_results` settings.
+- `effective`: Extraction plans and resolved graphs, including each graph's
+  ID, phase, nodes, operator parameters, and scheduling settings.
+- `runtime`: Python and package versions, plus an allowlisted snapshot of
+  driver-process environment settings at the start of the run.
+- `coverage`: Graph resolution status and reporting limitations.
+
+A failed attempt retains the settings captured before the failure. Check the
+run status and coverage before interpreting a partial report. A successful
+return does not establish that every row or upstream model request succeeded;
+continue to inspect failures according to your error policy.
+
+The report redacts credentials and summarizes unsupported runtime objects
+instead of serializing document contents, model objects, or metadata
+DataFrames. Token limits and other numeric configuration remain visible.
+Review prompts, paths, and other application-specific settings before sharing
+a report.
+
+Missing fields and unsupported runtime objects produce unavailable-value
+descriptors. Unexpected configuration inspection errors propagate from
+`get_config()` or `ingest()` with their traceback. Preserve the traceback for
+diagnosis, and review exception text before sharing diagnostics.
+
+`get_config()` reads instance state without fetching URLs, starting Ray,
+loading a model, or probing remote endpoints. Worker-internal model defaults
+and remote deployment settings are not fully observed; coverage identifies
+these limits. Reports describe configuration and do not provide a replay or
+exact-reproducibility guarantee. Keep dataset identity, warmup state, and
+benchmark measurements alongside the report, as described in
+[Capture configuration with benchmark results](performance_guide.md#capture-benchmark-configuration).
+
+For `run_mode="service"`, `get_config()` raises `NotImplementedError`.
+
 #### Choose whether to return result rows { #return-ingest-results }
 
 `IngestExecuteParams.return_results` defaults to `None`. Omitting the setting
