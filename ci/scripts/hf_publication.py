@@ -87,6 +87,7 @@ def publication_plan(
     force_build: bool = False,
 ) -> dict:
     candidates = []
+    release_exists = False
     for version, files in data["releases"].items():
         try:
             parsed = Version(version)
@@ -94,12 +95,16 @@ def publication_plan(
             continue
         if release_version:
             eligible = parsed == Version(release_version)
+            release_exists = release_exists or (eligible and bool(files))
         else:
             eligible = parsed.is_devrelease and parsed.base_version == Version(base_version).base_version
         if eligible and any(wheel_matches(file, identity) for file in files):
             candidates.append((parsed, version, files))
     if candidates:
         _, version, files = max(candidates)
+    elif release_exists and not force_build:
+        # Build tags make new filenames, so PyPI would add these wheels to the existing release.
+        raise ValueError(f"{release_version} is already published by a different build; choose a fresh version")
     else:
         version = release_version or f"{base_version}.dev{suffix}"
         files = []

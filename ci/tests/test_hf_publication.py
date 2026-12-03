@@ -114,6 +114,15 @@ def test_stable_promotion_is_not_suppressed_by_matching_nightly():
     assert plan(data, release_version="2.0.3")["should_build"] == "true"
 
 
+def test_stable_release_is_not_appended_to_an_existing_release_from_another_build():
+    data = {"releases": {"2.0.3": [file("2.0.3", identity="b" * 64)]}}
+    with pytest.raises(ValueError, match="already published by a different build"):
+        plan(data, release_version="2.0.3")
+    assert plan(data, release_version="2.0.3", force_build=True)["should_build"] == "true"
+    data["releases"]["2.0.3"].append(file("2.0.3"))
+    assert plan(data, release_version="2.0.3", python_tag="cp313")["version"] == "2.0.3"
+
+
 def test_legacy_wheels_without_identity_do_not_prove_a_match():
     data = {"releases": {"2.0.2.dev1": [file(filename="nemotron_ocr-2.0.2.dev1-cp312-cp312-linux_x86_64.whl")]}}
     assert plan(data)["should_build"] == "true"

@@ -37,6 +37,9 @@ Yanked artifacts also count as published, so a retry does not republish them
 under a fresh version.
 Runs with `upload_to=none` always build qualification artifacts, including when
 the identity is already published.
+A stable run with `upload_to=pypi` fails before building when its
+`release_version` is already published by a different build.
+Its build-tagged wheels would otherwise join the existing release.
 
 The workflow serializes publication runs and resolves the default branch of
 the OCR Hugging Face repository once for the complete OCR matrix.
