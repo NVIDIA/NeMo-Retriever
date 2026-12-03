@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -400,3 +401,47 @@ def test_huggingface_ocr_wheels_require_base_and_v2_pipeline_modules() -> None:
 
     assert '--require-wheel-member "nemotron_ocr/inference/pipeline.py"' in workflow
     assert '--require-wheel-member "nemotron_ocr/inference/pipeline_v2.py"' in workflow
+
+
+@pytest.mark.parametrize("revision", ["main", "abc123", "-" + "a" * 39, "g" * 40, ""])
+def test_source_revision_requires_an_immutable_commit(revision: str) -> None:
+    import argparse
+
+    builder = _load_nightly_build_publish_module()
+    with pytest.raises(argparse.ArgumentTypeError, match="40-character"):
+        builder._source_revision(revision)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_builder_checks_out_requested_commit_instead_of_newer_default_branch(tmp_path: Path, pinned: bool) -> None:
+    repo = tmp_path / "source"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    commits = []
+    for value in ["qualified source", "newer default branch"]:
+        (repo / "source.txt").write_text(value)
+        subprocess.run(["git", "add", "source.txt"], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                value,
+            ],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        commits.append(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip())
+    builder = _load_nightly_build_publish_module()
+    dest = tmp_path / "checkout"
+    resolved = builder._clone_repo(str(repo), dest, revision=commits[0] if pinned else None)
+    assert resolved == commits[0 if pinned else 1]
+    assert (dest / "source.txt").read_text() == ("qualified source" if pinned else "newer default branch")
