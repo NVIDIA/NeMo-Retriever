@@ -16,6 +16,7 @@ from functools import partial
 from typing import Any
 
 import pandas as pd
+from pydantic import BaseModel
 
 from nemo_retriever.common.input_files import (
     _is_explicit_glob_path,
@@ -48,7 +49,8 @@ class _StageActor:
         self._operator = operator_class(**operator_kwargs)
 
     def run(self, frame: pd.DataFrame) -> pd.DataFrame:
-        return self._operator.run(frame)
+        # Call the operator as batch mode does, so operators that turn a failed batch into error rows still do.
+        return self._operator(frame)
 
 
 class _ActorPool:
@@ -125,7 +127,9 @@ def _fits(ray: Any, missing: list[tuple[Node, dict[str, Any]]], wait_seconds: fl
 
 
 def _comparable(value: Any) -> Any:
-    """Make ``functools.partial`` operator arguments compare by content."""
+    """Snapshot operator arguments so params models and ``functools.partial`` compare by content."""
+    if isinstance(value, BaseModel):
+        return (type(value), value.model_dump())
     if isinstance(value, partial):
         return (value.func, _comparable(value.args), _comparable(value.keywords))
     if isinstance(value, dict):
