@@ -642,7 +642,7 @@ class GraphIngestor(ingestor):
         original filename (including extension) so downstream operators can
         detect file type.  Accepts a single tuple or a list of tuples.
 
-        Only supported for ``run_mode='inprocess'``.
+        Only supported for ``run_mode='inprocess'`` and ``run_mode='live'``.
         """
         if isinstance(buffers, tuple) and len(buffers) == 2 and isinstance(buffers[0], str):
             self._buffers = [buffers]
@@ -1124,7 +1124,13 @@ class GraphIngestor(ingestor):
                 - {name for name, override in self._node_overrides.items() if "concurrency" in override}
             ),
         )
-        if not self._inline_texts:
+        if live and self._all_buffers():
+            import pandas as pd
+
+            executor_input = pd.DataFrame(
+                [{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()]
+            )
+        elif not self._inline_texts:
             executor_input = self._documents
         elif live:
             executor_input = self._inline_text_dataframe()

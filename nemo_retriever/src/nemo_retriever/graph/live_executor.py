@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import queue
 import threading
+from functools import partial
 from typing import Any
 
 import pandas as pd
@@ -25,6 +26,7 @@ from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 from nemo_retriever.graph.executor import RayDataExecutor, _concurrency_target
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Node
+from nemo_retriever.operators.vdb import IngestVdbOperator
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +52,7 @@ class _ActorPool:
     """The long-lived actors of one stage."""
 
     def __init__(self, ray: Any, node: Node, *, size: int, num_cpus: float, num_gpus: float, batch_size: int) -> None:
-        self.operator_class = node.operator_class
-        self.operator_kwargs = node.operator_kwargs
+        self.config = _stage_config(node, size, num_cpus, num_gpus, batch_size)
         self.batch_size = batch_size
         self.calls_per_actor = _CALLS_IN_FLIGHT_PER_ACTOR * int(getattr(node.operator_class, "UDF_THREADS", 1))
         self.actors = [
@@ -67,9 +68,6 @@ class _ActorPool:
             for _ in range(size)
         ]
 
-    def serves(self, node: Node) -> bool:
-        return self.operator_class is node.operator_class and self.operator_kwargs == node.operator_kwargs
-
 
 class LiveActorPools:
     """Stage actor pools shared by every ``LiveExecutor`` that is given this object.
@@ -81,18 +79,37 @@ class LiveActorPools:
 
     def __init__(self) -> None:
         self._pools: dict[tuple[str, int], _ActorPool] = {}
+        # Held for a whole ingest call: calls that share pools run one at a time.
         self._lock = threading.Lock()
         self._ray: Any = None
 
     def close(self) -> None:
         """Stop every actor and release its CPU, GPU, and model memory."""
         with self._lock:
-            for key in list(self._pools):
-                self._kill(key)
+            self.close_locked()
+
+    def close_locked(self) -> None:
+        for key in list(self._pools):
+            self._kill(key)
 
     def _kill(self, key: tuple[str, int]) -> None:
         for actor in self._pools.pop(key).actors:
             self._ray.kill(actor, no_restart=True)
+
+
+def _comparable(value: Any) -> Any:
+    """Make ``functools.partial`` operator arguments compare by content."""
+    if isinstance(value, partial):
+        return (value.func, _comparable(value.args), _comparable(value.keywords))
+    if isinstance(value, dict):
+        return {key: _comparable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_comparable(item) for item in value]
+    return value
+
+
+def _stage_config(node: Node, size: int, num_cpus: float, num_gpus: float, batch_size: int) -> tuple:
+    return (node.operator_class, _comparable(node.operator_kwargs), size, num_cpus, num_gpus, batch_size)
 
 
 class LiveExecutor(RayDataExecutor):
@@ -103,8 +120,9 @@ class LiveExecutor(RayDataExecutor):
     The first ``ingest`` call creates the actors; later calls on the same
     ``pools`` reuse them, so a call pays no actor or model start-up.
 
-    Operators marked ``REQUIRES_GLOBAL_BATCH``, including a VDB upload, run in
-    the calling process. Result row order is not preserved.
+    A VDB upload and the stages after it run in the calling process. Other
+    operators marked ``REQUIRES_GLOBAL_BATCH`` are rejected. Calls that share ``pools`` run one at a time. Result row order
+    is not preserved.
     """
 
     def __init__(self, graph: Any, *, pools: LiveActorPools, **kwargs: Any) -> None:
@@ -113,38 +131,46 @@ class LiveExecutor(RayDataExecutor):
 
     def _ensure_pools(self, ray: Any, nodes: list[Node]) -> list[_ActorPool]:
         pools = self._pools._pools
+        self._pools._ray = ray
         keys = [
             (node.name, sum(other.name == node.name for other in nodes[:index])) for index, node in enumerate(nodes)
         ]
-        with self._pools._lock:
-            self._pools._ray = ray
-            for key, node in zip(keys, nodes):
-                if key in pools and not pools[key].serves(node):
-                    logger.info("Live stage %s changed configuration; restarting its actors.", node.name)
-                    self._pools._kill(key)
-            missing = [node for key, node in zip(keys, nodes) if key not in pools]
-            if not missing:
-                return [pools[key] for key in keys]
-            cluster = gather_cluster_resources(ray)
-            cluster = (
-                self._preflight_resources(
-                    missing, cluster.available_cpu_count(), cluster.available_gpu_count(), cluster_resources=cluster
-                )
-                or cluster
-            )
-            for key, node in zip(keys, nodes):
-                if key in pools:
-                    continue
-                overrides = self._node_overrides.get(node.name, {})
-                pools[key] = _ActorPool(
-                    ray,
-                    node,
+        cluster = gather_cluster_resources(ray)
+        # Sizes automatically planned pools; feasibility is checked below against free resources.
+        self._preflight_resources(nodes, cluster.total_cpu_count(), cluster.total_gpu_count())
+        configs = []
+        for node in nodes:
+            overrides = self._node_overrides.get(node.name, {})
+            configs.append(
+                dict(
                     size=_concurrency_target(overrides.get("concurrency", 1)),
                     num_cpus=overrides.get("num_cpus", self._default_num_cpus),
-                    num_gpus=self._scheduled_num_gpus(node, overrides, cluster.available_gpu_count()),
+                    num_gpus=self._scheduled_num_gpus(node, overrides, cluster.total_gpu_count()),
                     batch_size=self._node_batch_size(node, overrides),
                 )
-            return [pools[key] for key in keys]
+            )
+        for key, node, config in zip(keys, nodes, configs):
+            if key in pools and pools[key].config != _stage_config(node, **config):
+                logger.info("Live stage %s changed configuration; restarting its actors.", node.name)
+                self._pools._kill(key)
+        missing = [(key, node, config) for key, node, config in zip(keys, nodes, configs) if key not in pools]
+        if missing:
+            cluster = gather_cluster_resources(ray)
+            self._preflight_resources(
+                [node for _key, node, _config in missing],
+                cluster.available_cpu_count(),
+                cluster.available_gpu_count(),
+                cluster_resources=cluster,
+            )
+            for key, node, config in missing:
+                planned = _concurrency_target(self._node_overrides.get(node.name, {}).get("concurrency", 1))
+                if planned < config["size"]:
+                    raise ValueError(
+                        f"Infeasible Ray CPU/GPU plan: live stage {node.name} needs {config['size']} actors but "
+                        f"free resources allow {planned}. Call close() to release the actors that are already loaded."
+                    )
+                pools[key] = _ActorPool(ray, node, **config)
+        return [pools[key] for key in keys]
 
     def _ingest_graph(
         self,
@@ -155,19 +181,40 @@ class LiveExecutor(RayDataExecutor):
     ) -> pd.DataFrame:
         ray = ensure_local_ray_runtime(self._ray_address)
         nodes = self._linearize(resolve_graph(self.graph, gather_cluster_resources(ray)))
-        sink_index = self._stream_ingest_index(nodes, require_terminal=not return_results)
-        if sink_index is not None and not nodes[sink_index].operator._supports_stream_ingest():
-            if not return_results:
-                raise ValueError("return_results=False in live mode requires a terminal VDB that supports streaming")
-            sink_index = None
-        remote = [node for node in nodes if not getattr(node.operator_class, "REQUIRES_GLOBAL_BATCH", False)]
-        stage_pools = self._ensure_pools(ray, remote)
+        is_global = [bool(getattr(node.operator_class, "REQUIRES_GLOBAL_BATCH", False)) for node in nodes]
+        split = is_global.index(True) if True in is_global else len(nodes)
+        remote, driver = nodes[:split], nodes[split:]
+        if driver and not isinstance(driver[0].operator, IngestVdbOperator):
+            raise ValueError(
+                f"run_mode='live' does not support {driver[0].name}, which needs the whole dataset in one batch. "
+                "Use run_mode='batch'."
+            )
+        stream = bool(driver) and driver[0].operator._supports_stream_ingest()
+        if not return_results and (not stream or len(driver) > 1):
+            raise ValueError("return_results=False requires a terminal VDB that supports streaming")
+        with self._pools._lock:
+            try:
+                return self._run(ray, remote, driver, data, stream, return_results, validate_batch)
+            except ray.exceptions.RayActorError:
+                # An actor is out of restarts: drop this graph's actors so the next call starts new ones.
+                self._pools.close_locked()
+                raise
 
+    def _run(
+        self,
+        ray: Any,
+        remote: list[Node],
+        driver: list[Node],
+        data: Any,
+        stream: bool,
+        return_results: bool,
+        validate_batch: Callable[[pd.DataFrame], None] | None,
+    ) -> pd.DataFrame:
         failed = threading.Event()
         errors: list[BaseException] = []
         frames: Iterable[pd.DataFrame] = self._source_frames(data)
         threads = []
-        for node, pool in zip(remote, stage_pools):
+        for node, pool in zip(remote, self._ensure_pools(ray, remote)):
             output: queue.Queue = queue.Queue(maxsize=2 * _CALLS_IN_FLIGHT_PER_ACTOR)
             thread = threading.Thread(
                 target=_run_stage,
@@ -191,31 +238,28 @@ class LiveExecutor(RayDataExecutor):
                 if return_results:
                     results.append(frame)
                 yield frame
+            if errors:
+                raise errors[0]
 
         try:
-            if sink_index is None:
-                result = _concat(list(checked()))
-                for node in nodes:
-                    if node not in remote:
-                        result = node.operator.run(result)
-                results = [result]
+            if stream:
+                submitted_records = driver[0].operator._stream_ingest(checked())
+                if not return_results:
+                    return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])
+                driver = driver[1:]
             else:
-                submitted_records = nodes[sink_index].operator._stream_ingest(checked())
+                for _frame in checked():
+                    pass
+            result = _concat(results)
+            for node in driver:
+                result = node.operator.run(result)
+            return result
         except BaseException:
             failed.set()
             raise
         finally:
             for thread in threads:
                 thread.join()
-        if errors:
-            raise errors[0]
-        if not return_results:
-            return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])
-        result = _concat(results)
-        if sink_index is not None:
-            for node in nodes[sink_index + 1 :]:
-                result = node.operator.run(result)
-        return result
 
     @staticmethod
     def _source_frames(data: Any) -> Iterator[pd.DataFrame]:
@@ -225,7 +269,10 @@ class LiveExecutor(RayDataExecutor):
         if not isinstance(data, (str, list)):
             raise TypeError(f"data must be a pandas.DataFrame, file path, or list of paths, got {type(data).__name__}")
         rows = []
-        for path in expand_input_file_patterns(data):
+        paths = expand_input_file_patterns(data)
+        if not any(Path(path).is_file() for path in paths):
+            raise FileNotFoundError(f"No input files found for {data!r}")
+        for path in paths:
             file_path = Path(path)
             if file_path.is_file():
                 rows.append({"bytes": file_path.read_bytes(), "path": str(file_path.resolve())})
