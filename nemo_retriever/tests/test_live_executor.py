@@ -17,6 +17,7 @@ import pytest
 ray = pytest.importorskip("ray", minversion="2.56.1")
 lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
+from nemo_retriever.common.params import TextChunkParams
 from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch
 from nemo_retriever.graph.pipeline_graph import Graph
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
@@ -322,3 +323,64 @@ def test_live_rejects_buffers_mixed_with_files(tmp_path, local_ray) -> None:
     with pytest.raises(ValueError, match="one input type per call"):
         ingestor.ingest()
     ingestor.close()
+
+
+def test_live_rejects_urls_before_fetching_them(tmp_path, monkeypatch) -> None:
+    pdf = tmp_path / "a.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(
+        "nemo_retriever.ingestor.graph_ingestor.fetch_urls",
+        lambda *_args, **_kwargs: pytest.fail("live mode fetched a URL"),
+    )
+    ingestor = GraphIngestor(run_mode="live").files([str(pdf)]).urls("https://example.com/a.pdf").extract()
+
+    with pytest.raises(ValueError, match="does not accept URLs"):
+        ingestor.ingest()
+    ingestor.close()
+
+
+class Scale(AbstractOperator):
+    """Hold a mutable params model, as the split and embed operators do."""
+
+    def __init__(self, params: TextChunkParams) -> None:
+        super().__init__(params=params)
+        self._params = params
+
+    def preprocess(self, data, **kwargs):
+        return data
+
+    def process(self, data, **kwargs):
+        return data.assign(n=data["n"] * self._params.max_tokens, pid=os.getpid())
+
+    def postprocess(self, data, **kwargs):
+        return data
+
+
+@pytest.mark.integration
+def test_params_model_edited_in_place_restarts_the_stage(pools) -> None:
+    params = TextChunkParams(max_tokens=2)
+    first = LiveExecutor(Graph() >> Scale(params), pools=pools).ingest(_rows(2))
+    same = LiveExecutor(Graph() >> Scale(TextChunkParams(max_tokens=2)), pools=pools).ingest(_rows(2))
+    params.max_tokens = 3
+    edited = LiveExecutor(Graph() >> Scale(params), pools=pools).ingest(_rows(2))
+
+    assert set(same["pid"]) == set(first["pid"])
+    assert set(edited["pid"]) != set(first["pid"])
+    assert sorted(edited["n"]) == [0, 3]
+
+
+class RowErrors(Tag):
+    """Turn a failed batch into error rows in ``__call__``, as Nemotron Parse does."""
+
+    def __call__(self, data, **kwargs):
+        try:
+            return self.run(data, **kwargs)
+        except RuntimeError as exc:
+            return data.assign(error=str(exc))
+
+
+@pytest.mark.integration
+def test_operator_call_handles_a_failed_batch_as_in_batch_mode(pools) -> None:
+    result = LiveExecutor(Graph() >> RowErrors(fail_on=1), pools=pools, batch_size=4).ingest(_rows(2))
+
+    assert list(result["error"]) == ["row 1 failed"] * 2
