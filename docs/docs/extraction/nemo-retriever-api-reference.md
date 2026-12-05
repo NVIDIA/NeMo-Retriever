@@ -853,7 +853,7 @@ Live mode has the following behavior.
 
 - Workers hold their CPU, GPU, and model memory until you call `close()`.
 - Live mode reuses a stage only while its parameters and tuning are unchanged. If a later call changes them, live mode restarts that stage.
-- Live mode refuses a plan that does not fit the available CPUs and GPUs before it starts any worker.
+- Live mode sizes each stage from the total CPUs and GPUs of the Ray cluster. If a new stage does not fit beside the loaded stages, live mode stops the loaded stages that the call does not use. If the stage still does not fit, the call raises `ValueError` before it starts any worker.
 - Each `ingest()` call accepts one input type from `files()`, `texts()`, or `buffers()`. A call that mixes input types, or that uses `urls()`, raises `ValueError`. Use batch mode for those inputs.
 - Live mode does not support video graphs that deduplicate frame text or fuse audio with frames. Those calls raise `ValueError`.
 - Calls to `ingest()` on the same `GraphIngestor` run one at a time.
