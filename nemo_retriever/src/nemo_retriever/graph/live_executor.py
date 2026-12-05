@@ -50,7 +50,9 @@ class _StageActor:
 
     def run(self, frame: pd.DataFrame) -> pd.DataFrame:
         # Call the operator as batch mode does, so operators that turn a failed batch into error rows still do.
-        return self._operator(frame)
+        result = self._operator(frame)
+        # PDF extraction returns a list of error records when a whole batch fails.
+        return result if isinstance(result, pd.DataFrame) else pd.DataFrame(result)
 
 
 class _ActorPool:
@@ -129,7 +131,8 @@ def _fits(ray: Any, missing: list[tuple[Node, dict[str, Any]]], wait_seconds: fl
 def _comparable(value: Any) -> Any:
     """Snapshot operator arguments so params models and ``functools.partial`` compare by content."""
     if isinstance(value, BaseModel):
-        return (type(value), value.model_dump())
+        # Private attributes record how API keys were given, which the model fields alone do not show.
+        return (type(value), value.model_dump(), _comparable(dict(value.__pydantic_private__ or {})))
     if isinstance(value, partial):
         return (value.func, _comparable(value.args), _comparable(value.keywords))
     if isinstance(value, dict):
