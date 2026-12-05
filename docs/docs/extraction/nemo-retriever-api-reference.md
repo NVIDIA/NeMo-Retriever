@@ -852,9 +852,12 @@ finally:
 Live mode has the following behavior.
 
 - Workers hold their CPU, GPU, and model memory until you call `close()`.
-- Live mode reuses a stage only while its configuration is unchanged. If a later call changes a stage's parameters, live mode restarts that stage.
+- Live mode reuses a stage only while its parameters and tuning are unchanged. If a later call changes them, live mode restarts that stage.
 - Live mode refuses a plan that does not fit the available CPUs and GPUs before it starts any worker.
-- Each `ingest()` call accepts one input type. A call that mixes input types, or that uses `urls()`, raises `ValueError`. Use batch mode for those inputs.
+- Each `ingest()` call accepts one input type from `files()`, `texts()`, or `buffers()`. A call that mixes input types, or that uses `urls()`, raises `ValueError`. Use batch mode for those inputs.
+- Live mode does not support video graphs that deduplicate frame text or fuse audio with frames. Those calls raise `ValueError`.
+- Calls to `ingest()` on the same `GraphIngestor` run one at a time.
+- If a stage fails during a VDB upload, the rows that were already written remain in the VDB.
 - Result rows are returned in completion order, not input order.
 - The `retriever ingest` commands do not expose live mode.
 

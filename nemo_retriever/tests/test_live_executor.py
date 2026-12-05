@@ -93,6 +93,9 @@ def test_changed_operator_configuration_restarts_only_that_stage(pools) -> None:
     first = LiveExecutor(Graph() >> Tag(column="a"), pools=pools).ingest(_rows(2))
     second = LiveExecutor(Graph() >> Tag(column="c"), pools=pools).ingest(_rows(2))
 
+    third = LiveExecutor(Graph() >> Tag(column="c"), pools=pools).ingest(_rows(2))
+
+    assert set(third["c_pid"]) == set(second["c_pid"])
     assert "c_pid" in second.columns
     assert set(second["c_pid"]).isdisjoint(set(first["a_pid"]))
 
@@ -122,6 +125,65 @@ def test_infeasible_plan_is_refused_before_actors_start(pools) -> None:
     with pytest.raises(ValueError, match="Infeasible Ray CPU/GPU plan"):
         LiveExecutor(Graph() >> Tag(), pools=pools, node_overrides={"Tag": {"concurrency": 64}}).ingest(_rows(1))
     assert pools._pools == {}
+
+
+class WholeDataset(Tag):
+    REQUIRES_GLOBAL_BATCH = True
+
+
+@pytest.mark.integration
+def test_whole_dataset_operator_is_rejected(pools) -> None:
+    with pytest.raises(ValueError, match="does not support WholeDataset"):
+        LiveExecutor(Graph() >> Tag() >> WholeDataset(column="w"), pools=pools).ingest(_rows(2))
+
+
+@pytest.mark.integration
+def test_changed_stage_tuning_restarts_the_stage(pools) -> None:
+    graph = Graph() >> Tag()
+    LiveExecutor(graph, pools=pools, node_overrides={"Tag": {"batch_size": 2}}).ingest(_rows(4))
+
+    result = LiveExecutor(graph, pools=pools, node_overrides={"Tag": {"batch_size": 4, "concurrency": 3}}).ingest(
+        _rows(4)
+    )
+
+    assert set(result["tag_rows"]) == {4}
+    assert len(pools._pools[("Tag", 0)].actors) == 3
+
+
+@pytest.mark.integration
+def test_permanently_dead_actor_is_replaced_on_the_next_call(pools) -> None:
+    executor = LiveExecutor(Graph() >> Tag(), pools=pools)
+    executor.ingest(_rows(2))
+    ray.kill(pools._pools[("Tag", 0)].actors[0], no_restart=True)
+
+    with pytest.raises(ray.exceptions.RayActorError):
+        executor.ingest(_rows(2))
+
+    assert sorted(executor.ingest(_rows(2))["n"]) == [0, 1]
+
+
+@pytest.mark.integration
+def test_empty_glob_raises_like_batch(pools, tmp_path) -> None:
+    with pytest.raises(FileNotFoundError):
+        LiveExecutor(Graph() >> Tag(), pools=pools).ingest([str(tmp_path / "*.pdf")])
+
+
+@pytest.mark.integration
+def test_stage_error_stops_a_non_streaming_vdb_write(pools, tmp_path) -> None:
+    class RunOnly:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run(self, records):
+            self.calls += 1
+
+    vdb = RunOnly()
+    graph = Graph() >> Tag(fail_on=3) >> IngestVdbOperator(vdb=vdb)
+
+    with pytest.raises(Exception, match="row 3 failed"):
+        LiveExecutor(graph, pools=pools).ingest(_rows(8), return_results=True)
+
+    assert vdb.calls == 0
 
 
 @pytest.mark.integration
