@@ -1127,6 +1127,11 @@ class GraphIngestor(ingestor):
         if live and self._all_buffers():
             import pandas as pd
 
+            if self._documents or self._inline_texts:
+                raise ValueError(
+                    "run_mode='live' ingests one input type per call; buffers were mixed with other input."
+                )
+
             executor_input = pd.DataFrame(
                 [{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()]
             )
