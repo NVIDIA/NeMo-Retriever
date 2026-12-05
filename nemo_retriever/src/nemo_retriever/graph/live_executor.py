@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import queue
 import threading
+import time
 from functools import partial
 from typing import Any
 
@@ -23,7 +24,7 @@ from nemo_retriever.common.input_files import (
 )
 from nemo_retriever.common.ray_resource_hueristics import gather_cluster_resources
 from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
-from nemo_retriever.graph.executor import RayDataExecutor, _concurrency_target
+from nemo_retriever.graph.executor import _RESOURCE_RELEASE_WAIT_SECONDS, RayDataExecutor, _concurrency_target
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Node
 from nemo_retriever.operators.vdb import IngestVdbOperator
@@ -35,6 +36,8 @@ _CALLS_IN_FLIGHT_PER_ACTOR = 4
 # Files read per source batch. Reading lazily starts the first stage before the last file is read.
 _SOURCE_FILES_PER_BATCH = 16
 _ACTOR_MAX_RESTARTS = 3
+# How long a new stage waits for the CPUs and GPUs of actors that were just stopped.
+_RELEASE_WAIT_SECONDS = 10.0
 _END = object()
 
 
@@ -101,6 +104,20 @@ class LiveActorPools:
             self._ray.kill(actor, no_restart=True)
 
 
+def _fits(ray: Any, missing: list[tuple[Node, dict[str, Any]]], wait_seconds: float) -> bool:
+    """Whether free CPUs and GPUs hold the planned actors, waiting for killed actors to release theirs."""
+    cpus = sum(config["size"] * config["num_cpus"] for _node, config in missing)
+    gpus = sum(config["size"] * config["num_gpus"] for _node, config in missing)
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        free = ray.available_resources()
+        if free.get("CPU", 0.0) >= cpus and free.get("GPU", 0.0) >= gpus:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 def _comparable(value: Any) -> Any:
     """Make ``functools.partial`` operator arguments compare by content."""
     if isinstance(value, partial):
@@ -153,41 +170,30 @@ class LiveExecutor(RayDataExecutor):
                     batch_size=self._node_batch_size(node, overrides),
                 )
             )
-        for key, node, config in zip(keys, nodes, configs):
-            if key in pools and pools[key].config != _stage_config(node, **config):
-                logger.info("Live stage %s changed configuration; restarting its actors.", node.name)
-                self._pools._kill(key)
-        missing = [(key, node, config) for key, node, config in zip(keys, nodes, configs) if key not in pools]
+        changed = [
+            key
+            for key, node, config in zip(keys, nodes, configs)
+            if key in pools and pools[key].config != _stage_config(node, **config)
+        ]
+        for key in changed:
+            logger.info("Live stage %s changed configuration; restarting its actors.", key[0])
+            self._pools._kill(key)
+        missing = [(node, config) for key, node, config in zip(keys, nodes, configs) if key not in pools]
         unused = [key for key in pools if key not in keys]
-        if missing:
-            try:
-                self._check_fits(ray, missing)
-            except ValueError:
-                if not unused:
-                    raise
-                # Free the loaded stages this graph does not use, then check once more.
-                for key in unused:
-                    self._pools._kill(key)
-                self._check_fits(ray, missing)
-        for key, node, config in missing:
+        if missing and not _fits(ray, missing, _RELEASE_WAIT_SECONDS if not unused else _RESOURCE_RELEASE_WAIT_SECONDS):
+            # Free the loaded stages this graph does not use, then check once more.
+            for key in unused:
+                self._pools._kill(key)
+            if not unused or not _fits(ray, missing, _RELEASE_WAIT_SECONDS):
+                raise ValueError(
+                    "Infeasible Ray CPU/GPU plan: free resources cannot hold live stages "
+                    f"{[node.name for node, _config in missing]}. "
+                    "Call close() to release the actors that are already loaded."
+                )
+        missing_keys = [key for key in keys if key not in pools]
+        for key, (node, config) in zip(missing_keys, missing):
             pools[key] = _ActorPool(ray, node, **config)
         return [pools[key] for key in keys]
-
-    def _check_fits(self, ray: Any, missing: list[tuple[tuple[str, int], Node, dict[str, Any]]]) -> None:
-        """Raise ``ValueError`` unless free CPUs and GPUs hold the planned size of every stage in ``missing``."""
-        cluster = gather_cluster_resources(ray)
-        self._preflight_resources(
-            [node for _key, node, _config in missing],
-            cluster.available_cpu_count(),
-            cluster.available_gpu_count(),
-            cluster_resources=cluster,
-        )
-        for _key, node, config in missing:
-            if _concurrency_target(self._node_overrides.get(node.name, {}).get("concurrency", 1)) < config["size"]:
-                raise ValueError(
-                    f"Infeasible Ray CPU/GPU plan: free resources cannot hold {config['size']} actors of live stage "
-                    f"{node.name}. Call close() to release the actors that are already loaded."
-                )
 
     def _ingest_graph(
         self,
