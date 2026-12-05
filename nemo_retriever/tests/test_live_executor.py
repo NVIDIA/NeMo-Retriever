@@ -187,16 +187,21 @@ def test_loaded_stages_a_graph_does_not_use_are_freed_when_resources_run_short(p
     assert set(pools._pools) == {("Apply", 0)}
 
 
+class Tag2(Tag):
+    pass
+
+
 @pytest.mark.integration
-def test_automatically_sized_graphs_alternate_on_the_same_pools(pools) -> None:
-    auto = {"auto_concurrency_nodes": {"Tag"}}
-    LiveExecutor(Graph() >> Tag() >> Tag(column="b"), pools=pools, **auto).ingest(_rows(4))
+def test_automatically_sized_stage_grows_when_a_later_graph_drops_a_stage(pools) -> None:
+    def run(graph):
+        overrides = {"Tag": {"concurrency": 8}, "Tag2": {"concurrency": 8}}
+        executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes={"Tag", "Tag2"})
+        assert len(executor.ingest(_rows(4))) == 4
+        return len(pools._pools[("Tag", 0)].actors)
 
-    for _ in range(2):
-        assert len(LiveExecutor(Graph() >> Tag(), pools=pools, **auto).ingest(_rows(4))) == 4
-        assert len(LiveExecutor(Graph() >> Tag() >> Tag(column="b"), pools=pools, **auto).ingest(_rows(4))) == 4
+    both, one = Graph() >> Tag() >> Tag2(column="b"), Graph() >> Tag()
 
-    assert set(pools._pools) == {("Tag", 0), ("Tag", 1)}
+    assert [run(both), run(one), run(both), run(one)] == [2, 4, 2, 4]
 
 
 class WholeDataset(Tag):

@@ -34,7 +34,7 @@ from io import BytesIO
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Tuple, Union
 
 from nemo_retriever.graph import InprocessExecutor, RayDataExecutor
-from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor
+from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, plan_resources
 from nemo_retriever.graph.executor import (
     arrow_table_to_pandas,
     call_pandas_function_on_arrow,
@@ -1241,7 +1241,7 @@ class GraphIngestor(ingestor):
 
     def _ensure_batch_runtime(self) -> tuple[Any, Any]:
         ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
-        return ray, gather_cluster_resources(ray)
+        return ray, (plan_resources if self._run_mode == "live" else gather_cluster_resources)(ray)
 
     # ------------------------------------------------------------------
     # Internal helpers
