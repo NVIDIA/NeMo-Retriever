@@ -29,10 +29,12 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, replace
+from functools import partial
 from io import BytesIO
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Tuple, Union
 
 from nemo_retriever.graph import InprocessExecutor, RayDataExecutor
+from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, plan_resources
 from nemo_retriever.graph.executor import (
     arrow_table_to_pandas,
     call_pandas_function_on_arrow,
@@ -486,8 +488,9 @@ class GraphIngestor(ingestor):
     Parameters
     ----------
     run_mode
-        ``"inprocess"`` (single-process pandas, default) or ``"batch"`` (Ray
-        Data).
+        ``"inprocess"`` (single-process pandas, default), ``"batch"`` (Ray
+        Data), or ``"live"`` (the batch plan on Ray actors that stay loaded
+        between ``ingest()`` calls until :meth:`close`).
     ray_address
         Ray cluster address. ``None`` starts a local cluster.
     batch_size
@@ -529,8 +532,8 @@ class GraphIngestor(ingestor):
     ) -> None:
         super().__init__()
         self.files(documents or [])
-        if run_mode not in {"batch", "inprocess"}:
-            raise ValueError(f"run_mode must be 'batch' or 'inprocess', got {run_mode!r}")
+        if run_mode not in {"batch", "inprocess", "live"}:
+            raise ValueError(f"run_mode must be 'batch', 'inprocess', or 'live', got {run_mode!r}")
         if error_policy not in {"raise", "collect"}:
             raise ValueError(f"error_policy must be 'raise' or 'collect', got {error_policy!r}")
         self._run_mode = run_mode
@@ -545,6 +548,7 @@ class GraphIngestor(ingestor):
         self._show_progress = show_progress
         self._error_policy = error_policy
         self._rd_dataset: Any = None
+        self._live_pools = LiveActorPools()
         self._fetched_urls: list[FetchedUrl] = []
         self._url_failures: list[UrlFetchFailure] = []
         self._url_source_map: dict[str, str] = {}
@@ -638,7 +642,7 @@ class GraphIngestor(ingestor):
         original filename (including extension) so downstream operators can
         detect file type.  Accepts a single tuple or a list of tuples.
 
-        Only supported for ``run_mode='inprocess'``.
+        Only supported for ``run_mode='inprocess'`` and ``run_mode='live'``.
         """
         if isinstance(buffers, tuple) and len(buffers) == 2 and isinstance(buffers[0], str):
             self._buffers = [buffers]
@@ -941,7 +945,7 @@ class GraphIngestor(ingestor):
         return_failures = self._resolve_execute_flag(params, kwargs, "return_failures", default=False)
         return_results = resolve_return_results_option(params, kwargs)
         summary_eligible = (
-            self._run_mode == "batch"
+            self._run_mode != "inprocess"
             and self._vdb_upload_params is not None
             and self._error_policy == "raise"
             and not return_failures
@@ -949,11 +953,13 @@ class GraphIngestor(ingestor):
         if return_results is None and not summary_eligible:
             return_results = True
         if return_results is False:
-            if self._run_mode != "batch" or self._vdb_upload_params is None:
-                raise ValueError("return_results=False requires run_mode='batch' with a VDB upload")
+            if self._run_mode == "inprocess" or self._vdb_upload_params is None:
+                raise ValueError("return_results=False requires run_mode='batch' or 'live' with a VDB upload")
             if return_failures or self._error_policy == "collect":
                 raise ValueError("return_results=False requires error_policy='raise' and return_failures=False")
         self._validate_input_sources(self._inline_texts)
+        if self._run_mode == "live" and self._urls:
+            raise ValueError("run_mode='live' does not accept URLs. Use run_mode='batch'.")
         self._prepare_url_inputs()
         try:
             return self._ingest_prepared(return_failures=return_failures, return_results=return_results)
@@ -970,7 +976,7 @@ class GraphIngestor(ingestor):
             and is_blank_inline_corpus(self._inline_texts or [])
         ):
             result = empty_text_chunks_df()
-            if self._run_mode == "batch":
+            if self._run_mode != "inprocess":
                 self._rd_dataset = result
             else:
                 self._rd_dataset = None
@@ -1004,6 +1010,11 @@ class GraphIngestor(ingestor):
         post_extract_order = tuple(s for s in effective_stage_order if s != "extract")
 
         if execute_branches:
+            if self._run_mode == "live":
+                raise ValueError(
+                    "run_mode='live' ingests one input type per call and does not accept URLs or source maps. "
+                    "Call ingest() once per input type, or use run_mode='batch'."
+                )
             result = self._execute_extraction_branches(
                 default_branches,
                 dedup_params=effective_dedup_params,
@@ -1030,7 +1041,7 @@ class GraphIngestor(ingestor):
         post_extract_order: tuple[str, ...],
         return_results: bool | None = None,
     ) -> Any:
-        if self._run_mode == "batch":
+        if self._run_mode != "inprocess":
             return self._execute_single_graph_batch(
                 effective_extraction,
                 dedup_params=dedup_params,
@@ -1097,7 +1108,8 @@ class GraphIngestor(ingestor):
             video_frame_params=effective_extraction.video_frame_params,
             extraction_mode=effective_extraction.extraction_mode,
         )
-        executor = RayDataExecutor(
+        live = self._run_mode == "live"
+        executor = (partial(LiveExecutor, pools=self._live_pools) if live else RayDataExecutor)(
             graph,
             ray_address=self._ray_address,
             batch_size=self._batch_size,
@@ -1114,7 +1126,23 @@ class GraphIngestor(ingestor):
                 - {name for name, override in self._node_overrides.items() if "concurrency" in override}
             ),
         )
-        executor_input = self._inline_text_dataset(ray.data) if self._inline_texts else self._documents
+        if live and self._all_buffers():
+            import pandas as pd
+
+            if self._documents or self._inline_texts:
+                raise ValueError(
+                    "run_mode='live' ingests one input type per call; buffers were mixed with other input."
+                )
+
+            executor_input = pd.DataFrame(
+                [{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()]
+            )
+        elif not self._inline_texts:
+            executor_input = self._documents
+        elif live:
+            executor_input = self._inline_text_dataframe()
+        else:
+            executor_input = self._inline_text_dataset(ray.data)
         if return_results:
             result = executor.ingest(executor_input, return_results=True)
         else:
@@ -1209,9 +1237,13 @@ class GraphIngestor(ingestor):
         self._rd_dataset = result if self._run_mode == "batch" else None
         return result
 
+    def close(self) -> None:
+        """Stop the actors that ``run_mode='live'`` keeps between ``ingest()`` calls."""
+        self._live_pools.close()
+
     def _ensure_batch_runtime(self) -> tuple[Any, Any]:
         ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
-        return ray, gather_cluster_resources(ray)
+        return ray, (plan_resources if self._run_mode == "live" else gather_cluster_resources)(ray)
 
     # ------------------------------------------------------------------
     # Internal helpers
