@@ -34,7 +34,7 @@ from nemo_retriever.common.params.utils import (
 )
 from nemo_retriever.common.remote_auth import resolve_remote_api_key
 
-IngestorRunMode = Literal["inprocess", "batch", "service"]
+IngestorRunMode = Literal["inprocess", "batch", "live", "service"]
 
 # Pass as an api_key value to suppress auto-resolution from environment variables.
 # Example: EmbedParams(api_key=NO_API_KEY)
