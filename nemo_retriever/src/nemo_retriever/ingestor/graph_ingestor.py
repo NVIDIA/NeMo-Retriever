@@ -958,6 +958,8 @@ class GraphIngestor(ingestor):
             if return_failures or self._error_policy == "collect":
                 raise ValueError("return_results=False requires error_policy='raise' and return_failures=False")
         self._validate_input_sources(self._inline_texts)
+        if self._run_mode == "live" and self._urls:
+            raise ValueError("run_mode='live' does not accept URLs. Use run_mode='batch'.")
         self._prepare_url_inputs()
         try:
             return self._ingest_prepared(return_failures=return_failures, return_results=return_results)
