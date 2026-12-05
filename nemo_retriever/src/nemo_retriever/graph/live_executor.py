@@ -22,7 +22,7 @@ from nemo_retriever.common.input_files import (
     expand_input_file_patterns,
     raise_input_path_not_found,
 )
-from nemo_retriever.common.ray_resource_hueristics import gather_cluster_resources
+from nemo_retriever.common.ray_resource_hueristics import ClusterResources, gather_cluster_resources
 from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 from nemo_retriever.graph.executor import _RESOURCE_RELEASE_WAIT_SECONDS, RayDataExecutor, _concurrency_target
 from nemo_retriever.graph.operator_resolution import resolve_graph
@@ -104,6 +104,12 @@ class LiveActorPools:
             self._ray.kill(actor, no_restart=True)
 
 
+def plan_resources(ray: Any) -> ClusterResources:
+    """Cluster resources for planning a live graph: totals, so loaded actors do not shrink the plan."""
+    cluster = gather_cluster_resources(ray)
+    return cluster.model_copy(update={"available_resources": cluster.total_resources})
+
+
 def _fits(ray: Any, missing: list[tuple[Node, dict[str, Any]]], wait_seconds: float) -> bool:
     """Whether free CPUs and GPUs hold the planned actors, waiting for killed actors to release theirs."""
     cpus = sum(config["size"] * config["num_cpus"] for _node, config in missing)
@@ -156,7 +162,7 @@ class LiveExecutor(RayDataExecutor):
         keys = [
             (node.name, sum(other.name == node.name for other in nodes[:index])) for index, node in enumerate(nodes)
         ]
-        cluster = gather_cluster_resources(ray)
+        cluster = plan_resources(ray)
         # Sizes automatically planned pools; feasibility is checked below against free resources.
         self._preflight_resources(nodes, cluster.total_cpu_count(), cluster.total_gpu_count())
         configs = []
@@ -203,7 +209,7 @@ class LiveExecutor(RayDataExecutor):
         validate_batch: Callable[[pd.DataFrame], None] | None = None,
     ) -> pd.DataFrame:
         ray = ensure_local_ray_runtime(self._ray_address)
-        nodes = self._linearize(resolve_graph(self.graph, gather_cluster_resources(ray)))
+        nodes = self._linearize(resolve_graph(self.graph, plan_resources(ray)))
         is_global = [bool(getattr(node.operator_class, "REQUIRES_GLOBAL_BATCH", False)) for node in nodes]
         split = is_global.index(True) if True in is_global else len(nodes)
         remote, driver = nodes[:split], nodes[split:]
