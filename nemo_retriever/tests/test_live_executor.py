@@ -384,3 +384,33 @@ def test_operator_call_handles_a_failed_batch_as_in_batch_mode(pools) -> None:
     result = LiveExecutor(Graph() >> RowErrors(fail_on=1), pools=pools, batch_size=4).ingest(_rows(2))
 
     assert list(result["error"]) == ["row 1 failed"] * 2
+
+
+class ErrorRecords(Tag):
+    """Return a list of error records for a failed batch, as PDF extraction does."""
+
+    def __call__(self, data, **kwargs):
+        try:
+            return self.run(data, **kwargs)
+        except RuntimeError as exc:
+            return [{"n": -1, "error": str(exc)}]
+
+
+@pytest.mark.integration
+def test_error_records_returned_as_a_list_become_rows(pools) -> None:
+    graph = Graph() >> ErrorRecords(fail_on=1) >> Tag2(column="after")
+    result = LiveExecutor(graph, pools=pools, batch_size=4).ingest(_rows(2))
+
+    assert list(result["error"]) == ["row 1 failed"]
+    assert list(result["after_rows"]) == [1]
+
+
+def test_api_key_provenance_is_part_of_the_stage_configuration() -> None:
+    from nemo_retriever.graph.live_executor import _comparable
+
+    plain = _comparable(TextChunkParams())
+    marked = TextChunkParams()
+    marked._no_api_key_fields.add("api_key")
+
+    assert _comparable(TextChunkParams()) == plain
+    assert _comparable(marked) != plain
