@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from io import BytesIO
 
 import pandas as pd
 import pytest
@@ -127,6 +130,63 @@ def test_infeasible_plan_is_refused_before_actors_start(pools) -> None:
     assert pools._pools == {}
 
 
+class Apply(AbstractOperator):
+    """Hold a ``functools.partial`` argument, as the row-explode and dedup operators do."""
+
+    def __init__(self, fn) -> None:
+        super().__init__(fn=fn)
+        self._fn = fn
+
+    def preprocess(self, data, **kwargs):
+        return data
+
+    def process(self, data, **kwargs):
+        return self._fn(data).assign(pid=os.getpid())
+
+    def postprocess(self, data, **kwargs):
+        return data
+
+
+def _scaled(data: pd.DataFrame, *, factor: int) -> pd.DataFrame:
+    return data.assign(n=data["n"] * factor)
+
+
+@pytest.mark.integration
+def test_equal_partial_arguments_reuse_the_stage(pools) -> None:
+    first = LiveExecutor(Graph() >> Apply(partial(_scaled, factor=2)), pools=pools).ingest(_rows(2))
+    second = LiveExecutor(Graph() >> Apply(partial(_scaled, factor=2)), pools=pools).ingest(_rows(2))
+    third = LiveExecutor(Graph() >> Apply(partial(_scaled, factor=3)), pools=pools).ingest(_rows(2))
+
+    assert set(second["pid"]) == set(first["pid"])
+    assert set(third["pid"]) != set(first["pid"])
+    assert sorted(third["n"]) == [0, 3]
+
+
+@pytest.mark.integration
+def test_concurrent_calls_with_different_tuning_all_complete(pools) -> None:
+    def call(batch_size: int) -> int:
+        overrides = {"Tag": {"batch_size": batch_size}}
+        return len(LiveExecutor(Graph() >> Tag(), pools=pools, node_overrides=overrides).ingest(_rows(20)))
+
+    with ThreadPoolExecutor(max_workers=3) as threads:
+        assert list(threads.map(call, [2, 4, 5])) == [20, 20, 20]
+
+
+@pytest.mark.integration
+def test_loaded_stages_a_graph_does_not_use_are_freed_when_resources_run_short(pools) -> None:
+    sizes = {"concurrency": 2, "num_cpus": 1}
+    two = Graph() >> Tag() >> Tag(column="b")
+    LiveExecutor(two, pools=pools, node_overrides={"Tag": sizes}).ingest(_rows(4))
+
+    one = Graph() >> Apply(partial(_scaled, factor=2))
+    result = LiveExecutor(one, pools=pools, node_overrides={"Apply": {"concurrency": 4, "num_cpus": 1}}).ingest(
+        _rows(4)
+    )
+
+    assert len(result) == 4
+    assert set(pools._pools) == {("Apply", 0)}
+
+
 class WholeDataset(Tag):
     REQUIRES_GLOBAL_BATCH = True
 
@@ -230,6 +290,17 @@ def test_live_is_an_accepted_run_mode_and_rejects_mixed_input_types(tmp_path) ->
     txt.write_text("hello")
 
     ingestor = GraphIngestor(run_mode="live").files([str(pdf), str(txt)]).extract()
+
+    with pytest.raises(ValueError, match="one input type per call"):
+        ingestor.ingest()
+    ingestor.close()
+
+
+@pytest.mark.integration
+def test_live_rejects_buffers_mixed_with_files(tmp_path, local_ray) -> None:
+    pdf = tmp_path / "a.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    ingestor = GraphIngestor(run_mode="live").files([str(pdf)]).buffers([("b.pdf", BytesIO(b"%PDF-1.4"))]).extract()
 
     with pytest.raises(ValueError, match="one input type per call"):
         ingestor.ingest()
