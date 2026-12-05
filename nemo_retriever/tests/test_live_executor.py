@@ -1,0 +1,174 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Real Ray coverage for ``run_mode='live'`` actor reuse, batching, failure, and VDB writes."""
+
+from __future__ import annotations
+
+import os
+
+import pandas as pd
+import pytest
+
+ray = pytest.importorskip("ray", minversion="2.56.1")
+lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
+
+from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch
+from nemo_retriever.graph.pipeline_graph import Graph
+from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
+from nemo_retriever.operators.abstract_operator import AbstractOperator
+from nemo_retriever.operators.vdb import IngestVdbOperator
+
+
+class Tag(AbstractOperator):
+    """Record the worker process and the rows of each call."""
+
+    def __init__(self, column: str = "tag", fail_on: int | None = None) -> None:
+        super().__init__(column=column, fail_on=fail_on)
+        self._column = column
+        self._fail_on = fail_on
+
+    def preprocess(self, data, **kwargs):
+        return data
+
+    def process(self, data, **kwargs):
+        if self._fail_on is not None and self._fail_on in set(data["n"]):
+            raise RuntimeError(f"row {self._fail_on} failed")
+        result = data.copy()
+        result[f"{self._column}_pid"] = os.getpid()
+        result[f"{self._column}_rows"] = len(data)
+        return result
+
+    def postprocess(self, data, **kwargs):
+        return data
+
+
+@pytest.fixture(scope="module")
+def local_ray():
+    if ray.is_initialized():
+        ray.shutdown()
+    ray.init(address="local", num_cpus=4, num_gpus=0, include_dashboard=False, log_to_driver=False)
+    yield
+    ray.shutdown()
+
+
+@pytest.fixture
+def pools(local_ray):
+    pools = LiveActorPools()
+    yield pools
+    pools.close()
+
+
+def _rows(count: int) -> pd.DataFrame:
+    return pd.DataFrame({"n": range(count), "text": [f"chunk-{i}" for i in range(count)]})
+
+
+def test_rebatch_regroups_rows_without_loss() -> None:
+    frames = [_rows(5), _rows(0), _rows(2), _rows(6)]
+    batches = list(_rebatch(frames, 4))
+    assert [len(batch) for batch in batches] == [4, 4, 4, 1]
+    assert pd.concat(batches)["n"].tolist() == [0, 1, 2, 3, 4, 0, 1, 0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.integration
+def test_actors_are_reused_across_calls_and_follow_the_batch_plan(pools) -> None:
+    graph = Graph() >> Tag(column="a") >> Tag(column="b")
+    overrides = {"Tag": {"batch_size": 4, "concurrency": 2}}
+
+    first = LiveExecutor(graph, pools=pools, node_overrides=overrides).ingest(_rows(10))
+    second = LiveExecutor(graph, pools=pools, node_overrides=overrides).ingest(_rows(10))
+
+    assert sorted(first["n"]) == list(range(10))
+    assert set(first["a_rows"]) == {4, 2}
+    worker_pids = set(first["a_pid"])
+    assert os.getpid() not in worker_pids
+    assert 1 <= len(worker_pids) <= 2
+    assert set(second["a_pid"]) <= worker_pids | set(first["a_pid"])
+    assert len(pools._pools[("Tag", 0)].actors) == 2
+
+
+@pytest.mark.integration
+def test_changed_operator_configuration_restarts_only_that_stage(pools) -> None:
+    first = LiveExecutor(Graph() >> Tag(column="a"), pools=pools).ingest(_rows(2))
+    second = LiveExecutor(Graph() >> Tag(column="c"), pools=pools).ingest(_rows(2))
+
+    assert "c_pid" in second.columns
+    assert set(second["c_pid"]).isdisjoint(set(first["a_pid"]))
+
+
+@pytest.mark.integration
+def test_stage_error_reaches_the_caller_and_the_pool_stays_usable(pools) -> None:
+    with pytest.raises(Exception, match="row 3 failed"):
+        LiveExecutor(Graph() >> Tag(fail_on=3), pools=pools).ingest(_rows(8))
+
+    assert sorted(LiveExecutor(Graph() >> Tag(fail_on=99), pools=pools).ingest(_rows(8))["n"]) == list(range(8))
+
+
+@pytest.mark.integration
+def test_killed_actor_restarts_and_the_call_completes(pools) -> None:
+    executor = LiveExecutor(Graph() >> Tag(), pools=pools)
+    before = executor.ingest(_rows(2))
+    ray.kill(pools._pools[("Tag", 0)].actors[0], no_restart=False)
+
+    after = executor.ingest(_rows(2))
+
+    assert sorted(after["n"]) == [0, 1]
+    assert set(after["tag_pid"]).isdisjoint(set(before["tag_pid"]))
+
+
+@pytest.mark.integration
+def test_infeasible_plan_is_refused_before_actors_start(pools) -> None:
+    with pytest.raises(ValueError, match="Infeasible Ray CPU/GPU plan"):
+        LiveExecutor(Graph() >> Tag(), pools=pools, node_overrides={"Tag": {"concurrency": 64}}).ingest(_rows(1))
+    assert pools._pools == {}
+
+
+@pytest.mark.integration
+def test_live_appends_to_lancedb_across_calls_through_the_vdb_stream(tmp_path, local_ray) -> None:
+    embed = Tag  # stands in for the embedding stage; rows already carry vectors
+
+    def embedded(count: int, offset: int) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "n": range(count),
+                "text": [f"chunk-{offset + i}" for i in range(count)],
+                "embedding": [[float(offset + i), 1.0] for i in range(count)],
+                "source_id": [f"/tmp/doc-{offset + i}.txt" for i in range(count)],
+                "page_number": [1] * count,
+                "metadata": [{"content_metadata": {"type": "text"}}] * count,
+            }
+        )
+
+    def graph():
+        return (
+            Graph()
+            >> embed()
+            >> IngestVdbOperator(
+                vdb_op="lancedb",
+                vdb_kwargs={"uri": str(tmp_path), "table_name": "memory", "vector_dim": 2, "overwrite": False},
+            )
+        )
+
+    pools = LiveActorPools()
+    try:
+        summary = LiveExecutor(graph(), pools=pools).ingest(embedded(3, 0))
+        rows = LiveExecutor(graph(), pools=pools).ingest(embedded(2, 3), return_results=True)
+    finally:
+        pools.close()
+
+    assert summary.to_dict("records") == [{"input_rows": 3, "submitted_records": 3}]
+    assert len(rows) == 2
+    assert lancedb.connect(str(tmp_path)).open_table("memory").count_rows() == 5
+
+
+def test_live_is_an_accepted_run_mode_and_rejects_mixed_input_types(tmp_path) -> None:
+    pdf, txt = tmp_path / "a.pdf", tmp_path / "b.txt"
+    pdf.write_bytes(b"%PDF-1.4")
+    txt.write_text("hello")
+
+    ingestor = GraphIngestor(run_mode="live").files([str(pdf), str(txt)]).extract()
+
+    with pytest.raises(ValueError, match="one input type per call"):
+        ingestor.ingest()
+    ingestor.close()

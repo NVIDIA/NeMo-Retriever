@@ -677,6 +677,19 @@ class RayDataExecutor(AbstractExecutor):
         )
         return float(self._default_num_gpus)
 
+    def _node_batch_size(self, node: Node, overrides: Dict[str, Any]) -> int:
+        """Resolve the rows passed to one operator call for a graph node."""
+        if "batch_size" in overrides:
+            return overrides["batch_size"]
+        # vLLM-backed actors handle their own batching efficiently
+        # (continuous batching), so feed them more rows per call.
+        from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor, NemotronParseGPUActor
+        from nemo_retriever.operators.extract.caption.caption import CaptionGPUActor
+
+        if issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor)):
+            return NEMOTRON_PARSE_BATCH_SIZE
+        return self._default_batch_size
+
     def _preflight_resources(
         self,
         nodes: List[Node],
@@ -1049,26 +1062,14 @@ class RayDataExecutor(AbstractExecutor):
         for node in nodes:
             overrides = dict(self._node_overrides.get(node.name, {}))
             target_num_rows_per_block = overrides.pop("target_num_rows_per_block", None)
-            explicit_batch_size = "batch_size" in overrides
-            batch_size = overrides.pop("batch_size", self._default_batch_size)
+            batch_size = self._node_batch_size(node, overrides)
+            overrides.pop("batch_size", None)
             batch_format = overrides.pop("batch_format", self._default_batch_format)
             num_cpus = overrides.pop("num_cpus", self._default_num_cpus)
             # Ray 2.49+ requires concurrency to be specified for callable classes.
             # Default to 1 when not explicitly set via node_overrides.
             if "concurrency" not in overrides:
                 overrides["concurrency"] = 1
-
-            # vLLM-backed actors handle their own batching efficiently
-            # (continuous batching), so feed them more rows per map_batches call.
-            from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor, NemotronParseGPUActor
-            from nemo_retriever.operators.extract.caption.caption import CaptionGPUActor
-
-            if (
-                not explicit_batch_size
-                and batch_size == self._default_batch_size
-                and issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor))
-            ):
-                batch_size = NEMOTRON_PARSE_BATCH_SIZE
 
             # Self-join operators (AudioVisualFuser, VideoFrameTextDedup) need
             # the entire dataset in one batch — see the repartition site below
