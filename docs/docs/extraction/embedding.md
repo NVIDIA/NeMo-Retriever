@@ -27,9 +27,9 @@ Before changing an existing index's model or precision, validate retrieval quali
 
 ## Hosted embedding defaults
 
-Hosted embedding retains the text-only Nemotron 3 Embed 1B default, with logical model ID `nvidia/nemotron-3-embed-1b`.
+Hosted embedding defaults to Nemotron 3.5 Embed 1B, with logical model ID `nvidia/nemotron-3.5-embed-1b`. A remote endpoint with no model name set uses the same default.
 
-When graph execution selects the CPU embedding actor without an explicit endpoint, it calls `https://integrate.api.nvidia.com/v1/embeddings`. This hosted fallback retains the Nemotron 3 default and records that model on the index. Set `NVIDIA_API_KEY` or `NGC_API_KEY` before ingest.
+When graph execution selects the CPU embedding actor without an explicit endpoint, it calls `https://integrate.api.nvidia.com/v1/embeddings`. This hosted fallback uses the same default and records that model on the index. Set `NVIDIA_API_KEY` or `NGC_API_KEY` before ingest.
 
 ## Self-hosted Helm and development Compose defaults
 
@@ -253,7 +253,7 @@ ingestor = (
 results = ingestor.ingest()
 ```
 
-For a remote endpoint, explicitly select a multimodal model that the endpoint supports. The hosted Nemotron 3 default is text-only.
+For a remote endpoint, explicitly select a multimodal model that the endpoint supports.
 
 For CPU preparation concurrency and remote image request batch sizes, refer to [Tune embedding preparation and remote requests](performance_guide.md#tune-embedding-preparation-and-remote-requests).
 

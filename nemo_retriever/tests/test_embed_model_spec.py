@@ -358,15 +358,7 @@ def test_local_directory_requires_config_json(tmp_path):
         ),
         ("nvidia/llama-embed-nemotron-8b", _text_config(hidden_size=4096), "text", 4096, False),
         ("nvidia/llama-nv-embed-reasoning-3b", _text_config(hidden_size=3072), "text", 3072, False),
-        ("nvidia/Nemotron-3-Embed-1B-BF16", _ministral_config(), "text", 2048, False),
         ("nvidia/Nemotron-3-Embed-8B-BF16", _ministral_config(hidden_size=4096), "text", 4096, False),
-        (
-            "nvidia/Nemotron-3-Embed-1B-NVFP4",
-            _ministral_config(quantization_config={"quant_method": "modelopt", "quant_algo": "NVFP4"}),
-            "text",
-            2048,
-            True,
-        ),
     ],
 )
 def test_supported_hub_models_resolve_immutable_revisions(

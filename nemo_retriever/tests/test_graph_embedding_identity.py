@@ -13,9 +13,6 @@ from nemo_retriever.common.ray_resource_hueristics import ClusterResources, Reso
 from nemo_retriever.graph.ingestor_runtime import build_post_extract_graph
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.models import (
-    NEMOTRON_3_EMBED_BF16_MODEL,
-    NEMOTRON_3_EMBED_MODEL,
-    NEMOTRON_3_EMBED_NVFP4_MODEL,
     NEMOTRON_35_EMBED_BF16_MODEL,
     NEMOTRON_35_EMBED_MODEL,
     NEMOTRON_35_EMBED_NVFP4_MODEL,
@@ -84,12 +81,12 @@ def test_graph_embed_model_name_takes_precedence_and_pins_hub_once(tmp_path, mon
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_cpu_and_remote_defaults_remain_n3(tmp_path, remote):
+def test_cpu_and_remote_defaults_use_the_hosted_model(tmp_path, remote):
     params = EmbedParams(embedding_endpoint="http://nim:8000/v1" if remote else None)
     actor_params, sink_kwargs = resolved_stages(tmp_path, params, gpu_count=1 if remote else 0)
     metadata = sink_kwargs["vdb_kwargs"]
     assert actor_params.model_name is None
-    assert metadata["embedding_model_name"] == "nvidia/nemotron-3-embed-1b"
+    assert metadata["embedding_model_name"] == NEMOTRON_35_EMBED_MODEL
     assert "embedding_model_revision" not in metadata
 
 
@@ -152,9 +149,9 @@ def test_cli_default_is_resolved_by_selected_actor(tmp_path, monkeypatch, run_mo
         from nemo_retriever.models.inference.main_text_embed import assign_embedding_columns
 
         assert embed_node.operator_class is _BatchEmbedCPUActor
-        assert metadata["embedding_model_name"] == NEMOTRON_3_EMBED_MODEL
+        assert metadata["embedding_model_name"] == NEMOTRON_35_EMBED_MODEL
         assert "embedding_model_revision" not in metadata
-        # The CPU actor adds the hosted endpoint, then request construction must use N3.
+        # The CPU actor adds the hosted endpoint, then request construction must use the hosted model.
         kwargs = build_embed_kwargs(params)
         kwargs["embedding_endpoint"] = _BatchEmbedCPUActor.DEFAULT_EMBED_INVOKE_URL
         request = MagicMock(
@@ -179,8 +176,6 @@ def test_cli_default_is_resolved_by_selected_actor(tmp_path, monkeypatch, run_mo
         NEMOTRON_35_EMBED_MODEL,
         NEMOTRON_35_EMBED_BF16_MODEL,
         NEMOTRON_35_EMBED_NVFP4_MODEL,
-        NEMOTRON_3_EMBED_MODEL,
-        NEMOTRON_3_EMBED_BF16_MODEL,
     ],
 )
 def test_batch_cli_plan_and_graph_share_checkpoint(tmp_path, monkeypatch, native_nvfp4, backend, requested_model):
@@ -205,8 +200,6 @@ def test_batch_cli_plan_and_graph_share_checkpoint(tmp_path, monkeypatch, native
     expected = requested_model
     if requested_model == NEMOTRON_35_EMBED_MODEL:
         expected = NEMOTRON_35_EMBED_NVFP4_MODEL if native_nvfp4 and backend == "vllm" else NEMOTRON_35_EMBED_BF16_MODEL
-    elif requested_model == NEMOTRON_3_EMBED_MODEL:
-        expected = NEMOTRON_3_EMBED_NVFP4_MODEL if native_nvfp4 and backend == "vllm" else NEMOTRON_3_EMBED_BF16_MODEL
     cluster = ClusterResources(
         total_resources=Resources(cpu_count=8, gpu_count=1),
         available_resources=Resources(cpu_count=8, gpu_count=1),
@@ -223,62 +216,6 @@ def test_batch_cli_plan_and_graph_share_checkpoint(tmp_path, monkeypatch, native
     assert actor_params.embed_model_revision == metadata["embedding_model_revision"] == get_hf_revision(expected)
 
 
-@pytest.mark.parametrize("run_mode", ["inprocess", "batch"])
-@pytest.mark.parametrize("requested_model", [NEMOTRON_3_EMBED_MODEL, NEMOTRON_3_EMBED_BF16_MODEL])
-def test_explicit_n3_cpu_fallback_keeps_hosted_identity(tmp_path, monkeypatch, run_mode, requested_model):
-    import pandas as pd
-    from nemo_retriever.ingest.plan import (
-        IngestEmbedOptions,
-        IngestPlanRequest,
-        IngestRuntimeOptions,
-        IngestSourceOptions,
-        resolve_ingest_plan,
-    )
-    from nemo_retriever.models.inference import runtime
-    from nemo_retriever.models.inference.main_text_embed import assign_embedding_columns
-    from nemo_retriever.models.inference.shared import build_embed_kwargs
-    from nemo_retriever.operators.embed.cpu_operator import _BatchEmbedCPUActor
-
-    monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
-    document = tmp_path / "input.pdf"
-    document.write_bytes(b"%PDF-1.4\n")
-    plan = resolve_ingest_plan(
-        IngestPlanRequest(
-            source=IngestSourceOptions(documents=[str(document)]),
-            runtime=IngestRuntimeOptions(run_mode=run_mode),
-            embed=IngestEmbedOptions(embed_model_name=requested_model),
-        )
-    )
-    resources = Resources(cpu_count=8, gpu_count=0)
-    if run_mode == "batch":
-        resources = ClusterResources(total_resources=resources, available_resources=resources)
-    graph = build_post_extract_graph(
-        embed_params=plan.embed_params,
-        vdb_upload_params=plan.vdb_params,
-        stage_order=("embed",),
-        reshape_content_before_embed=False,
-    )
-    embed_node = resolve_graph(graph, resources).roots[0]
-    metadata = embed_node.children[0].operator_kwargs["vdb_kwargs"]
-    params = embed_node.operator_kwargs["params"]
-    assert embed_node.operator_class is _BatchEmbedCPUActor
-    assert params.embed_model_revision is None
-    assert metadata["embedding_model_name"] == NEMOTRON_3_EMBED_MODEL
-    assert "embedding_model_revision" not in metadata
-    # The hosted request must use the identity the index records.
-    kwargs = build_embed_kwargs(params)
-    kwargs["embedding_endpoint"] = _BatchEmbedCPUActor.DEFAULT_EMBED_INVOKE_URL
-    request = MagicMock(
-        side_effect=lambda frame, **options: (
-            assign_embedding_columns(frame, [[1.0]] * len(frame), [None] * len(frame), output_column="embedding"),
-            {},
-        )
-    )
-    monkeypatch.setattr(runtime, "create_text_embeddings_for_df", request)
-    runtime.embed_text_main_text_embed(pd.DataFrame([{"text": "document"}]), **kwargs)
-    assert request.call_args.kwargs["transform_config"].embedding_model == NEMOTRON_3_EMBED_MODEL
-
-
 def test_explicit_sink_identity_and_dimension_are_preserved(tmp_path, monkeypatch):
     monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
     _, sink_kwargs = resolved_stages(
@@ -292,7 +229,6 @@ def test_explicit_sink_identity_and_dimension_are_preserved(tmp_path, monkeypatc
     "requested_model,bf16,nvfp4",
     [
         (None, NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL),
-        (NEMOTRON_3_EMBED_MODEL, NEMOTRON_3_EMBED_BF16_MODEL, NEMOTRON_3_EMBED_NVFP4_MODEL),
     ],
 )
 @pytest.mark.parametrize("driver_has_blackwell", [True, False])
@@ -322,7 +258,7 @@ def test_single_node_ray_default_uses_visible_gpu_architecture(
 
 
 @pytest.mark.parametrize(
-    "checkpoint", [NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL, NEMOTRON_3_EMBED_BF16_MODEL]
+    "checkpoint", [NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL]
 )
 def test_ray_preserves_explicit_checkpoint_precision(tmp_path, monkeypatch, checkpoint):
     driver_probe = MagicMock(side_effect=AssertionError("Explicit checkpoints must not probe CUDA"))
@@ -354,7 +290,7 @@ def test_batch_executor_writes_through_the_resolved_sink(tmp_path, monkeypatch):
     executor._preflight_cluster_resources = ClusterResources(
         total_resources=Resources(cpu_count=8, gpu_count=1), available_resources=Resources(cpu_count=8, gpu_count=1)
     )
-    assert executor._linearize(graph)[1].operator._vdb.embedding_model_name == NEMOTRON_3_EMBED_MODEL
+    assert executor._linearize(graph)[1].operator._vdb.embedding_model_name == NEMOTRON_35_EMBED_MODEL
 
     executor._build_dataset(MagicMock(spec=rd.Dataset), segment="before_stream_ingest")
 

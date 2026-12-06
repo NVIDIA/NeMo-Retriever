@@ -53,7 +53,7 @@ class LocalEmbedConfig(RichModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
-    model_name: str = "nvidia/nemotron-3-embed-1b"
+    model_name: str = "nvidia/nemotron-3.5-embed-1b"
     local_ingest_embed_backend: str = "vllm"
     gpu_memory_utilization: float = 0.45
 
@@ -459,7 +459,7 @@ class VectorDbConfig(RichModel):
     lancedb_uri: str = "/data/vectordb"
     table_name: str = "nemo_retriever"
     index_mode: Literal["auto", "dense", "hybrid"] = "auto"
-    embed_model: str = "nvidia/nemotron-3-embed-1b"
+    embed_model: str = "nvidia/nemotron-3.5-embed-1b"
     embed_model_provider_prefix: str | None = None
     vectordb_url: str = Field(
         default="http://nemo-retriever-vectordb:7671",

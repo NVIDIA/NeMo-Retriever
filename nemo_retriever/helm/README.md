@@ -1939,7 +1939,7 @@ serviceConfig:
   nimEndpoints:
     embedInvokeUrl: https://integrate.api.nvidia.com/v1/embeddings
   vectordb:
-    embedModel: nvidia/nemotron-3-embed-1b
+    embedModel: nvidia/nemotron-3.5-embed-1b
 ```
 
 Hosted embedding retains its Nemotron 3 model default. Set the client model to

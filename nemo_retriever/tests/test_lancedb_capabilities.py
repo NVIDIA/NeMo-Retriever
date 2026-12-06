@@ -32,7 +32,7 @@ def _create_vector_table(
     table_name: str,
     *,
     fts: bool = False,
-    embedding_model_name: str | None = "nvidia/nemotron-3-embed-1b",
+    embedding_model_name: str | None = "nvidia/nemotron-3.5-embed-1b",
 ) -> None:
     schema = pa.schema(
         [

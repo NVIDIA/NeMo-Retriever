@@ -99,7 +99,7 @@ checkpoint with FP16 execution.
 The `nims-core.env` preset uses the served alias `nvidia/nemotron-3.5-embed-1b`
 for both ingestion and query embedding. `NIM_EMBED_MODEL` configures that
 API alias, not the checkpoint or precision. Clear any previous shell override
-to use the preset alias. Hosted inference retains its Nemotron 3 default.
+to use the preset alias. Hosted inference defaults to the same model.
 
 This is a model migration from Nemotron 3 Embed 1B. Before upgrading a
 persistent deployment, back up its data and rebuild and re-ingest the affected

@@ -461,7 +461,7 @@ def _embedding_records() -> list[list[dict[str, Any]]]:
 
 
 def test_production_vdb_records_embedding_model_on_new_table(tmp_path) -> None:
-    model = "nvidia/nemotron-3-embed-1b"
+    model = "nvidia/nemotron-3.5-embed-1b"
     backend = vectordb_module._production_vdb(
         lancedb_uri=str(tmp_path),
         table_name="fresh",
@@ -487,7 +487,7 @@ def test_production_vdb_rejects_untagged_existing_table(tmp_path) -> None:
             lancedb_uri=str(tmp_path),
             table_name="untagged",
             expiration_cleanup_enabled=True,
-            embed_model="nvidia/nemotron-3-embed-1b",
+            embed_model="nvidia/nemotron-3.5-embed-1b",
         )
 
 
@@ -500,25 +500,17 @@ def test_production_vdb_rejects_existing_table_model_mismatch(tmp_path) -> None:
         embedding_model_name="nvidia/llama-nemotron-embed-vl-1b-v2",
     ).run(_embedding_records())
 
-    with pytest.raises(ValueError, match="uses embedding model.*llama-nemotron.*configured for.*nemotron-3"):
+    with pytest.raises(ValueError, match="uses embedding model.*llama-nemotron.*configured for.*nemotron-3.5"):
         vectordb_module._production_vdb(
             lancedb_uri=str(tmp_path),
             table_name="old-model",
             expiration_cleanup_enabled=True,
-            embed_model="nvidia/nemotron-3-embed-1b",
+            embed_model="nvidia/nemotron-3.5-embed-1b",
         )
 
 
-@pytest.mark.parametrize(
-    "stored_model",
-    [
-        "nvidia/nemotron-3-embed-1b",
-        "nvidia/Nemotron-3-Embed-1B-BF16",
-        "nvidia/Nemotron-3-Embed-1B-NVFP4",
-    ],
-)
-def test_production_vdb_accepts_existing_table_model_match(stored_model: str, tmp_path) -> None:
-    configured_model = "nvidia/nemotron-3-embed-1b"
+def test_production_vdb_accepts_existing_table_model_match(tmp_path) -> None:
+    stored_model = configured_model = "nvidia/nemotron-3.5-embed-1b"
     LanceDB(
         uri=str(tmp_path),
         table_name="matching-model",
@@ -542,7 +534,7 @@ def test_production_vdb_defaults_to_hybrid_without_vector_index_build(tmp_path) 
         lancedb_uri=str(tmp_path),
         table_name="hybrid",
         expiration_cleanup_enabled=True,
-        embed_model="nvidia/nemotron-3-embed-1b",
+        embed_model="nvidia/nemotron-3.5-embed-1b",
     )
     assert isinstance(backend, LanceDB)
     assert backend.build_index is False
@@ -557,7 +549,7 @@ def test_production_vdb_dense_mode_preserves_legacy_service_write_without_index_
         lancedb_uri=str(tmp_path),
         table_name="legacy",
         expiration_cleanup_enabled=True,
-        embed_model="nvidia/nemotron-3-embed-1b",
+        embed_model="nvidia/nemotron-3.5-embed-1b",
         index_mode="dense",
     )
     assert isinstance(backend, LanceDB)

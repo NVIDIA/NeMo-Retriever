@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from nemo_retriever.models import NEMOTRON_3_EMBED_MODEL, VL_RERANK_MODEL
+from nemo_retriever.models import NEMOTRON_35_EMBED_MODEL, VL_RERANK_MODEL
 from nemo_retriever.graph.retriever import Retriever
 
 logger = logging.getLogger(__name__)
@@ -585,7 +585,7 @@ def retrieve_and_score(
     gold = df_query["golden_answer"].astype(str).tolist()
     vdb_inner = dict(cfg.vdb_kwargs or {})
     embedding_endpoint, embedding_use_grpc = _resolve_embedding_endpoint(cfg)
-    query_embedder = cfg.query_embedder or (NEMOTRON_3_EMBED_MODEL if embedding_endpoint else None)
+    query_embedder = cfg.query_embedder or (NEMOTRON_35_EMBED_MODEL if embedding_endpoint else None)
     if embedding_use_grpc:
         raise ValueError(
             "RecallConfig gRPC query embedding is not supported with the graph-based Retriever. "

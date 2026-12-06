@@ -483,7 +483,7 @@ def test_collection_updates_preserve_replace_or_clear_expiration_window(tmp_path
 
 def test_collection_table_records_and_validates_embedding_model(tmp_path):
     uri = str(tmp_path / "lancedb")
-    model = "nvidia/nemotron-3-embed-1b"
+    model = "nvidia/nemotron-3.5-embed-1b"
     backend = LanceDB(
         uri=uri,
         table_name="legacy",
@@ -538,7 +538,7 @@ def test_collection_query_rejects_untagged_existing_table(tmp_path):
         table_name="legacy",
         vector_dim=2,
         build_index=False,
-        embedding_model_name="nvidia/nemotron-3-embed-1b",
+        embedding_model_name="nvidia/nemotron-3.5-embed-1b",
     )
     with pytest.raises(VDBInvalidRequest, match="does not record its embedding model"):
         restarted.retrieve_collection(

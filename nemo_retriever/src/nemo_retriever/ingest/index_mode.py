@@ -13,7 +13,7 @@ from nemo_retriever.common.vdb.lancedb_capabilities import (
     _table_schema,
     inspect_lancedb_table_object,
 )
-from nemo_retriever.models import NEMOTRON_3_EMBED_MODEL, resolve_embed_model, resolve_local_embed_model
+from nemo_retriever.models import NEMOTRON_35_EMBED_MODEL, resolve_embed_model, resolve_local_embed_model
 from nemo_retriever.models.embed_model_spec import resolve_embed_model_revision
 
 RequestedIngestIndexMode = Literal["auto", "dense", "hybrid", "sparse"]
@@ -122,7 +122,7 @@ def _embedding_model_kwargs(embed_params: Any, *, local: bool = False) -> dict[s
     # Remote and CPU-fallback actors embed with model_name, and a local actor agrees here.
     model_name = resolve_embed_model(embed_params.model_name)
     kwargs["embedding_model_name"] = model_name
-    if model_name != NEMOTRON_3_EMBED_MODEL and not remote:
+    if model_name != NEMOTRON_35_EMBED_MODEL and not remote:
         revision = resolve_embed_model_revision(model_name, embed_params.embed_model_revision)
         if revision:
             kwargs["embedding_model_revision"] = revision

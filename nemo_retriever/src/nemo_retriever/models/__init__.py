@@ -15,9 +15,6 @@ from nemo_retriever.models.embed_model_spec import (
 if TYPE_CHECKING:
     from nemo_retriever.models.model import BaseModel
 
-NEMOTRON_3_EMBED_MODEL = "nvidia/nemotron-3-embed-1b"
-NEMOTRON_3_EMBED_BF16_MODEL = "nvidia/Nemotron-3-Embed-1B-BF16"
-NEMOTRON_3_EMBED_NVFP4_MODEL = "nvidia/Nemotron-3-Embed-1B-NVFP4"
 NEMOTRON_35_EMBED_MODEL = "nvidia/nemotron-3.5-embed-1b"
 NEMOTRON_35_EMBED_BF16_MODEL = "nvidia/Nemotron-3.5-Embed-1B-BF16"
 NEMOTRON_35_EMBED_NVFP4_MODEL = "nvidia/Nemotron-3.5-Embed-1B-NVFP4"
@@ -38,16 +35,13 @@ _VL_RERANK_MODEL_IDS = frozenset(
 
 # Short name to canonical model ID.
 _EMBED_MODEL_ALIASES: dict[str, str] = {
-    "nemotron-3-embed-1b": NEMOTRON_3_EMBED_MODEL,
-    NEMOTRON_3_EMBED_BF16_MODEL: NEMOTRON_3_EMBED_MODEL,
-    NEMOTRON_3_EMBED_NVFP4_MODEL: NEMOTRON_3_EMBED_MODEL,
     "nemo_retriever_v1": "nvidia/llama-nemotron-embed-1b-v2",
     "llama-nemotron-embed-vl-1b-v2": VL_EMBED_MODEL,
     "llama-3.2-nemoretriever-1b-vlm-embed-v1": VL_EMBED_MODEL,
     "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1": VL_EMBED_MODEL,
 }
 
-_DEFAULT_EMBED_MODEL = NEMOTRON_3_EMBED_MODEL
+_DEFAULT_EMBED_MODEL = NEMOTRON_35_EMBED_MODEL
 
 
 def resolve_embed_model(model_name: str | None) -> str:
@@ -90,23 +84,14 @@ def resolve_local_embed_model(model_name: str | None, *, backend: str) -> str:
         The resolved Hugging Face checkpoint identifier. An omitted model or
         the Nemotron 3.5 logical alias uses Nemotron 3.5: NVFP4 for vLLM when
         every visible CUDA device supports it, and BF16 otherwise.
-        Explicit Nemotron 3 logical names retain their legacy selection.
         Explicit precision checkpoint IDs remain unchanged.
     """
-    if not model_name or model_name == NEMOTRON_35_EMBED_MODEL:
-        if backend == "vllm" and _cuda_supports_native_nvfp4():
-            return NEMOTRON_35_EMBED_NVFP4_MODEL
-        return DEFAULT_LOCAL_EMBED_MODEL
-    # Logical identity aliases are useful for compatibility checks, but must
-    # not change an already-selected immutable precision checkpoint.
-    if model_name in {NEMOTRON_3_EMBED_BF16_MODEL, NEMOTRON_3_EMBED_NVFP4_MODEL}:
-        return model_name
     resolved = resolve_embed_model(model_name)
-    if resolved != NEMOTRON_3_EMBED_MODEL:
+    if resolved != NEMOTRON_35_EMBED_MODEL:
         return resolved
     if backend == "vllm" and _cuda_supports_native_nvfp4():
-        return NEMOTRON_3_EMBED_NVFP4_MODEL
-    return NEMOTRON_3_EMBED_BF16_MODEL
+        return NEMOTRON_35_EMBED_NVFP4_MODEL
+    return DEFAULT_LOCAL_EMBED_MODEL
 
 
 def is_vl_rerank_model(model_name: str | None) -> bool:
