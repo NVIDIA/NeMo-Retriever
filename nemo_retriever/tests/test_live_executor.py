@@ -266,6 +266,34 @@ def test_stage_error_stops_a_non_streaming_vdb_write(pools, tmp_path) -> None:
 
 
 @pytest.mark.integration
+def test_stage_after_the_vdb_upload_runs_on_the_finished_rows(pools, tmp_path) -> None:
+    rows = pd.DataFrame(
+        {
+            "n": range(3),
+            "text": ["a", "b", "c"],
+            "embedding": [[float(i), 1.0] for i in range(3)],
+            "source_id": [f"/tmp/doc-{i}.txt" for i in range(3)],
+            "page_number": [1] * 3,
+            "metadata": [{"content_metadata": {"type": "text"}}] * 3,
+        }
+    )
+    upload = IngestVdbOperator(vdb_op="lancedb", vdb_kwargs={"uri": str(tmp_path), "table_name": "t", "vector_dim": 2})
+    graph = Graph() >> Tag() >> upload >> Tag2(column="notified")
+
+    result = LiveExecutor(graph, pools=pools).ingest(rows, return_results=True)
+
+    assert len(result) == 3 and "notified_rows" in result.columns
+    assert [stage.spec.name for stage in pools.stages] == ["Tag"]
+    with pytest.raises(ValueError, match="return_results=False"):
+        LiveExecutor(graph, pools=pools).ingest(rows, return_results=False)
+
+
+def test_rebatch_refuses_a_batch_size_below_one() -> None:
+    with pytest.raises(ValueError, match="batch_size must be at least 1"):
+        list(_rebatch([_rows(2)], 0))
+
+
+@pytest.mark.integration
 def test_live_appends_to_lancedb_across_calls_through_the_vdb_stream(tmp_path, local_ray) -> None:
     embed = Tag  # stands in for the embedding stage; rows already carry vectors
 

@@ -213,7 +213,10 @@ class LiveExecutor(RayDataExecutor):
         ray = ensure_local_ray_runtime(self._ray_address)
         cluster = plan_resources(ray)
         nodes = self._linearize(resolve_graph(self.graph, cluster))
-        sink = nodes.pop().operator if nodes and isinstance(nodes[-1].operator, IngestVdbOperator) else None
+        is_sink = [isinstance(node.operator, IngestVdbOperator) for node in nodes]
+        split = is_sink.index(True) if True in is_sink else len(nodes)
+        # The VDB upload and what follows it, such as a webhook, run in this process on the finished rows.
+        nodes, (sink, *after_sink) = nodes[:split], [node.operator for node in nodes[split:]] or [None]
         for node in nodes:
             if getattr(node.operator_class, "REQUIRES_GLOBAL_BATCH", False):
                 raise ValueError(
@@ -221,7 +224,7 @@ class LiveExecutor(RayDataExecutor):
                     "Use run_mode='batch'."
                 )
         streams = sink is not None and sink._supports_stream_ingest()
-        if not return_results and not streams:
+        if not return_results and (not streams or after_sink):
             raise ValueError("return_results=False requires a terminal VDB that supports streaming")
 
         running: list[Iterator[pd.DataFrame]] = []
@@ -231,7 +234,10 @@ class LiveExecutor(RayDataExecutor):
                 for stage in self._pools.acquire(ray, list(zip(self._specs(nodes, cluster), nodes, strict=True))):
                     frames = _run_stage(ray, stage, frames)
                     running.append(frames)
-                return _finish(frames, sink, streams=streams, return_results=return_results, validate=validate_batch)
+                result = _finish(frames, sink, streams=streams, return_results=return_results, validate=validate_batch)
+                for operator in after_sink:
+                    result = operator.run(result)
+                return result
             except ray.exceptions.RayActorError:
                 # An actor is out of restarts: stop every actor so the next call starts new ones.
                 self._pools.stop(self._pools.stages)
@@ -297,6 +303,8 @@ def _finish(
 
 def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.DataFrame]:
     """Regroup frames into frames of ``batch_size`` rows; the last may be smaller."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     held = pd.DataFrame()
     for frame in frames:
         held = frame if held.empty else pd.concat([held, frame], ignore_index=True)
