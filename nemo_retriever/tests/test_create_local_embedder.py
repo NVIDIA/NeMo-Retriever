@@ -18,7 +18,6 @@ from nemo_retriever.models import (
     create_local_embedder,
     create_local_query_embedder,
     is_vl_embed_model,
-    resolve_embed_model,
 )
 
 

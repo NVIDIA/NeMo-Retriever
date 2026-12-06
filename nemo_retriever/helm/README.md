@@ -1942,8 +1942,8 @@ serviceConfig:
     embedModel: nvidia/nemotron-3.5-embed-1b
 ```
 
-Hosted embedding retains its Nemotron 3 model default. Set the client model to
-match the endpoint when you replace the self-hosted Nemotron 3.5 NIM.
+Hosted embedding also defaults to Nemotron 3.5. Set the client model to match
+the endpoint when you replace the self-hosted Nemotron 3.5 NIM.
 
 The chart's resolution order is **explicit URL → operator-managed URL →
 empty**, so per-endpoint overrides Just Work.

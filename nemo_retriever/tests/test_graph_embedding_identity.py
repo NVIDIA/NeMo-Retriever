@@ -257,9 +257,7 @@ def test_single_node_ray_default_uses_visible_gpu_architecture(
     driver_probe.assert_called_once_with()
 
 
-@pytest.mark.parametrize(
-    "checkpoint", [NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL]
-)
+@pytest.mark.parametrize("checkpoint", [NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL])
 def test_ray_preserves_explicit_checkpoint_precision(tmp_path, monkeypatch, checkpoint):
     driver_probe = MagicMock(side_effect=AssertionError("Explicit checkpoints must not probe CUDA"))
     monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", driver_probe)

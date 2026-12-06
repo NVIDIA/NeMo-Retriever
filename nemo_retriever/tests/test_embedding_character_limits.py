@@ -146,7 +146,7 @@ def test_input_byte_limit_must_be_positive(tokenizer, limit):
         NEMOTRON_35_EMBED_MODEL,
         NEMOTRON_35_EMBED_BF16_MODEL,
         NEMOTRON_35_EMBED_NVFP4_MODEL,
-            "custom/model",
+        "custom/model",
     ],
 )
 @pytest.mark.parametrize("remote", [False, True, "", "   "])
