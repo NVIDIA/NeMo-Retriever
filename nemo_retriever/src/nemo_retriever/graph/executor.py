@@ -838,6 +838,13 @@ class RayDataExecutor(AbstractExecutor):
             if check is not None:
                 check.stop()
 
+    def _resolved_sink_node(self, sink_index: int) -> Node:
+        """Return the VDB sink as resolved for this cluster, so it records the model the embed stage runs."""
+        cluster = self._preflight_cluster_resources or gather_cluster_resources(
+            ensure_local_ray_runtime(self._ray_address)
+        )
+        return self._linearize(resolve_graph(self.graph, cluster))[sink_index]
+
     @nvtx.annotate("nrl.batch::pipeline.ingest", color="blue")
     def _ingest_graph(
         self,
@@ -852,13 +859,14 @@ class RayDataExecutor(AbstractExecutor):
         if sink_index is None:
             return ray_dataset_to_pandas(self.build_dataset(data))
 
-        sink_operator = nodes[sink_index].operator
         has_downstream_nodes = sink_index + 1 < len(nodes)
 
         dataset = self._build_dataset(
             data,
             segment="before_stream_ingest",
         )
+        sink_node = self._resolved_sink_node(sink_index)
+        sink_operator = sink_node.operator
 
         if sink_operator._supports_worker_write():
             preserve_pandas_blocks = _requires_stable_pandas_blocks(nodes[:sink_index])
@@ -867,7 +875,7 @@ class RayDataExecutor(AbstractExecutor):
                 dataset = dataset.materialize()
             summary = self._worker_write_ingest(
                 dataset,
-                nodes[sink_index],
+                sink_node,
                 validate_batch=validate_batch,
                 preserve_pandas_blocks=preserve_pandas_blocks,
             )
