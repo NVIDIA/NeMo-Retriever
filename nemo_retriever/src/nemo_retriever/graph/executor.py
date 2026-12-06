@@ -631,6 +631,7 @@ class RayDataExecutor(AbstractExecutor):
         if not math.isfinite(source_cpu_reservation) or source_cpu_reservation < 0:
             raise ValueError("source_cpu_reservation must be a finite, non-negative CPU value.")
         self._preflight_cluster_resources: ClusterResources | None = None
+        self._stream_sink_node: Node | None = None
         self._ray_address = ray_address
         self._source_cpu_reservation = source_cpu_reservation
         # ``preflight_executors`` records the source reservation it budgeted.
@@ -838,13 +839,6 @@ class RayDataExecutor(AbstractExecutor):
             if check is not None:
                 check.stop()
 
-    def _resolved_sink_node(self, sink_index: int) -> Node:
-        """Return the VDB sink as resolved for this cluster, so it records the model the embed stage runs."""
-        cluster = self._preflight_cluster_resources or gather_cluster_resources(
-            ensure_local_ray_runtime(self._ray_address)
-        )
-        return self._linearize(resolve_graph(self.graph, cluster))[sink_index]
-
     @nvtx.annotate("nrl.batch::pipeline.ingest", color="blue")
     def _ingest_graph(
         self,
@@ -865,7 +859,8 @@ class RayDataExecutor(AbstractExecutor):
             data,
             segment="before_stream_ingest",
         )
-        sink_node = self._resolved_sink_node(sink_index)
+        # The sink of the same resolved graph as the dataset's stages, so it records the model that embeds.
+        sink_node = self._stream_sink_node
         sink_operator = sink_node.operator
 
         if sink_operator._supports_worker_write():
@@ -1011,6 +1006,7 @@ class RayDataExecutor(AbstractExecutor):
         sink_index = self._stream_ingest_index(all_nodes)
         if sink_index is not None and segment == "before_stream_ingest":
             nodes = all_nodes[:sink_index]
+            self._stream_sink_node = all_nodes[sink_index]
         elif sink_index is not None and segment == "after_stream_ingest":
             nodes = all_nodes[sink_index + 1 :]
         else:

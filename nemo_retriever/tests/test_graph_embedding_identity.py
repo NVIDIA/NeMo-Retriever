@@ -338,21 +338,26 @@ def test_ray_preserves_explicit_checkpoint_precision(tmp_path, monkeypatch, chec
 
 
 def test_batch_executor_writes_through_the_resolved_sink(tmp_path, monkeypatch):
-    from nemo_retriever.graph.executor import RayDataExecutor
+    import ray.data as rd
+
+    from nemo_retriever.graph import executor as executor_module
 
     monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
-    executor = RayDataExecutor.__new__(RayDataExecutor)
-    executor.graph = build_post_extract_graph(
+    monkeypatch.setattr(executor_module, "ensure_local_ray_runtime", lambda address: None)
+    graph = build_post_extract_graph(
         embed_params=EmbedParams(),
         vdb_upload_params=VdbUploadParams(vdb_kwargs={"uri": str(tmp_path)}),
         stage_order=("embed",),
         reshape_content_before_embed=False,
     )
-    executor._preflight_cluster_resources = Resources(cpu_count=8, gpu_count=1)
-    unresolved = executor._linearize(executor.graph)[1].operator._vdb
-    assert unresolved.embedding_model_name == NEMOTRON_3_EMBED_MODEL
+    executor = executor_module.RayDataExecutor(graph)
+    executor._preflight_cluster_resources = ClusterResources(
+        total_resources=Resources(cpu_count=8, gpu_count=1), available_resources=Resources(cpu_count=8, gpu_count=1)
+    )
+    assert executor._linearize(graph)[1].operator._vdb.embedding_model_name == NEMOTRON_3_EMBED_MODEL
 
-    writer = executor._resolved_sink_node(1).operator._vdb
+    executor._build_dataset(MagicMock(spec=rd.Dataset), segment="before_stream_ingest")
 
+    writer = executor._stream_sink_node.operator._vdb
     assert writer.embedding_model_name == NEMOTRON_35_EMBED_BF16_MODEL
     assert writer.embedding_model_revision == get_hf_revision(NEMOTRON_35_EMBED_BF16_MODEL)

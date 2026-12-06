@@ -420,7 +420,7 @@ def test_return_results_writes_from_workers_and_returns_the_rows(monkeypatch: py
     executor.graph = None
     resolved_node = SimpleNamespace(operator=sink)
     monkeypatch.setattr(executor, "_linearize", lambda graph: [SimpleNamespace(operator=None)])
-    monkeypatch.setattr(executor, "_resolved_sink_node", lambda sink_index: resolved_node)
+    executor._stream_sink_node = resolved_node
     monkeypatch.setattr(executor, "_stream_ingest_index", lambda nodes, require_terminal: 0)
     monkeypatch.setattr(executor, "_build_dataset", lambda data, segment: dataset)
     monkeypatch.setattr(executor_module, "_requires_stable_pandas_blocks", lambda nodes: False)
