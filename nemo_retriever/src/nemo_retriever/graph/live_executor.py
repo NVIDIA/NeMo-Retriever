@@ -97,9 +97,9 @@ class LiveActorPools:
         inside one.
         """
         with self._lock:
-            self.close_locked()
+            self._close_locked()
 
-    def close_locked(self) -> None:
+    def _close_locked(self) -> None:
         for key in list(self._pools):
             self._kill(key)
 
@@ -233,7 +233,7 @@ class LiveExecutor(RayDataExecutor):
                 return self._run(ray, remote, driver, data, stream, return_results, validate_batch)
             except ray.exceptions.RayActorError:
                 # An actor is out of restarts: drop this graph's actors so the next call starts new ones.
-                self._pools.close_locked()
+                self._pools._close_locked()
                 raise
 
     def _run(
@@ -401,4 +401,8 @@ def _run_stage(
         errors.append(error)
         failed.set()
     finally:
+        if in_flight:  # after a failure: leave no call running on the actors for the next ingest to wait behind
+            for ref in in_flight:
+                ray.cancel(ref)
+            ray.wait(list(in_flight), num_returns=len(in_flight))
         _put(output, _END, failed)

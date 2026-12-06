@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
@@ -414,3 +415,32 @@ def test_api_key_provenance_is_part_of_the_stage_configuration() -> None:
 
     assert _comparable(TextChunkParams()) == plain
     assert _comparable(marked) != plain
+
+
+class Slow(Tag):
+    """Record each batch in a file, then fail on row 0."""
+
+    def __init__(self, log: str) -> None:
+        AbstractOperator.__init__(self, log=log)
+        self._log = log
+
+    def process(self, data, **kwargs):
+        time.sleep(0.3)
+        with open(self._log, "a") as handle:
+            handle.write(f"{data['n'].iloc[0]}\n")
+        if 0 in set(data["n"]):
+            raise RuntimeError("row 0 failed")
+        return data
+
+
+@pytest.mark.integration
+def test_stage_error_leaves_no_call_running_on_the_actor(pools, tmp_path) -> None:
+    log = tmp_path / "batches"
+    executor = LiveExecutor(Graph() >> Slow(str(log)), pools=pools, node_overrides={"Slow": {"batch_size": 1}})
+
+    with pytest.raises(Exception, match="row 0 failed"):
+        executor.ingest(_rows(8))
+    finished = log.read_text()
+    time.sleep(1.5)
+
+    assert log.read_text() == finished
