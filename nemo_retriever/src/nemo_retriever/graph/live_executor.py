@@ -148,7 +148,7 @@ class LiveActorPools:
         self.stop([stage for stage in idle if stage.spec.name in names])
         idle = [stage for stage in idle if stage.spec.name not in names]
         missing = [spec for (spec, _node), stage in zip(wanted, reused, strict=True) if stage is None]
-        if not _fits(ray, missing, _RESOURCE_RELEASE_WAIT_SECONDS if idle else _RELEASE_WAIT_SECONDS):
+        if missing and not _fits(ray, missing, _RESOURCE_RELEASE_WAIT_SECONDS if idle else _RELEASE_WAIT_SECONDS):
             self.stop(idle)
             if not idle or not _fits(ray, missing, _RELEASE_WAIT_SECONDS):
                 raise ValueError(
@@ -305,14 +305,19 @@ def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.Dat
     """Regroup frames into frames of ``batch_size`` rows; the last may be smaller."""
     if batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
-    held = pd.DataFrame()
+    held: list[pd.DataFrame] = []
+    rows = 0
     for frame in frames:
-        held = frame if held.empty else pd.concat([held, frame], ignore_index=True)
-        while len(held) >= batch_size:
-            yield held.iloc[:batch_size]
-            held = held.iloc[batch_size:]
-    if not held.empty:
-        yield held
+        held.append(frame)
+        rows += len(frame)
+        if rows >= batch_size:
+            merged = pd.concat(held, ignore_index=True) if len(held) > 1 else frame
+            full = rows - rows % batch_size
+            for start in range(0, full, batch_size):
+                yield merged.iloc[start : start + batch_size]
+            held, rows = [merged.iloc[full:]], rows - full
+    if rows:
+        yield pd.concat(held, ignore_index=True) if len(held) > 1 else held[0]
 
 
 def _run_stage(ray: ModuleType, stage: _Stage, frames: Iterable[pd.DataFrame]) -> Iterator[pd.DataFrame]:
