@@ -76,6 +76,11 @@ def test_rebatch_regroups_rows_without_loss() -> None:
     assert pd.concat(batches)["n"].tolist() == [0, 1, 2, 3, 4, 0, 1, 0, 1, 2, 3, 4, 5]
 
 
+def test_rebatch_does_not_add_the_columns_of_a_finished_batch_to_the_next_frame() -> None:
+    batches = list(_rebatch([_rows(4), pd.DataFrame({"audio": ["a"]})], 4))
+    assert [list(batch.columns) for batch in batches] == [["n", "text"], ["audio"]]
+
+
 @pytest.mark.integration
 def test_actors_are_reused_across_calls_and_follow_the_batch_plan(pools) -> None:
     graph = Graph() >> Tag(column="a") >> Tag(column="b")

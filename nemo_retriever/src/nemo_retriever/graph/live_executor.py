@@ -315,7 +315,8 @@ def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.Dat
             full = rows - rows % batch_size
             for start in range(0, full, batch_size):
                 yield merged.iloc[start : start + batch_size]
-            held, rows = [merged.iloc[full:]], rows - full
+            # Hold no empty remainder: its columns would be added to the next frame, which may be another type.
+            held, rows = ([merged.iloc[full:]] if rows > full else []), rows - full
     if rows:
         yield pd.concat(held, ignore_index=True) if len(held) > 1 else held[0]
 
