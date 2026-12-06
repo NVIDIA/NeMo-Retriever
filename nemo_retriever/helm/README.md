@@ -10,6 +10,11 @@ Use **Helm** (this chart and/or the **additional Library charts** documented in 
 [NeMo Retriever Library](https://docs.nvidia.com/nemo/retriever/latest/extraction/overview/))
 for supported NIM and service deployment.
 
+## Prerequisites
+
+- Kubernetes 1.25 or newer. [`Chart.yaml`](Chart.yaml) declares `kubeVersion: ">=1.25.0-0"`. The NIM Operator and its CRDs can impose additional cluster requirements.
+- Helm 3 or newer. The chart uses the `apiVersion: v2` chart format.
+
 The chart ships two deployable layers behind feature flags:
 
 - **the service** — always on; one Deployment (standalone) or three
