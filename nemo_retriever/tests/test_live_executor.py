@@ -90,7 +90,7 @@ def test_actors_are_reused_across_calls_and_follow_the_batch_plan(pools) -> None
     assert os.getpid() not in worker_pids
     assert 1 <= len(worker_pids) <= 2
     assert set(second["a_pid"]) <= worker_pids | set(first["a_pid"])
-    assert len(pools._pools[("Tag", 0)].actors) == 2
+    assert len(pools.stages[0].actors) == 2
 
 
 @pytest.mark.integration
@@ -117,7 +117,7 @@ def test_stage_error_reaches_the_caller_and_the_pool_stays_usable(pools) -> None
 def test_killed_actor_restarts_and_the_call_completes(pools) -> None:
     executor = LiveExecutor(Graph() >> Tag(), pools=pools)
     before = executor.ingest(_rows(2))
-    ray.kill(pools._pools[("Tag", 0)].actors[0], no_restart=False)
+    ray.kill(pools.stages[0].actors[0], no_restart=False)
 
     after = executor.ingest(_rows(2))
 
@@ -129,7 +129,7 @@ def test_killed_actor_restarts_and_the_call_completes(pools) -> None:
 def test_infeasible_plan_is_refused_before_actors_start(pools) -> None:
     with pytest.raises(ValueError, match="Infeasible Ray CPU/GPU plan"):
         LiveExecutor(Graph() >> Tag(), pools=pools, node_overrides={"Tag": {"concurrency": 64}}).ingest(_rows(1))
-    assert pools._pools == {}
+    assert pools.stages == []
 
 
 class Apply(AbstractOperator):
@@ -186,7 +186,7 @@ def test_loaded_stages_a_graph_does_not_use_are_freed_when_resources_run_short(p
     )
 
     assert len(result) == 4
-    assert set(pools._pools) == {("Apply", 0)}
+    assert [stage.spec.name for stage in pools.stages] == ["Apply"]
 
 
 class Tag2(Tag):
@@ -199,7 +199,7 @@ def test_automatically_sized_stage_grows_when_a_later_graph_drops_a_stage(pools)
         overrides = {"Tag": {"concurrency": 8}, "Tag2": {"concurrency": 8}}
         executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes={"Tag", "Tag2"})
         assert len(executor.ingest(_rows(4))) == 4
-        return len(pools._pools[("Tag", 0)].actors)
+        return len(pools.stages[0].actors)
 
     both, one = Graph() >> Tag() >> Tag2(column="b"), Graph() >> Tag()
 
@@ -226,14 +226,14 @@ def test_changed_stage_tuning_restarts_the_stage(pools) -> None:
     )
 
     assert set(result["tag_rows"]) == {4}
-    assert len(pools._pools[("Tag", 0)].actors) == 3
+    assert len(pools.stages[0].actors) == 3
 
 
 @pytest.mark.integration
 def test_permanently_dead_actor_is_replaced_on_the_next_call(pools) -> None:
     executor = LiveExecutor(Graph() >> Tag(), pools=pools)
     executor.ingest(_rows(2))
-    ray.kill(pools._pools[("Tag", 0)].actors[0], no_restart=True)
+    ray.kill(pools.stages[0].actors[0], no_restart=True)
 
     with pytest.raises(ray.exceptions.RayActorError):
         executor.ingest(_rows(2))
