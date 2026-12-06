@@ -404,5 +404,5 @@ def _run_stage(
         if in_flight:  # after a failure: leave no call running on the actors for the next ingest to wait behind
             for ref in in_flight:
                 ray.cancel(ref)
-            ray.wait(list(in_flight), num_returns=len(in_flight))
+            ray.wait(list(in_flight), num_returns=len(in_flight), fetch_local=False)
         _put(output, _END, failed)
