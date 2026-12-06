@@ -35,6 +35,10 @@ def resolved_stages(tmp_path, params, *, gpu_count=1, vdb_kwargs=None, resources
     embed_node = resolved.roots[0]
     sink_node = embed_node.children[0]
     assert sink_node.operator_class is IngestVdbOperator
+    # Batch and live write through the node's operator instance, inprocess through its kwargs.
+    metadata = sink_node.operator_kwargs["vdb_kwargs"]
+    assert sink_node.operator._vdb.embedding_model_name == metadata.get("embedding_model_name")
+    assert sink_node.operator._vdb.embedding_model_revision == metadata.get("embedding_model_revision")
     return embed_node.operator_kwargs["params"], sink_node.operator_kwargs
 
 

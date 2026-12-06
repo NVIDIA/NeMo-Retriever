@@ -81,6 +81,8 @@ def resolve_graph(
             sink_kwargs.pop("embedding_model_name", None)
             sink_kwargs.pop("embedding_model_revision", None)
             resolved_kwargs["vdb_kwargs"] = {**_embedding_model_kwargs(params, local=local), **sink_kwargs}
+            # Ray executors write through this instance, so it must carry the resolved identity too.
+            operator = resolved_class(**resolved_kwargs)
         cloned = Node(
             operator,
             name=node.name,
