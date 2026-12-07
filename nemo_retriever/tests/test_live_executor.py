@@ -18,7 +18,7 @@ import pytest
 ray = pytest.importorskip("ray", minversion="2.56.1")
 lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
-from nemo_retriever.common.params import TextChunkParams
+from nemo_retriever.common.params import BatchTuningParams, ExtractParams, TextChunkParams
 from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch
 from nemo_retriever.graph.pipeline_graph import Graph
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
@@ -200,7 +200,10 @@ class Tag2(Tag):
 
 def _auto_run(pools, graph, concurrency: int, **sizes: float) -> list[int]:
     overrides = {name: {"concurrency": concurrency, **sizes} for name in ("Tag", "Tag2")}
-    executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes={"Tag", "Tag2"})
+    auto = {"Tag", "Tag2"}
+    executor = LiveExecutor(
+        graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes=auto, planner_sized_nodes=auto
+    )
     assert len(executor.ingest(_rows(4))) == 4
     return [len(stage.actors) for stage in pools.stages]
 
@@ -212,8 +215,16 @@ def test_automatically_sized_stage_keeps_its_actors_when_a_later_call_plans_anot
     actors = pools.stages[0].actors
 
     assert _auto_run(pools, one, 8) == [2, 2]
-    assert _auto_run(pools, one, 1, num_cpus=0.5) == [2, 2]
     assert pools.stages[0].actors is actors
+
+
+@pytest.mark.integration
+def test_automatically_sized_stage_restarts_when_its_cpu_reservation_changes(pools) -> None:
+    assert _auto_run(pools, Graph() >> Tag(), 2) == [2]
+    actors = pools.stages[0].actors
+
+    assert _auto_run(pools, Graph() >> Tag(), 2, num_cpus=0.5) == [2]
+    assert pools.stages[0].actors is not actors
 
 
 @pytest.mark.integration
@@ -489,3 +500,10 @@ def test_stage_error_leaves_no_call_running_on_the_actor(pools, tmp_path) -> Non
     time.sleep(1.5)
 
     assert log.read_text() == finished
+
+
+def test_a_gpu_share_set_by_the_caller_is_detected() -> None:
+    ingestor = GraphIngestor(run_mode="live")
+    assert not ingestor._sets_gpu_share(ExtractParams())
+    assert ingestor._sets_gpu_share(ExtractParams(batch_tuning=BatchTuningParams(gpu_ocr=0.5)))
+    assert GraphIngestor(run_mode="live", node_overrides={"Tag": {"num_gpus": 0.5}})._sets_gpu_share(None)

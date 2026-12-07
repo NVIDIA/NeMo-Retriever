@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -70,7 +70,7 @@ class _StageSpec:
     num_cpus: float
     num_gpus: float
     batch_size: int
-    # The planner chose the size, so loaded actors of another size can serve this node.
+    # The planner chose the actor count and GPU share, so loaded actors with others can serve this node.
     auto_sized: bool
 
 
@@ -143,8 +143,8 @@ class LiveActorPools:
         for spec in specs:
             for stage in idle:
                 loaded = stage.spec
-                size = {"actors": loaded.actors, "num_cpus": loaded.num_cpus, "num_gpus": loaded.num_gpus}
-                if loaded == (replace(spec, **size) if any_size and spec.auto_sized else spec):
+                keeps = any_size and spec.auto_sized
+                if loaded == (replace(spec, actors=loaded.actors, num_gpus=loaded.num_gpus) if keeps else spec):
                     idle.remove(stage)
                     reused.append(stage)
                     break
@@ -200,9 +200,12 @@ class LiveExecutor(RayDataExecutor):
     ``REQUIRES_GLOBAL_BATCH`` are rejected. Result row order is not preserved.
     """
 
-    def __init__(self, graph: Graph, *, pools: LiveActorPools, **kwargs: Any) -> None:
+    def __init__(
+        self, graph: Graph, *, pools: LiveActorPools, planner_sized_nodes: Collection[str] = (), **kwargs: Any
+    ) -> None:
         super().__init__(graph, **kwargs)
         self._pools = pools
+        self._planner_sized_nodes = planner_sized_nodes
 
     def _specs(self, nodes: list[Node], cluster: ClusterResources) -> list[_StageSpec]:
         # Sizes automatically planned pools; acquire() checks the result against free resources.
@@ -219,7 +222,7 @@ class LiveExecutor(RayDataExecutor):
                     num_cpus=overrides.get("num_cpus", self._default_num_cpus),
                     num_gpus=self._scheduled_num_gpus(node, overrides, cluster.total_gpu_count()),
                     batch_size=self._node_batch_size(node, overrides),
-                    auto_sized=node.name in self._auto_concurrency_nodes,
+                    auto_sized=node.name in self._planner_sized_nodes,
                 )
             )
         return specs

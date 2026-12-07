@@ -1109,22 +1109,28 @@ class GraphIngestor(ingestor):
             extraction_mode=effective_extraction.extraction_mode,
         )
         live = self._run_mode == "live"
-        executor = (partial(LiveExecutor, pools=self._live_pools) if live else RayDataExecutor)(
+        auto_concurrency_nodes = default_concurrency_node_names(
+            effective_extraction.extract_params,
+            self._embed_params,
+            self._store_params,
+            self._caption_params,
+        ) - {name for name, override in self._node_overrides.items() if "concurrency" in override}
+        live_executor = partial(
+            LiveExecutor,
+            pools=self._live_pools,
+            # A stage keeps its loaded size only while the caller sets no GPU share for any stage.
+            planner_sized_nodes=(
+                () if self._sets_gpu_share(effective_extraction.extract_params) else auto_concurrency_nodes
+            ),
+        )
+        executor = (live_executor if live else RayDataExecutor)(
             graph,
             ray_address=self._ray_address,
             batch_size=self._batch_size,
             num_cpus=self._num_cpus,
             num_gpus=self._num_gpus,
             node_overrides=merge_node_overrides(derived_overrides, self._node_overrides),
-            auto_concurrency_nodes=(
-                default_concurrency_node_names(
-                    effective_extraction.extract_params,
-                    self._embed_params,
-                    self._store_params,
-                    self._caption_params,
-                )
-                - {name for name, override in self._node_overrides.items() if "concurrency" in override}
-            ),
+            auto_concurrency_nodes=auto_concurrency_nodes,
         )
         if live and self._all_buffers():
             import pandas as pd
@@ -1267,6 +1273,17 @@ class GraphIngestor(ingestor):
 
     def _url_documents(self) -> list[str]:
         return [str(item.local_path) for item in self._fetched_urls]
+
+    def _sets_gpu_share(self, extract_params: Any) -> bool:
+        """Whether the caller set a GPU share for a stage through batch tuning or node overrides."""
+        tuning = [getattr(params, "batch_tuning", None) for params in (extract_params, self._embed_params)]
+        return any("num_gpus" in override for override in self._node_overrides.values()) or any(
+            value is not None
+            for model in tuning
+            if model is not None
+            for name, value in model.model_dump().items()
+            if name.startswith("gpu_")
+        )
 
     def _all_buffers(self) -> list[tuple[str, BytesIO]]:
         return list(self._buffers)
