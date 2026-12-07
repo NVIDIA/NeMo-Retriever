@@ -853,7 +853,7 @@ Live mode has the following behavior.
 
 - Workers hold their CPU, GPU, and model memory until you call `close()`.
 - Live mode reuses a stage only while its parameters and the tuning that you set are unchanged. If a later call changes them, live mode restarts that stage.
-- Live mode sizes each stage from the total CPUs and GPUs of the Ray cluster. A stage that live mode sizes automatically keeps the worker count and GPU share that it loaded with, even when a later call plans a different size.
+- Live mode sizes each stage from the total CPUs and GPUs of the Ray cluster. A stage that live mode sizes automatically keeps the worker count and GPU share that it loaded with, even when a later call plans a different size. If you set a GPU share for any stage, live mode does not keep loaded sizes and restarts a stage whose planned size changes.
 - If a new stage does not fit beside the loaded stages, live mode stops the loaded stages that the call does not use and the stages whose size differs from the plan, and starts them at the planned size. If the stage still does not fit, the call raises `ValueError` before it starts any worker.
 - Live mode starts each stage at its full size and does not grow or shrink it during a call. A `(min, max)` concurrency tuple starts `max` workers.
 - Each `ingest()` call accepts one input type from `files()`, `texts()`, or `buffers()`. A call that mixes input types, or that uses `urls()`, raises `ValueError`. Use batch mode for those inputs.
