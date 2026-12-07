@@ -581,7 +581,7 @@ class TestLLMJudgeConstruction:
         assert verdict.score is None
         assert verdict.error is not None and "judge_no_score" in verdict.error
 
-    @patch("litellm.completion")
+    @patch("litellm.completion", spec=True)
     def test_judge_reads_rating_after_closed_reasoning(self, mock_completion):
         """A closed <think> block is dropped and the rating after it is read: both judges -> 2 (0.5)."""
         from nemo_retriever.models.llm.clients import LLMJudge
@@ -592,7 +592,7 @@ class TestLLMJudgeConstruction:
         assert verdict.score == 0.5
         assert mock_completion.call_count == 2
 
-    @patch("litellm.completion")
+    @patch("litellm.completion", spec=True)
     def test_judge_retries_when_reasoning_is_cut_off(self, mock_completion):
         """A <think> block cut off by max_tokens is not a rating, even when it mentions 4."""
         from nemo_retriever.models.llm.clients import LLMJudge
