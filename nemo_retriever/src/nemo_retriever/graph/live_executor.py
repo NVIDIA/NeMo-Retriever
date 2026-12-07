@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 import threading
@@ -70,6 +70,8 @@ class _StageSpec:
     num_cpus: float
     num_gpus: float
     batch_size: int
+    # The planner chose the size, so loaded actors of another size can serve this node.
+    auto_sized: bool
 
 
 @dataclass(frozen=True, eq=False)
@@ -134,27 +136,45 @@ class LiveActorPools:
             for actor in stage.actors:
                 ray.kill(actor, no_restart=True)
 
-    def acquire(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> list[_Stage]:
-        """Return one stage per node, reusing loaded stages with an equal spec and starting the rest."""
+    def _reuse(self, specs: list[_StageSpec], *, any_size: bool) -> list[_Stage | None]:
+        """Pair each spec with a loaded stage that can serve it; ``any_size`` lets planner-sized stages keep theirs."""
         idle = list(self.stages)
         reused: list[_Stage | None] = []
-        for spec, _node in wanted:
-            stage = next((stage for stage in idle if stage.spec == spec), None)
-            if stage is not None:
-                idle.remove(stage)
-            reused.append(stage)
-        names = {spec.name for spec, _node in wanted}
-        # A loaded stage of this graph whose spec changed is replaced; stages of other graphs stay while they fit.
-        self.stop([stage for stage in idle if stage.spec.name in names])
-        idle = [stage for stage in idle if stage.spec.name not in names]
-        missing = [spec for (spec, _node), stage in zip(wanted, reused, strict=True) if stage is None]
-        if missing and not _fits(ray, missing, _RESOURCE_RELEASE_WAIT_SECONDS if idle else _RELEASE_WAIT_SECONDS):
-            self.stop(idle)
-            if not idle or not _fits(ray, missing, _RELEASE_WAIT_SECONDS):
-                raise ValueError(
-                    f"Infeasible Ray CPU/GPU plan: free resources cannot hold live stages "
-                    f"{[spec.name for spec in missing]}. Call close() to release the actors that are already loaded."
-                )
+        for spec in specs:
+            for stage in idle:
+                loaded = stage.spec
+                size = {"actors": loaded.actors, "num_cpus": loaded.num_cpus, "num_gpus": loaded.num_gpus}
+                if loaded == (replace(spec, **size) if any_size and spec.auto_sized else spec):
+                    idle.remove(stage)
+                    reused.append(stage)
+                    break
+            else:
+                reused.append(None)
+        return reused
+
+    def acquire(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> list[_Stage]:
+        """Return one stage per node, reusing loaded stages and starting the rest."""
+        specs = [spec for spec, _node in wanted]
+        names = {spec.name for spec in specs}
+        # A planner-sized stage keeps the size it loaded with: the plan moves with free GPU memory and the graph.
+        reused = self._reuse(specs, any_size=True)
+        # A loaded stage of this graph that cannot serve it is replaced; stages of other graphs stay while they fit.
+        self.stop([stage for stage in self.stages if stage.spec.name in names and stage not in reused])
+        missing = [spec for spec, stage in zip(specs, reused, strict=True) if stage is None]
+        if missing:
+            exact = self._reuse(specs, any_size=False)
+            spare = [stage for stage in self.stages if stage not in exact]
+            if not _fits(ray, missing, _RESOURCE_RELEASE_WAIT_SECONDS if spare else _RELEASE_WAIT_SECONDS):
+                # Make room: keep only the stages that are loaded exactly as planned.
+                self.stop(spare)
+                reused = exact
+                missing = [spec for spec, stage in zip(specs, reused, strict=True) if stage is None]
+                if not spare or not _fits(ray, missing, _RELEASE_WAIT_SECONDS):
+                    raise ValueError(
+                        f"Infeasible Ray CPU/GPU plan: free resources cannot hold live stages "
+                        f"{[spec.name for spec in missing]}. "
+                        "Call close() to release the actors that are already loaded."
+                    )
         return [stage or self._start(ray, spec, node) for (spec, node), stage in zip(wanted, reused, strict=True)]
 
     def _start(self, ray: ModuleType, spec: _StageSpec, node: Node) -> _Stage:
@@ -199,6 +219,7 @@ class LiveExecutor(RayDataExecutor):
                     num_cpus=overrides.get("num_cpus", self._default_num_cpus),
                     num_gpus=self._scheduled_num_gpus(node, overrides, cluster.total_gpu_count()),
                     batch_size=self._node_batch_size(node, overrides),
+                    auto_sized=node.name in self._auto_concurrency_nodes,
                 )
             )
         return specs

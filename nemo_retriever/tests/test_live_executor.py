@@ -198,17 +198,29 @@ class Tag2(Tag):
     pass
 
 
+def _auto_run(pools, graph, concurrency: int, **sizes: float) -> list[int]:
+    overrides = {name: {"concurrency": concurrency, **sizes} for name in ("Tag", "Tag2")}
+    executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes={"Tag", "Tag2"})
+    assert len(executor.ingest(_rows(4))) == 4
+    return [len(stage.actors) for stage in pools.stages]
+
+
 @pytest.mark.integration
-def test_automatically_sized_stage_grows_when_a_later_graph_drops_a_stage(pools) -> None:
-    def run(graph):
-        overrides = {"Tag": {"concurrency": 8}, "Tag2": {"concurrency": 8}}
-        executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes={"Tag", "Tag2"})
-        assert len(executor.ingest(_rows(4))) == 4
-        return len(pools.stages[0].actors)
-
+def test_automatically_sized_stage_keeps_its_actors_when_a_later_call_plans_another_size(pools) -> None:
     both, one = Graph() >> Tag() >> Tag2(column="b"), Graph() >> Tag()
+    assert _auto_run(pools, both, 8) == [2, 2]
+    actors = pools.stages[0].actors
 
-    assert [run(both), run(one), run(both), run(one)] == [2, 4, 2, 4]
+    assert _auto_run(pools, one, 8) == [2, 2]
+    assert _auto_run(pools, one, 1, num_cpus=0.5) == [2, 2]
+    assert pools.stages[0].actors is actors
+
+
+@pytest.mark.integration
+def test_automatically_sized_stage_is_resized_when_the_graph_does_not_fit_beside_it(pools) -> None:
+    assert _auto_run(pools, Graph() >> Tag(), 8) == [4]
+
+    assert _auto_run(pools, Graph() >> Tag() >> Tag2(column="b"), 8) == [2, 2]
 
 
 class WholeDataset(Tag):
