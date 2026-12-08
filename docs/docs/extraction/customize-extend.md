@@ -44,6 +44,8 @@ When you need to compose pipelines stage-by-stage, reuse operators across workfl
 
 The graph package provides `AbstractOperator`, executors (`InprocessExecutor`, `RayDataExecutor`), and operator chaining with `>>`. Built-in ingestion operators live under `nemo_retriever.operators`; you can add your own operators or UDF stages anywhere in the chain.
 
+To customize HTML extraction in a Python graph, construct `HtmlSplitActor` from `nemo_retriever.operators.extract.html.ray_data` with an `extractor` callable. The callable receives the original HTML bytes and returns text, which the operator chunks using `HtmlChunkParams`. Omit `extractor` to use MarkItDown. The operator skips rows that encounter conversion errors by default. Set `raise_on_error=True` to propagate those errors to the caller.
+
 For the full guide—including custom operator classes, executors, and graph shape constraints—refer to the [NeMo Retriever graph README](https://github.com/NVIDIA/NeMo-Retriever/tree/26.08.1/nemo_retriever/src/nemo_retriever/graph#nemo-retriever-graph).
 
 ## Custom vector databases { #custom-vector-databases }

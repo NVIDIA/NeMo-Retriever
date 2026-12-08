@@ -12,6 +12,7 @@ and the LanceDB row builder (text, path, page_number, metadata).
 from __future__ import annotations
 
 import io
+from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -164,7 +165,15 @@ def html_bytes_to_chunks_df(
     content_bytes: bytes,
     path: str,
     params: HtmlChunkParams | None = None,
+    *,
+    extractor: Callable[[bytes], str] | None = None,
 ) -> pd.DataFrame:
+    """Convert HTML bytes to text and return a DataFrame of NRL chunks.
+
+    An extractor receives the original bytes and returns text. An empty result
+    yields no chunks. Without an extractor, use the configured decoding and
+    default MarkItDown conversion.
+    """
     chunk_params = params or HtmlChunkParams()
     max_tokens = chunk_params.max_tokens
     overlap_tokens = chunk_params.overlap_tokens
@@ -172,14 +181,12 @@ def html_bytes_to_chunks_df(
     tokenizer_cache_dir = chunk_params.tokenizer_cache_dir
     encoding = chunk_params.encoding
 
-    """
-    Convert HTML bytes to markdown and return a DataFrame of chunks (same shape as html_file_to_chunks_df).
-
-    Used by batch HtmlSplitActor when input is bytes + path from read_binary_files.
-    """
     path = path if "://" in path else str(Path(path).resolve())
-    html_text = content_bytes.decode(encoding, errors="replace")
-    markdown_text = html_to_markdown(html_text)
+    if extractor is None:
+        html_text = content_bytes.decode(encoding, errors="replace")
+        markdown_text = html_to_markdown(html_text)
+    else:
+        markdown_text = extractor(content_bytes)
     return _markdown_to_chunks_df(
         markdown_text,
         path,

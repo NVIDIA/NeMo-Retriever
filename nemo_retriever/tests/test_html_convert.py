@@ -189,3 +189,52 @@ def test_html_to_markdown_fallback_ignores_noncontent_blocks(monkeypatch):
     assert "body" in markdown
     assert "ignored" not in markdown
     assert "hidden" not in markdown
+
+
+def test_html_actor_custom_extractor_preserves_bytes_and_schema(monkeypatch):
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    monkeypatch.setattr(
+        "nemo_retriever.common.modality.html.convert._get_txt_tokenizer",
+        lambda model_id, cache_dir=None: _MockTokenizer(),
+    )
+    payload = b"<p>caf\xe9</p>"
+    source = "https://example.test/page.html"
+
+    def extract(raw):
+        assert raw == payload
+        return "custom extracted text"
+
+    result = HtmlSplitActor(extractor=extract)(pd.DataFrame([{"bytes": payload, "path": source}]))
+    row = result.iloc[0]
+    assert row["text"] == row["content"] == "custom extracted text"
+    assert row["path"] == source
+    assert row["page_number"] == 1
+    assert row["metadata"]["source_path"] == source
+    assert row["metadata"]["chunk_index"] == 0
+
+
+def test_html_actor_can_surface_an_extraction_failure(monkeypatch):
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    monkeypatch.setattr(
+        "nemo_retriever.common.modality.html.convert._get_txt_tokenizer",
+        lambda model_id, cache_dir=None: _MockTokenizer(),
+    )
+    payloads = pd.DataFrame(
+        [
+            {"bytes": b"failure", "path": "https://example.test/failed.html"},
+            {"bytes": b"", "path": "https://example.test/empty.html"},
+            {"bytes": b"valid", "path": "https://example.test/valid.html"},
+        ]
+    )
+
+    def extract(raw):
+        if raw == b"failure":
+            raise ValueError("extractor failed")
+        return raw.decode()
+
+    result = HtmlSplitActor(extractor=extract)(payloads)
+    assert result["text"].tolist() == ["valid"]
+    with pytest.raises(ValueError, match="extractor failed"):
+        HtmlSplitActor(extractor=extract, raise_on_error=True)(payloads)
