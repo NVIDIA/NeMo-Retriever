@@ -56,9 +56,9 @@ def _record(text: str, vector: list[float]) -> dict:
     }
 
 
-def _backend(tmp_path) -> LanceDB:
+def _backend(tmp_path, **overrides) -> LanceDB:
     """Build the backend the VectorDB service uses for ``index_mode='hybrid'``."""
-    return LanceDB(
+    settings = dict(
         uri=str(tmp_path),
         table_name=_TABLE,
         vector_dim=_DIM,
@@ -68,6 +68,7 @@ def _backend(tmp_path) -> LanceDB:
         num_partitions=2,
         num_sub_vectors=2,
     )
+    return LanceDB(**{**settings, **overrides})
 
 
 def _seed(backend: LanceDB) -> None:
@@ -369,7 +370,20 @@ def test_delta_indexes_merge_at_the_segment_limit(tmp_path, monkeypatch: pytest.
 
     assert builds == []
     assert _unindexed_rows(backend, "vector") == 0
-    assert _index_segments(backend, "vector") == _index_segments(backend, "text") == 1
+    assert _index_segments(backend, "vector") == _index_segments(backend, "text") == 2
+
+
+def test_folded_rows_count_toward_retraining_across_uploads(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lancedb_module, "_INDEX_TAIL_MIN_ROWS", 0)
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+
+    for batch in range(3):
+        rows = [_record(f"tail_{batch}_{i}", [1.0, 2.0, float(batch), float(i)]) for i in range(15)]
+        _backend(tmp_path).run([rows])
+        assert builds == ([] if batch < 2 else ["vector"])
+
+    assert _index_segments(_backend(tmp_path), "vector") == 1
 
 
 def test_doubling_the_table_retrains_the_indexes(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

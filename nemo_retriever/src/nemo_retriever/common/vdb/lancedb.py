@@ -1006,7 +1006,6 @@ class LanceDB(VDB):
         self._index_generation_lock = threading.Lock()
         self._index_requested_generation = 0
         self._index_completed_generation = 0
-        self._index_trained_rows: int | None = None
         super().__init__(**kwargs)
         if self._service_index_mode is not None and self.hybrid:
             db = self._connect()
@@ -2522,17 +2521,20 @@ class LanceDB(VDB):
         names = {tuple(index.columns): index.name for index in table.list_indices()}
         if any(column not in names for column in columns):
             return False
-        stats = [table.index_stats(names[column]) for column in columns]
+        dataset = table.to_lance()
+        # Merges leave the trained segment alone, so it stays the largest one and records the training size.
+        segments = dataset.stats.index_stats(names[columns[0]])["indices"]
+        trained_rows = max(
+            int(segment["num_docs"]) if self.sparse else sum(int(part["size"]) for part in segment["partitions"])
+            for segment in segments
+        )
         rows = int(table.count_rows())
-        if self._index_trained_rows is None:
-            self._index_trained_rows = min(int(stat.num_indexed_rows) for stat in stats)
-        if rows >= _RETRAIN_GROWTH * self._index_trained_rows:
+        if rows >= _RETRAIN_GROWTH * trained_rows:
             return False
-        unindexed = max(int(stat.num_unindexed_rows) for stat in stats)
+        unindexed = max(int(table.index_stats(names[column]).num_unindexed_rows) for column in columns)
         if unindexed > max(_INDEX_TAIL_MIN_ROWS, _INDEX_TAIL_FRACTION * (rows - unindexed)):
-            segments = max(int(stat.num_indices) for stat in stats)
-            merge = _MAX_INDEX_SEGMENTS if segments >= _MAX_INDEX_SEGMENTS else 0
-            table.to_lance().optimize.optimize_indices(num_indices_to_merge=merge)
+            merge = len(segments) - 1 if len(segments) >= _MAX_INDEX_SEGMENTS else 0
+            dataset.optimize.optimize_indices(num_indices_to_merge=merge)
             table.checkout_latest()
         return True
 
@@ -2574,7 +2576,6 @@ class LanceDB(VDB):
                         sparse=self.sparse,
                         fts_language=self.fts_language,
                     )
-                    self._index_trained_rows = int(table.count_rows())
 
                 with self._index_generation_lock:
                     self._index_completed_generation = max(
