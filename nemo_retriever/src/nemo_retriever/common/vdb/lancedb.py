@@ -2527,7 +2527,7 @@ class LanceDB(VDB):
             if (vector.index_type, vector.distance_type) != (self.index_type.upper(), self.metric.lower()):
                 return False
         if self.sparse or self.hybrid:
-            language = indexes[("text",)].index_details.get("language", "")
+            language = (getattr(indexes[("text",)], "index_details", None) or {}).get("language", "")
             if language.lower() != self.fts_language.lower():
                 return False
         dataset = table.to_lance()

@@ -18,6 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+from types import SimpleNamespace
+
 import pytest
 
 lancedb = pytest.importorskip("lancedb")
@@ -406,6 +408,21 @@ def test_first_append_to_an_empty_sparse_table_builds_the_index(tmp_path) -> Non
     backend.run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
 
     assert _unindexed_rows(backend, "text") == 0
+
+
+def test_append_without_index_details_rebuilds(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+    original = LanceTable.list_indices
+    monkeypatch.setattr(
+        LanceTable,
+        "list_indices",
+        lambda self: [SimpleNamespace(name=i.name, columns=i.columns) for i in original(self)],
+    )
+
+    _backend(tmp_path).run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+
+    assert builds == ["vector"]
 
 
 def test_doubling_the_table_retrains_the_indexes(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
