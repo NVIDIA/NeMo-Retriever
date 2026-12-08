@@ -1351,10 +1351,12 @@ def test_failed_merge_keeps_the_write_and_is_retried_on_the_next_one(tmp_path, m
     store = backend._get_collection_store()
     table_name = store._resolved_table("workspace-a", "collection-a")
     failing = True
+    failed = []
 
     def fail_while_set(original):
         def call(self, *args, **kwargs):
             if failing:
+                failed.append(original.__name__)
                 raise OSError("disk full")
             return original(self, *args, **kwargs)
 
@@ -1374,6 +1376,7 @@ def test_failed_merge_keeps_the_write_and_is_retried_on_the_next_one(tmp_path, m
         )
     assert (result.written, result.total_rows) == (1, 20)
     assert fragments(table_name) == 20
+    assert sorted(failed) == ["compact_files", "optimize", "optimize"]
 
     failing = False
     backend.write_collection(_records(text="chunk 20"), context=_context(document_id="document-20"))
