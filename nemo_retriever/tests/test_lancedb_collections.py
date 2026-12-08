@@ -1293,3 +1293,26 @@ def test_document_delete_waits_for_active_collection_query(tmp_path, monkeypatch
     assert delete_finished.is_set()
     assert query_errors == []
     assert delete_errors == []
+
+
+def test_collection_writes_merge_table_files_periodically(tmp_path):
+    backend = _backend_with_collection(tmp_path)
+    store = backend._get_collection_store()
+    table_name = store._resolved_table("workspace-a", "collection-a")
+
+    def fragments(name: str) -> int:
+        table = store._open_table(name)
+        table.checkout_latest()
+        return table.stats()["fragment_stats"]["num_fragments"]
+
+    for index in range(19):
+        backend.write_collection(_records(text=f"chunk {index}"), context=_context(document_id=f"document-{index}"))
+    assert fragments(table_name) == 19
+
+    backend.write_collection(_records(text="chunk 19"), context=_context(document_id="document-19"))
+
+    assert fragments(table_name) == 1
+    assert fragments("_nrl_documents") == 1
+    assert fragments("_nrl_collections") == 1
+    assert store._open_table(table_name).count_rows() == 20
+    assert len(store._rows("_nrl_documents")) == 20
