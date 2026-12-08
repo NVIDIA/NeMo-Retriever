@@ -2521,7 +2521,15 @@ class LanceDB(VDB):
         names = {tuple(index.columns): index.name for index in table.list_indices()}
         if any(column not in names for column in columns):
             return False
+        if not self.sparse:
+            vector = table.index_stats(names[("vector",)])
+            if (vector.index_type, vector.distance_type) != (self.index_type.upper(), self.metric.lower()):
+                return False
         dataset = table.to_lance()
+        if self.sparse or self.hybrid:
+            text = dataset.stats.index_stats(names[("text",)])["indices"][0]
+            if text["params"]["language"].lower() != self.fts_language.lower():
+                return False
         # Merges leave the trained segment alone, so it stays the largest one and records the training size.
         segments = dataset.stats.index_stats(names[columns[0]])["indices"]
         trained_rows = max(

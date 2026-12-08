@@ -396,3 +396,16 @@ def test_doubling_the_table_retrains_the_indexes(tmp_path, monkeypatch: pytest.M
     assert builds == ["vector"]
     assert _unindexed_rows(backend, "vector") == 0
     assert _index_segments(backend, "vector") == 1
+
+
+@pytest.mark.parametrize("change", [{"metric": "cosine"}, {"index_type": "IVF_FLAT"}, {"fts_language": "French"}])
+def test_append_with_changed_index_settings_rebuilds(tmp_path, monkeypatch: pytest.MonkeyPatch, change) -> None:
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+    backend = _backend(tmp_path, **change)
+
+    backend.run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+    backend.run([[_record("delta_pulsar", [0.0, 0.0, 0.0, 9.0])]])
+
+    assert builds == ["vector"]
+    assert _unindexed_rows(backend, "vector") == 1
