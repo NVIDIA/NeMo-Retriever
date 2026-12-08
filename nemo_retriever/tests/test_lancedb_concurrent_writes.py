@@ -386,6 +386,15 @@ def test_folded_rows_count_toward_retraining_across_uploads(tmp_path, monkeypatc
     assert _index_segments(_backend(tmp_path), "vector") == 1
 
 
+
+def test_first_append_to_an_empty_sparse_table_builds_the_index(tmp_path) -> None:
+    backend = _backend(tmp_path, sparse=True, hybrid=False)
+    backend.run([[]])
+
+    backend.run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+
+    assert _unindexed_rows(backend, "text") == 0
+
 def test_doubling_the_table_retrains_the_indexes(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     backend = _backend(tmp_path)
     _seed_rows(backend, 40)

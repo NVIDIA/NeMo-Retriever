@@ -2518,22 +2518,28 @@ class LanceDB(VDB):
     def _update_indexes(self, table: Any) -> bool:
         """Fold appended rows into the existing indexes; return False when they must be built from scratch."""
         columns = [("text",)] if self.sparse else [("vector",), ("text",)] if self.hybrid else [("vector",)]
-        names = {tuple(index.columns): index.name for index in table.list_indices()}
-        if any(column not in names for column in columns):
+        indexes = {tuple(index.columns): index for index in table.list_indices()}
+        if any(column not in indexes for column in columns):
             return False
+        names = {column: index.name for column, index in indexes.items()}
         if not self.sparse:
             vector = table.index_stats(names[("vector",)])
             if (vector.index_type, vector.distance_type) != (self.index_type.upper(), self.metric.lower()):
                 return False
-        dataset = table.to_lance()
         if self.sparse or self.hybrid:
-            text = dataset.stats.index_stats(names[("text",)])["indices"][0]
-            if text["params"]["language"].lower() != self.fts_language.lower():
+            language = indexes[("text",)].index_details.get("language", "")
+            if language.lower() != self.fts_language.lower():
                 return False
+        dataset = table.to_lance()
         # Merges leave the trained segment alone, so it stays the largest one and records the training size.
+        # A segment over an empty table has no stats, so it counts as 0 rows and forces a full build.
         segments = dataset.stats.index_stats(names[columns[0]])["indices"]
         trained_rows = max(
-            int(segment["num_docs"]) if self.sparse else sum(int(part["size"]) for part in segment["partitions"])
+            (
+                int(segment.get("num_docs", 0))
+                if self.sparse
+                else sum(int(part["size"]) for part in segment.get("partitions", []))
+            )
             for segment in segments
         )
         rows = int(table.count_rows())
