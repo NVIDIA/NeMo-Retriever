@@ -8,6 +8,7 @@ Ray Data adapter for .html: HtmlSplitActor turns bytes+path batches into chunk r
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, List
 
 import pandas as pd
@@ -36,11 +37,21 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
     Ray Data map_batches callable: DataFrame with bytes, path -> DataFrame of chunks.
 
     Each output row has: text, path, page_number, metadata (same shape as html_file_to_chunks_df).
+    An optional extractor receives the original bytes and returns text for chunking.
+    With raise_on_error enabled, a failed conversion or split raises to the caller.
     """
 
-    def __init__(self, params: HtmlChunkParams | None = None) -> None:
+    def __init__(
+        self,
+        params: HtmlChunkParams | None = None,
+        *,
+        extractor: Callable[[bytes], str] | None = None,
+        raise_on_error: bool = False,
+    ) -> None:
         super().__init__()
         self._params = params or HtmlChunkParams()
+        self._extractor = extractor
+        self._raise_on_error = raise_on_error
 
     def preprocess(self, data: Any, **kwargs: Any) -> Any:
         if not isinstance(data, pd.DataFrame) or data.empty:
@@ -52,6 +63,7 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
             return data
 
         params = self._params
+        extractor_supplied = self._extractor is not None
         out_dfs: List[pd.DataFrame] = []
         for _, row in data.iterrows():
             raw = row.get("bytes")
@@ -61,13 +73,15 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
                 continue
             path_str = str(path) if path is not None else ""
             try:
-                payload = raw or text.encode("utf-8")
-                chunk_df = html_bytes_to_chunks_df(payload, path_str, params=params)
+                payload = raw if extractor_supplied and raw is not None else raw or text.encode("utf-8")
+                chunk_df = html_bytes_to_chunks_df(payload, path_str, params=params, extractor=self._extractor)
                 if not chunk_df.empty:
                     out_dfs.append(chunk_df)
             except TokenizerUnavailableError:
                 raise
             except Exception:
+                if self._raise_on_error:
+                    raise
                 continue
         if not out_dfs:
             return pd.DataFrame(columns=["text", "path", "page_number", "metadata"])
@@ -83,6 +97,12 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
 class HtmlSplitActor(ArchetypeOperator):
     _cpu_variant_class = HtmlSplitCPUActor
 
-    def __init__(self, params: HtmlChunkParams | None = None) -> None:
-        super().__init__(params=params)
+    def __init__(
+        self,
+        params: HtmlChunkParams | None = None,
+        *,
+        extractor: Callable[[bytes], str] | None = None,
+        raise_on_error: bool = False,
+    ) -> None:
+        super().__init__(params=params, extractor=extractor, raise_on_error=raise_on_error)
         self._params = params
