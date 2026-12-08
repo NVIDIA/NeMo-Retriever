@@ -1341,3 +1341,42 @@ def test_collection_merge_keeps_old_versions_while_a_query_holds_the_table(tmp_p
 
     assert write(20) < 20
     assert store._open_table(table_name).count_rows() == 40
+
+
+def test_failed_merge_keeps_the_write_and_is_retried_on_the_next_one(tmp_path, monkeypatch):
+    from lance.dataset import DatasetOptimizer
+    from lancedb.table import LanceTable
+
+    backend = _backend_with_collection(tmp_path)
+    store = backend._get_collection_store()
+    table_name = store._resolved_table("workspace-a", "collection-a")
+    failing = True
+
+    def fail_while_set(original):
+        def call(self, *args, **kwargs):
+            if failing:
+                raise OSError("disk full")
+            return original(self, *args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(DatasetOptimizer, "compact_files", fail_while_set(DatasetOptimizer.compact_files))
+    monkeypatch.setattr(LanceTable, "optimize", fail_while_set(LanceTable.optimize))
+
+    def fragments(name: str) -> int:
+        table = store._open_table(name)
+        table.checkout_latest()
+        return table.stats()["fragment_stats"]["num_fragments"]
+
+    for index in range(20):
+        result = backend.write_collection(
+            _records(text=f"chunk {index}"), context=_context(document_id=f"document-{index}")
+        )
+    assert (result.written, result.total_rows) == (1, 20)
+    assert fragments(table_name) == 20
+
+    failing = False
+    backend.write_collection(_records(text="chunk 20"), context=_context(document_id="document-20"))
+
+    assert [fragments(name) for name in (table_name, "_nrl_documents", "_nrl_collections")] == [1, 1, 1]
+    assert store._open_table(table_name).count_rows() == 21
