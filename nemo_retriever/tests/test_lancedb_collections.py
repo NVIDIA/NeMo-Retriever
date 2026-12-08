@@ -1309,10 +1309,35 @@ def test_collection_writes_merge_table_files_periodically(tmp_path):
         backend.write_collection(_records(text=f"chunk {index}"), context=_context(document_id=f"document-{index}"))
     assert fragments(table_name) == 19
 
-    backend.write_collection(_records(text="chunk 19"), context=_context(document_id="document-19"))
+    result = backend.write_collection(_records(text="chunk 19"), context=_context(document_id="document-19"))
 
+    assert (result.written, result.total_rows) == (1, 20)
     assert fragments(table_name) == 1
     assert fragments("_nrl_documents") == 1
     assert fragments("_nrl_collections") == 1
     assert store._open_table(table_name).count_rows() == 20
     assert len(store._rows("_nrl_documents")) == 20
+
+
+def test_collection_merge_keeps_old_versions_while_a_query_holds_the_table(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    monkeypatch.setattr(collections_module, "_VERSION_RETENTION", timedelta(0))
+    backend = _backend_with_collection(tmp_path)
+    store = backend._get_collection_store()
+    table_name = store._resolved_table("workspace-a", "collection-a")
+
+    def write(start: int) -> int:
+        for index in range(start, start + 20):
+            backend.write_collection(_records(text=f"chunk {index}"), context=_context(document_id=f"document-{index}"))
+        table = store._open_table(table_name)
+        table.checkout_latest()
+        return len(table.list_versions())
+
+    with store._write_lock:
+        store._acquire_table_user_locked(table_name)
+    assert write(0) > 20
+    store._release_table_user(table_name)
+
+    assert write(20) < 20
+    assert store._open_table(table_name).count_rows() == 40

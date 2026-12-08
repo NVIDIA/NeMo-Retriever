@@ -64,7 +64,7 @@ _CATALOG_SCHEMA_VERSION = 2
 _CATALOG_SCAN_LIMIT = 100_000
 _OPTIMIZE_WRITE_THRESHOLD = 20
 _COMPACTED_FRAGMENT_ROWS = 4096
-# Every write adds table versions; a merge drops the ones no running query can still be reading.
+# Every write adds table versions; a merge drops the old ones. The margin is for readers outside this store.
 _VERSION_RETENTION = timedelta(minutes=1)
 _NATIVE_SCORE_FIELDS = frozenset({"_distance", "_score"})
 _EMBEDDING_MODEL_METADATA_KEY = b"nemo_retriever.embedding_model_name"
@@ -443,7 +443,10 @@ class LanceDBCollectionStore:
                     # A full file is left alone, so the work per merge does not grow with the table.
                     dataset = table.to_lance()
                     dataset.optimize.compact_files(target_rows_per_fragment=_COMPACTED_FRAGMENT_ROWS)
-                    dataset.cleanup_old_versions(older_than=_VERSION_RETENTION)
+                    with self._write_lock:
+                        # A query that holds this table may still be reading an old version.
+                        if self._active_table_users.get(table_name) == 1:
+                            dataset.cleanup_old_versions(older_than=_VERSION_RETENTION)
                     table.checkout_latest()
                 else:
                     table.optimize(cleanup_older_than=_VERSION_RETENTION)
@@ -687,6 +690,7 @@ class LanceDBCollectionStore:
                 self._wait_for_table_users_locked(row["physical_table"])
                 self._db.drop_table(row["physical_table"], ignore_missing=True)
                 self._opened_tables.pop(row["physical_table"], None)
+                self._writes_since_optimize.pop(row["physical_table"], None)
                 row["deletion_phase"] = phase = "delete_catalog"
                 row["updated_at"] = _now()
                 self._persist_collection_row(row)
