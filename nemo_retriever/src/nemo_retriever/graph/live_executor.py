@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-25, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -332,6 +332,8 @@ def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.Dat
     held: list[pd.DataFrame] = []
     rows = 0
     for frame in frames:
+        if frame.empty:  # holding it would keep it in memory until the next full batch
+            continue
         held.append(frame)
         rows += len(frame)
         if rows >= batch_size:
