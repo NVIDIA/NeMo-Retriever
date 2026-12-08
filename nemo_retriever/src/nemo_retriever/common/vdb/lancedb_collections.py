@@ -1022,7 +1022,8 @@ class LanceDBCollectionStore:
                 str(row["document_id"])
                 for row in self._rows(
                     _DOCUMENTS_TABLE,
-                    f"scope = {_quoted(scope)} AND collection_name = {_quoted(collection_name)}",
+                    f"scope = {_quoted(scope)} AND collection_name = {_quoted(collection_name)}"
+                    " AND recovery_state = 'appending'",
                 )
                 if _is_uncommitted_initial_append(row)
             )
