@@ -70,8 +70,8 @@ By default, `.vdb_upload()` creates new or overwritten tables as hybrid tables, 
 `.vdb_upload()` indexes a new or overwritten table in full. When it appends to an existing table, it updates the existing indexes instead of rebuilding them:
 
 - Searches scan rows that are not indexed yet, so they return new rows right away.
-- Once the unindexed rows exceed 1,000 rows or 10% of the indexed rows, upload adds them to the existing indexes without retraining.
-- Upload retrains the indexes when the table has doubled in rows since the last full build.
+- After the unindexed rows exceed both 1,000 rows and 10% of the indexed rows, upload adds them to the existing indexes without retraining.
+- Upload rebuilds the indexes after the table doubles in rows since the last full build, or when you change the index type, metric, or full-text search language.
 
 `.embed()` writes each vector to `EmbedParams.output_column` (default `embedding`) as a list of `float32` values. Its corresponding error column (default `embedding_error`) is null on success or when there is no embeddable content. It contains a one-line message only when embedding fails.
 
