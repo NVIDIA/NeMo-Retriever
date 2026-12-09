@@ -795,7 +795,7 @@ def test_stream_waits_for_legacy_index_finalization_across_processes(tmp_path: P
     )
     streaming = context.Process(
         target=_writer_process,
-        args=(str(tmp_path), _records(20, 24)),
+        args=(str(tmp_path), _records(20, 28)),
         kwargs={
             "operation": "stream",
             "operation_id": None,
@@ -835,7 +835,7 @@ def test_stream_waits_for_legacy_index_finalization_across_processes(tmp_path: P
                 process.join(timeout=10)
 
     ids, _versions = _state(tmp_path)
-    expected_ids = [f"row-{row_id}" for row_id in [*range(4), *range(10, 14), *range(20, 24)]]
+    expected_ids = [f"row-{row_id}" for row_id in [*range(4), *range(10, 14), *range(20, 28)]]
     assert ids == sorted(expected_ids)
     table = _table(tmp_path)
     vector_index = next(index for index in table.list_indices() if tuple(index.columns) == ("vector",))

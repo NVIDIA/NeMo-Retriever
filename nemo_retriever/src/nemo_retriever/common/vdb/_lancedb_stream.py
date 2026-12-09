@@ -646,7 +646,7 @@ def _validate_index_coverage(
     vector_index_expected: bool,
     text_index_expected: bool,
 ) -> None:
-    """Require every configured index to cover the finalized table version."""
+    """Require every configured index to exist and account for every row, indexed or in the tail."""
 
     expected_columns = {("vector",)} if vector_index_expected else set()
     if text_index_expected:
@@ -660,10 +660,10 @@ def _validate_index_coverage(
     for columns in sorted(expected_columns):
         index = indices[columns]
         stats = table.index_stats(index.name)
-        if stats is None or int(stats.num_indexed_rows) != int(rows) or int(stats.num_unindexed_rows) != 0:
+        if stats is None or int(stats.num_indexed_rows) + int(stats.num_unindexed_rows) != int(rows):
             raise RuntimeError(
                 f"LanceDB index validation failed for {columns!r}: "
-                f"expected {rows} indexed and 0 unindexed rows, got {stats!r}."
+                f"expected {rows} indexed and unindexed rows, got {stats!r}."
             )
 
 
