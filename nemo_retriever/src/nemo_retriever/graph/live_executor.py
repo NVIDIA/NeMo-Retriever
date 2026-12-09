@@ -331,8 +331,12 @@ def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.Dat
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     held: list[pd.DataFrame] = []
     rows = 0
+    yielded = False
+    first_empty: pd.DataFrame | None = None
     for frame in frames:
         if frame.empty:  # holding it would keep it in memory until the next full batch
+            if first_empty is None:
+                first_empty = frame.iloc[:0]
             continue
         held.append(frame)
         rows += len(frame)
@@ -341,10 +345,13 @@ def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.Dat
             full = rows - rows % batch_size
             for start in range(0, full, batch_size):
                 yield merged.iloc[start : start + batch_size]
+            yielded = True
             # Hold no empty remainder: its columns would be added to the next frame, which may be another type.
             held, rows = ([merged.iloc[full:]] if rows > full else []), rows - full
     if rows:
         yield pd.concat(held, ignore_index=True) if len(held) > 1 else held[0]
+    elif not yielded and first_empty is not None:
+        yield first_empty  # an all-empty input still passes on its columns
 
 
 def _run_stage(ray: ModuleType, stage: _Stage, frames: Iterable[pd.DataFrame]) -> Iterator[pd.DataFrame]:

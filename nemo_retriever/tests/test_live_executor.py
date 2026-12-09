@@ -317,6 +317,14 @@ def test_stage_after_the_vdb_upload_runs_on_the_finished_rows(pools, tmp_path) -
         LiveExecutor(graph, pools=pools).ingest(rows, return_results=False)
 
 
+def test_rebatch_keeps_the_columns_of_an_all_empty_input() -> None:
+    batches = list(_rebatch([_rows(0), _rows(0)], 4))
+
+    assert len(batches) == 1
+    assert batches[0].empty
+    assert list(batches[0].columns) == list(_rows(0).columns)
+
+
 def test_rebatch_refuses_a_batch_size_below_one() -> None:
     with pytest.raises(ValueError, match="batch_size must be at least 1"):
         list(_rebatch([_rows(2)], 0))
