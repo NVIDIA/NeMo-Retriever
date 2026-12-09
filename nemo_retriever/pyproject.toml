@@ -23,6 +23,8 @@ required-environments = [
 # fastparquet 2026.3.0 has no wheel for Linux x86_64 (manylinux); constrain to last version that does.
 override-dependencies = [
   "fastparquet>=2024.11.0,<2026",
+  # Override NOOA's urllib3 minimum to retain the pinned version.
+  "urllib3==2.7.0",
   # Security minimums for transitive dependencies.
   "langsmith>=0.8.18",
   "msgpack>=1.2.1",
