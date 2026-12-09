@@ -64,7 +64,7 @@ For local GPU embedding, `retriever ingest batch` automatically selects BF16 bec
 
 The Nemotron 3.5 integration remains experimental while checkpoint access is private. Its model-specific vLLM adapter preserves bidirectional text attention without patching vendor model classes. Validate retrieval quality before production use.
 
-The default modality remains text. Nemotron 3.5 also supports image and combined text-and-image embeddings when you select the matching modality. Its prerelease repositories require access: set `HF_TOKEN` to a token from an authorized Hugging Face account. Do not add query or document prefixes yourself; the library applies the checkpoint's retrieval chat template.
+The default modality remains text. Nemotron 3.5 also supports image and combined text-and-image embeddings when you select the matching modality. Do not add query or document prefixes yourself; the library applies the checkpoint's retrieval chat template.
 
 Remote embedding and Helm default to `nvidia/nemotron-3.5-embed-1b`.
 
