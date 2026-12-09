@@ -11,6 +11,8 @@ and the LanceDB row builder (text, path, page_number, metadata).
 
 from __future__ import annotations
 
+import functools
+import importlib
 import io
 from collections.abc import Callable
 from html.parser import HTMLParser
@@ -159,6 +161,36 @@ def html_file_to_chunks_df(
         tokenizer_model_id=tokenizer_model_id,
         tokenizer_cache_dir=tokenizer_cache_dir,
     )
+
+
+@functools.lru_cache(maxsize=None)
+def load_html_extractor(reference: str) -> Callable[[bytes], str]:
+    """Import ``"package.module:factory"`` and return the extractor it builds.
+
+    The factory takes no arguments and returns a callable that receives HTML
+    bytes and returns text. Configure the factory itself (model locations,
+    endpoints, credentials) through its own environment or package settings.
+    Each process calls a given factory once and reuses its extractor, so the
+    extractor must be safe to call repeatedly.
+    """
+    module_name, sep, attr_path = reference.partition(":")
+    if not sep or not module_name or not attr_path:
+        raise ValueError(f"HTML extractor reference must look like 'package.module:factory', got {reference!r}")
+    try:
+        target: Any = importlib.import_module(module_name)
+    except ImportError as exc:
+        raise ValueError(f"Cannot import HTML extractor module {module_name!r} from {reference!r}") from exc
+    for part in attr_path.split("."):
+        try:
+            target = getattr(target, part)
+        except AttributeError as exc:
+            raise ValueError(f"HTML extractor reference {reference!r} does not resolve: missing {part!r}") from exc
+    if not callable(target):
+        raise TypeError(f"HTML extractor factory {reference!r} is not callable")
+    extractor = target()
+    if not callable(extractor):
+        raise TypeError(f"HTML extractor factory {reference!r} returned a non-callable {type(extractor).__name__}")
+    return extractor
 
 
 def html_bytes_to_chunks_df(

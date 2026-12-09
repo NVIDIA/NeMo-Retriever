@@ -282,6 +282,16 @@ TableOutputFormatOption = Annotated[
         "--table-output-format", help="Table text format. 'markdown' enables local table-structure extraction."
     ),
 ]
+HtmlExtractorOption = Annotated[
+    str | None,
+    typer.Option(
+        "--html-extractor",
+        help=(
+            "HTML extractor factory as 'package.module:factory'. Each worker imports the factory and calls it "
+            "once; the returned callable receives HTML bytes and returns the text to chunk. Default: MarkItDown."
+        ),
+    ),
+]
 EmbedInvokeUrlOption = Annotated[
     str | None,
     typer.Option(
