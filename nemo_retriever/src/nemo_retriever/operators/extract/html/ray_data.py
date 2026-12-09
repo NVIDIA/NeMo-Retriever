@@ -22,7 +22,7 @@ from nemo_retriever.operators.cpu_operator import CPUOperator
 from nemo_retriever.graph.designer import designer_component
 from nemo_retriever.operators.operator_archetype import ArchetypeOperator
 
-from nemo_retriever.common.modality.html.convert import html_bytes_to_chunks_df
+from nemo_retriever.common.modality.html.convert import html_bytes_to_chunks_df, load_html_extractor
 
 
 @designer_component(
@@ -38,6 +38,8 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
 
     Each output row has: text, path, page_number, metadata (same shape as html_file_to_chunks_df).
     An optional extractor receives the original bytes and returns text for chunking.
+    Without an explicit extractor, ``params.extractor`` names a factory that is imported
+    and called when the actor is constructed.
     With raise_on_error enabled, a failed conversion or split raises to the caller.
     """
 
@@ -50,6 +52,9 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
     ) -> None:
         super().__init__()
         self._params = params or HtmlChunkParams()
+        if extractor is None and self._params.extractor is not None:
+            # Build configured extractors in the worker so clients and models are never pickled.
+            extractor = load_html_extractor(self._params.extractor)
         self._extractor = extractor
         self._raise_on_error = raise_on_error
 

@@ -388,8 +388,29 @@ class TextChunkParams(_ParamsModel):
     tokenizer_cache_dir: Optional[str] = None
 
 
+_HTML_EXTRACTOR_REF = re.compile(r"^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*:[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$")
+
+
 class HtmlChunkParams(TextChunkParams):
-    pass
+    """Chunking params for HTML, plus an optional extractor factory.
+
+    ``extractor`` names a zero-argument factory as ``"package.module:factory"``.
+    Each worker imports and calls the factory once; the returned callable
+    receives the original HTML bytes and returns the text to chunk. Leave it
+    unset to convert HTML with MarkItDown.
+    """
+
+    extractor: Optional[str] = None
+
+    @field_validator("extractor")
+    @classmethod
+    def _validate_extractor(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        if not _HTML_EXTRACTOR_REF.match(value):
+            raise ValueError("extractor must be an import reference of the form 'package.module:factory'")
+        return value
 
 
 class AudioChunkParams(_ParamsModel):
