@@ -98,7 +98,7 @@ REMOTE = "http://embed:8000/v1"
 @pytest.mark.parametrize(
     ("embed_params", "vdb_kwargs", "expected"),
     [
-        (EmbedParams(), {}, {"embedding_model_name": "nvidia/nemotron-3-embed-1b"}),
+        (EmbedParams(), {}, {"embedding_model_name": "nvidia/nemotron-3.5-embed-1b"}),
         (
             EmbedParams(model_name=LLAMA, embed_model_revision="abc123"),
             {},
@@ -109,7 +109,7 @@ REMOTE = "http://embed:8000/v1"
         (
             EmbedParams(embed_model_name=LLAMA, embed_invoke_url=REMOTE),
             {},
-            {"embedding_model_name": "nvidia/nemotron-3-embed-1b"},
+            {"embedding_model_name": "nvidia/nemotron-3.5-embed-1b"},
         ),
         # Locally, a GPU actor would use embed_model_name and a CPU fallback model_name.
         (EmbedParams(embed_model_name=LLAMA), {}, {}),

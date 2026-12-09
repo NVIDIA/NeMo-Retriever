@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence, cast
 import pandas as pd
 
 from nemo_retriever.models import (
-    NEMOTRON_3_EMBED_MODEL,
+    NEMOTRON_35_EMBED_MODEL,
     resolve_embed_model,
     resolve_embed_model_spec,
 )
@@ -133,7 +133,7 @@ class Retriever:
             and overrides["local_ingest_embed_backend"] is None
         ):
             model_id = str(merged.get("embed_model_name") or merged.get("model_name") or "").strip()
-            if not model_id or resolve_embed_model(model_id) == NEMOTRON_3_EMBED_MODEL:
+            if not model_id or resolve_embed_model(model_id) == NEMOTRON_35_EMBED_MODEL:
                 merged["local_ingest_embed_backend"] = "vllm"
             else:
                 spec = resolve_embed_model_spec(model_id, revision=merged.get("embed_model_revision"))

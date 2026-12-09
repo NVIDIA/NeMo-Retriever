@@ -86,10 +86,10 @@ def test_default_checkpoint_agrees_between_warmup_actor_and_admission(backend, n
     from nemo_retriever.models.inference import embedding_input
     from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor
 
-    model_id = f"nvidia/Nemotron-3-Embed-1B-{checkpoint_suffix}"
+    model_id = f"nvidia/Nemotron-3.5-Embed-1B-{checkpoint_suffix}"
     checkpoint = _checkpoint(model_id, HF_MODEL_REVISIONS[model_id])
     params = EmbedParams(
-        embed_model_name="nemotron-3-embed-1b",
+        embed_model_name="nvidia/nemotron-3.5-embed-1b",
         **({"local_ingest_embed_backend": backend} if backend else {}),
     )
     spec = build_warmup_spec({}, params.model_dump(mode="python"), None)

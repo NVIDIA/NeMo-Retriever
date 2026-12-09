@@ -93,10 +93,10 @@ def test_embedding_nim_uses_native_runtime_and_matching_client_model() -> None:
     # The preset must select the served alias for both ingestion and queries.
     assert f"NIM_EMBED_MODEL={model}" in CORE_PRESET.read_text(encoding="utf-8").splitlines()
     config = compose["configs"]["retriever_service_config"]["content"]
-    assert 'embed_model_name: "${NIM_EMBED_MODEL:-nvidia/nemotron-3-embed-1b}"' in config
-    assert 'embed_model: "${NIM_EMBED_MODEL:-nvidia/nemotron-3-embed-1b}"' in config
+    assert 'embed_model_name: "${NIM_EMBED_MODEL:-nvidia/nemotron-3.5-embed-1b}"' in config
+    assert 'embed_model: "${NIM_EMBED_MODEL:-nvidia/nemotron-3.5-embed-1b}"' in config
     command = compose["services"]["vectordb"]["command"]
-    assert command[command.index("--embed-model") + 1] == "${NIM_EMBED_MODEL:-nvidia/nemotron-3-embed-1b}"
+    assert command[command.index("--embed-model") + 1] == "${NIM_EMBED_MODEL:-nvidia/nemotron-3.5-embed-1b}"
 
 
 def test_reranker_nim_uses_native_runtime_and_persistent_model_cache() -> None:
