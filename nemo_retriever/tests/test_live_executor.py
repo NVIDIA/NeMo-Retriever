@@ -18,11 +18,12 @@ import pytest
 ray = pytest.importorskip("ray", minversion="2.56.1")
 lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
-from nemo_retriever.common.params import BatchTuningParams, ExtractParams, TextChunkParams
+from nemo_retriever.common.params import BatchTuningParams, EmbedParams, ExtractParams, TextChunkParams
 from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch
 from nemo_retriever.graph.pipeline_graph import Graph
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.operators.abstract_operator import AbstractOperator
+from nemo_retriever.operators.embed.cpu_operator import _BatchEmbedCPUActor
 from nemo_retriever.operators.vdb import IngestVdbOperator
 
 
@@ -357,6 +358,50 @@ def test_live_appends_to_lancedb_across_calls_through_the_vdb_stream(tmp_path, l
     assert summary.to_dict("records") == [{"input_rows": 3, "submitted_records": 3}]
     assert len(rows) == 2
     assert lancedb.connect(str(tmp_path)).open_table("memory").count_rows() == 5
+
+
+class StubRemoteEmbed(_BatchEmbedCPUActor):
+    """A remote embedding stage that returns fixed vectors without calling an endpoint."""
+
+    def __init__(self, params: EmbedParams) -> None:
+        AbstractOperator.__init__(self, params=params)
+        self._params = params
+
+    def process(self, data, **kwargs):
+        result = data.copy()
+        result["embedding"] = [[float(i), 1.0] for i in range(len(result))]
+        return result
+
+
+@pytest.mark.integration
+def test_live_records_the_resolved_embedding_model_on_the_table(tmp_path, local_ray) -> None:
+    params = EmbedParams(embedding_endpoint="http://embed.invalid/v1", model_name="custom/embed")
+    rows = pd.DataFrame(
+        {
+            "text": ["chunk-0", "chunk-1"],
+            "source_id": ["/tmp/doc-0.txt", "/tmp/doc-1.txt"],
+            "page_number": [1, 1],
+            "metadata": [{"content_metadata": {"type": "text"}}] * 2,
+        }
+    )
+    graph = (
+        Graph()
+        >> StubRemoteEmbed(params=params)
+        >> IngestVdbOperator(
+            vdb_op="lancedb",
+            vdb_kwargs={"uri": str(tmp_path), "table_name": "memory", "overwrite": False},
+            _embedding_params=params,
+        )
+    )
+
+    pools = LiveActorPools()
+    try:
+        LiveExecutor(graph, pools=pools).ingest(rows)
+    finally:
+        pools.close()
+
+    metadata = lancedb.connect(str(tmp_path)).open_table("memory").schema.metadata
+    assert metadata[b"nemo_retriever.embedding_model_name"] == b"custom/embed"
 
 
 def test_live_is_an_accepted_run_mode_and_rejects_mixed_input_types(tmp_path) -> None:
