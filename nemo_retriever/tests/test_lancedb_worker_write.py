@@ -418,7 +418,9 @@ def test_return_results_writes_from_workers_and_returns_the_rows(monkeypatch: py
     dataset = SimpleNamespace(materialize=lambda: calls.append("materialize") or materialized)
     executor = RayDataExecutor.__new__(RayDataExecutor)
     executor.graph = None
-    monkeypatch.setattr(executor, "_linearize", lambda graph: [SimpleNamespace(operator=sink)])
+    resolved_node = SimpleNamespace(operator=sink)
+    monkeypatch.setattr(executor, "_linearize", lambda graph: [SimpleNamespace(operator=None)])
+    executor._stream_sink_node = resolved_node
     monkeypatch.setattr(executor, "_stream_ingest_index", lambda nodes, require_terminal: 0)
     monkeypatch.setattr(executor, "_build_dataset", lambda data, segment: dataset)
     monkeypatch.setattr(executor_module, "_requires_stable_pandas_blocks", lambda nodes: False)
@@ -426,6 +428,7 @@ def test_return_results_writes_from_workers_and_returns_the_rows(monkeypatch: py
     def worker_write(ds, node, **kwargs):
         calls.append("write")
         assert ds is materialized
+        assert node is resolved_node
         return pd.DataFrame([{"input_rows": 2, "submitted_records": 2}])
 
     monkeypatch.setattr(executor, "_worker_write_ingest", worker_write)

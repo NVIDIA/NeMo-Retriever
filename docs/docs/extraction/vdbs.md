@@ -371,8 +371,8 @@ when the table can't be read. Files that stay but that no version references are
 run one at a time.
 
 Sparse (full-text only) tables and sidecar metadata use the same worker writes.
-The sidecar file is read once on the driver, and its lookup is sent to the
-write actors.
+The driver reads the sidecar file and sends its lookup to the write actors, so
+the actors do not read the file.
 
 `ingest(return_results=True)` uses the same worker writes. Ray computes the
 pipeline output once, the workers write it, and the driver then returns the same

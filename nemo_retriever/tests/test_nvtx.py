@@ -377,6 +377,7 @@ def test_ray_pipeline_ingest_decorator(capture_ranges, monkeypatch: pytest.Monke
     )
     monkeypatch.setattr(executor, "_linearize", lambda graph: [stream_node])
     monkeypatch.setattr(executor, "_stream_ingest_index", lambda nodes, *, require_terminal=False: 0)
+    executor._stream_sink_node = stream_node
     dataset = SimpleNamespace(iter_batches=lambda **kwargs: iter(()))
     monkeypatch.setattr(executor, "_build_dataset", lambda data, **kwargs: dataset)
     result = executor._ingest(None, return_results=False)

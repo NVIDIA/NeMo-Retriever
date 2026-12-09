@@ -35,6 +35,10 @@ def resolved_stages(tmp_path, params, *, gpu_count=1, vdb_kwargs=None, resources
     embed_node = resolved.roots[0]
     sink_node = embed_node.children[0]
     assert sink_node.operator_class is IngestVdbOperator
+    # Batch and live write through the node's operator instance, inprocess through its kwargs.
+    metadata = sink_node.operator_kwargs["vdb_kwargs"]
+    assert sink_node.operator._vdb.embedding_model_name == metadata.get("embedding_model_name")
+    assert sink_node.operator._vdb.embedding_model_revision == metadata.get("embedding_model_revision")
     return embed_node.operator_kwargs["params"], sink_node.operator_kwargs
 
 
@@ -331,3 +335,29 @@ def test_ray_preserves_explicit_checkpoint_precision(tmp_path, monkeypatch, chec
     assert actor_params.model_name == sink_kwargs["vdb_kwargs"]["embedding_model_name"] == checkpoint
     assert actor_params.embed_model_revision == sink_kwargs["vdb_kwargs"]["embedding_model_revision"]
     driver_probe.assert_not_called()
+
+
+def test_batch_executor_writes_through_the_resolved_sink(tmp_path, monkeypatch):
+    import ray.data as rd
+
+    from nemo_retriever.graph import executor as executor_module
+
+    monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
+    monkeypatch.setattr(executor_module, "ensure_local_ray_runtime", lambda address: None)
+    graph = build_post_extract_graph(
+        embed_params=EmbedParams(),
+        vdb_upload_params=VdbUploadParams(vdb_kwargs={"uri": str(tmp_path)}),
+        stage_order=("embed",),
+        reshape_content_before_embed=False,
+    )
+    executor = executor_module.RayDataExecutor(graph)
+    executor._preflight_cluster_resources = ClusterResources(
+        total_resources=Resources(cpu_count=8, gpu_count=1), available_resources=Resources(cpu_count=8, gpu_count=1)
+    )
+    assert executor._linearize(graph)[1].operator._vdb.embedding_model_name == NEMOTRON_3_EMBED_MODEL
+
+    executor._build_dataset(MagicMock(spec=rd.Dataset), segment="before_stream_ingest")
+
+    writer = executor._stream_sink_node.operator._vdb
+    assert writer.embedding_model_name == NEMOTRON_35_EMBED_BF16_MODEL
+    assert writer.embedding_model_revision == get_hf_revision(NEMOTRON_35_EMBED_BF16_MODEL)

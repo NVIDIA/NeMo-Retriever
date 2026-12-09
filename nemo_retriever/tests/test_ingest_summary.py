@@ -62,9 +62,20 @@ class GeneratedBatches:
             self.closed = True
 
 
+def _stub_build_dataset(batches):
+    """Stand in for ``_build_dataset``: return ``batches`` and record the sink it would have resolved."""
+
+    def build(self, *args, **kwargs):
+        nodes = self._linearize(self.graph)
+        self._stream_sink_node = nodes[self._stream_ingest_index(nodes)]
+        return batches
+
+    return build
+
+
 def executor_for(monkeypatch, backend, batches):
     executor = RayDataExecutor(Graph() >> IngestVdbOperator(vdb=backend))
-    monkeypatch.setattr(executor, "_build_dataset", lambda *args, **kwargs: batches)
+    monkeypatch.setattr(RayDataExecutor, "_build_dataset", _stub_build_dataset(batches))
     return executor
 
 
@@ -289,7 +300,7 @@ def test_public_context_default_streams_without_retaining_batches(monkeypatch, t
     )
     monkeypatch.setattr(ingestor, "_ensure_batch_runtime", lambda: (None, cluster))
     monkeypatch.setattr("nemo_retriever.operators.vdb._construct_vdb", lambda *args, **kwargs: backend)
-    monkeypatch.setattr(RayDataExecutor, "_build_dataset", lambda *args, **kwargs: batches)
+    monkeypatch.setattr(RayDataExecutor, "_build_dataset", _stub_build_dataset(batches))
 
     result = ingestor.ingest(**options)
     if options.get("return_failures"):
@@ -398,7 +409,7 @@ def test_fluent_collect_policy_retains_rows_with_terminal_streaming_vdb(monkeypa
     )
     monkeypatch.setattr(ingestor, "_ensure_batch_runtime", lambda: (None, cluster))
     monkeypatch.setattr("nemo_retriever.operators.vdb._construct_vdb", lambda *args, **kwargs: backend)
-    monkeypatch.setattr(RayDataExecutor, "_build_dataset", lambda *args, **kwargs: batches)
+    monkeypatch.setattr(RayDataExecutor, "_build_dataset", _stub_build_dataset(batches))
 
     result = ingestor.ingest()
 
