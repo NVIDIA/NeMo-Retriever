@@ -1,6 +1,6 @@
 ---
 name: nemo-retriever
-description: Use when searching, extracting, ingesting, or querying a document collection with the NeMo Retriever 26.12 CLI, including local LanceDB indexes and deployed Retriever services. Use for PDFs, images, Office files, HTML, text, audio, and video; not for editing documents or web search.
+description: Use when searching, extracting, ingesting, or querying a document collection with the NeMo Retriever 26.12.1 CLI, including local LanceDB indexes and deployed Retriever services. Use for PDFs, images, Office files, HTML, text, audio, and video; not for editing documents or web search.
 license: Apache-2.0
 ---
 
@@ -22,18 +22,18 @@ Install the package variant required by the workflow:
 
 ```bash
 # Remote NIM or service client
-uv pip install --python .venv/bin/python "nemo-retriever==26.12"
+uv pip install --python .venv/bin/python "nemo-retriever==26.12.1"
 
 # Local GPU ingestion
-uv pip install --python .venv/bin/python "nemo-retriever[local]==26.12"
+uv pip install --python .venv/bin/python "nemo-retriever[local]==26.12.1"
 
 # Local service using Hugging Face models
 uv pip install --python .venv/bin/python \
-  "nemo-retriever[service,local]==26.12"
+  "nemo-retriever[service,local]==26.12.1"
 
 # Local audio or video ingestion
 uv pip install --python .venv/bin/python \
-  "nemo-retriever[local,multimedia]==26.12"
+  "nemo-retriever[local,multimedia]==26.12.1"
 ```
 
 Do not clone NeMo Retriever or install from a Git URL. If `retriever` is already

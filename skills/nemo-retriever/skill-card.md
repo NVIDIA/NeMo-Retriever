@@ -1,5 +1,5 @@
 ## Description: <br>
-Use when searching, extracting, ingesting, or querying a document collection with the NeMo Retriever 26.12 CLI, including local LanceDB indexes and deployed Retriever services. Use for PDFs, images, Office files, HTML, text, audio, and video; not for editing documents or web search. <br>
+Use when searching, extracting, ingesting, or querying a document collection with the NeMo Retriever 26.12.1 CLI, including local LanceDB indexes and deployed Retriever services. Use for PDFs, images, Office files, HTML, text, audio, and video; not for editing documents or web search. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
