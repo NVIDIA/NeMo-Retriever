@@ -76,18 +76,85 @@ def _embedding_rank_world_from_cfg(cfg: Dict[str, Any]) -> Tuple[int, int]:
     return rank, world
 
 
-def resolve_local_rank_cuda_device(device: str, *, embedding_world_size: int = 1) -> str:
-    """Resolve unqualified ``"cuda"`` to ``"cuda:<LOCAL_RANK>"`` for multi-rank workers.
+def _vllm_tensor_parallel_size(backend_adapter: str, vllm_kwargs: Dict[str, Any]) -> int:
+    if backend_adapter != "vllm":
+        return 1
+    raw_tp = vllm_kwargs.get("tensor_parallel_size", 1)
+    if raw_tp is None:
+        return 1
+    if isinstance(raw_tp, bool):
+        raise ValueError(f"Invalid tensor_parallel_size={raw_tp!r}: expected a positive integer.")
+    try:
+        tp = int(raw_tp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid tensor_parallel_size={raw_tp!r}: expected a positive integer.") from exc
+    if tp < 1:
+        raise ValueError(f"Invalid tensor_parallel_size={tp!r}: expected a positive integer.")
+    return tp
+
+
+def resolve_local_rank_cuda_device(
+    device: str,
+    *,
+    embedding_world_size: int = 1,
+    backend_adapter: Optional[str] = None,
+    tensor_parallel_size: int = 1,
+) -> str:
+    """Resolve unqualified ``"cuda"`` for multi-rank workers.
 
     Explicit device overrides (e.g. ``"cuda:0"``, ``"cuda:1"``, ``"cuda:0,1"``, ``"cpu"``)
-    are preserved unchanged. When ``LOCAL_RANK`` is set in a multi-rank run and CUDA is
-    available, validates that the resolved ordinal is within the visible CUDA devices.
+    are preserved unchanged.
+
+    For single-GPU workers (``tensor_parallel_size <= 1`` or non-vLLM adapters), resolves
+    ``"cuda"`` to ``"cuda:<LOCAL_RANK>"`` when ``LOCAL_RANK`` is set, validating that the
+    ordinal is within the visible CUDA devices.
+
+    For vLLM workers with ``tensor_parallel_size > 1``:
+      - When ``LOCAL_RANK`` is set and ``(local_rank + 1) * tp <= visible_count``, returns
+        the rank-local GPU slice ``"cuda:<start>,...,<end-1>"``.
+      - When ``LOCAL_RANK`` is unset, or when each worker already has a scheduler-isolated
+        ``tp``-GPU slice (``visible_count == tp`` and ``local_rank >= 1``), preserves
+        unqualified ``"cuda"`` so vLLM uses all visible GPUs.
+      - Raises ``ValueError`` when ``tp > visible_count`` or the rank-local slice is out of
+        range of the visible CUDA devices.
     """
     device_str = str(device)
     if device_str.strip().lower() != "cuda":
         return device_str
     if int(embedding_world_size) <= 1:
         return device_str
+
+    if isinstance(tensor_parallel_size, bool):
+        raise ValueError(f"Invalid tensor_parallel_size={tensor_parallel_size!r}: expected a positive integer.")
+    try:
+        tp = int(tensor_parallel_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid tensor_parallel_size={tensor_parallel_size!r}: expected a positive integer."
+        ) from exc
+    if tp < 1:
+        raise ValueError(f"Invalid tensor_parallel_size={tp!r}: expected a positive integer.")
+
+    adapter = None if backend_adapter is None else str(backend_adapter).strip().lower()
+    effective_tp = tp if adapter in (None, "vllm") else 1
+
+    visible_count: Optional[int] = None
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            count = int(torch.cuda.device_count())
+            if count > 0:
+                visible_count = count
+    except ImportError:
+        pass
+
+    if effective_tp > 1 and visible_count is not None and effective_tp > visible_count:
+        raise ValueError(
+            f"tensor_parallel_size={effective_tp} requires at least {effective_tp} visible CUDA device(s), "
+            f"but only {visible_count} visible."
+        )
+
     local_rank_raw = os.environ.get("LOCAL_RANK")
     if local_rank_raw is None or not str(local_rank_raw).strip():
         return device_str
@@ -97,16 +164,22 @@ def resolve_local_rank_cuda_device(device: str, *, embedding_world_size: int = 1
         raise ValueError(f"Invalid LOCAL_RANK={local_rank_raw!r}: expected a non-negative integer.") from exc
     if local_rank < 0:
         raise ValueError(f"Invalid LOCAL_RANK={local_rank!r}: expected a non-negative integer.")
-    try:
-        import torch
 
-        if torch.cuda.is_available():
-            visible_count = int(torch.cuda.device_count())
-            if visible_count > 0 and local_rank >= visible_count:
-                raise ValueError(f"LOCAL_RANK={local_rank} is out of range for {visible_count} visible CUDA device(s).")
-    except ImportError:
-        pass
-    return f"cuda:{local_rank}"
+    if effective_tp <= 1:
+        if visible_count is not None and local_rank >= visible_count:
+            raise ValueError(f"LOCAL_RANK={local_rank} is out of range for {visible_count} visible CUDA device(s).")
+        return f"cuda:{local_rank}"
+
+    start = local_rank * effective_tp
+    end = start + effective_tp
+    if visible_count is None or end <= visible_count:
+        return "cuda:" + ",".join(str(i) for i in range(start, end))
+    if visible_count == effective_tp and local_rank >= 1:
+        return device_str
+    raise ValueError(
+        f"LOCAL_RANK={local_rank} with tensor_parallel_size={effective_tp} requires CUDA device(s) "
+        f"{start}..{end - 1}, which is out of range for {visible_count} visible CUDA device(s)."
+    )
 
 
 _ANN_BACKEND_NONE = "none"
@@ -979,8 +1052,13 @@ def init_backend(
         checkpoint_every_n_batches = int(cfg.pop("checkpoint_every_n_batches", 32))
         ann_cfg = _pop_ann_cfg(cfg)
         embedding_rank, embedding_world_size = _embedding_rank_world_from_cfg(cfg)
-        effective_device = resolve_local_rank_cuda_device(device, embedding_world_size=embedding_world_size)
         vllm_kwargs = _pop_vllm_kwargs(cfg, backend_adapter=backend_adapter)
+        effective_device = resolve_local_rank_cuda_device(
+            device,
+            embedding_world_size=embedding_world_size,
+            backend_adapter=backend_adapter,
+            tensor_parallel_size=_vllm_tensor_parallel_size(backend_adapter, vllm_kwargs),
+        )
 
         if cfg:
             raise ValueError(f"Unknown pipeline arg(s) for backend {backend!r}: {', '.join(sorted(cfg))}")
@@ -1039,8 +1117,13 @@ def init_backend(
         embedding_dim_raw = cfg.pop("embedding_dim", None)
         ann_cfg = _pop_ann_cfg(cfg)
         embedding_rank, embedding_world_size = _embedding_rank_world_from_cfg(cfg)
-        effective_device = resolve_local_rank_cuda_device(device, embedding_world_size=embedding_world_size)
         vllm_kwargs = _pop_vllm_kwargs(cfg, backend_adapter=backend_adapter)
+        effective_device = resolve_local_rank_cuda_device(
+            device,
+            embedding_world_size=embedding_world_size,
+            backend_adapter=backend_adapter,
+            tensor_parallel_size=_vllm_tensor_parallel_size(backend_adapter, vllm_kwargs),
+        )
         cache_namespace = str(cfg.pop("cache_namespace", "")).strip()
 
         valid_quantizations = {"none", "tanh_int8"}
@@ -1145,8 +1228,13 @@ def init_backend(
         context_config_raw = cfg.pop("context_config", None)
         ann_cfg = _pop_ann_cfg(cfg)
         embedding_rank, embedding_world_size = _embedding_rank_world_from_cfg(cfg)
-        effective_device = resolve_local_rank_cuda_device(device, embedding_world_size=embedding_world_size)
         vllm_kwargs = _pop_vllm_kwargs(cfg, backend_adapter=backend_adapter)
+        effective_device = resolve_local_rank_cuda_device(
+            device,
+            embedding_world_size=embedding_world_size,
+            backend_adapter=backend_adapter,
+            tensor_parallel_size=_vllm_tensor_parallel_size(backend_adapter, vllm_kwargs),
+        )
 
         valid_quantizations = {"none", "tanh_int8"}
         if quantization not in valid_quantizations:

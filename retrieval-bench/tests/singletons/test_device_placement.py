@@ -97,17 +97,188 @@ def test_resolve_local_rank_cuda_device_for_sharded_workers(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
-    monkeypatch.setenv("LOCAL_RANK", "2")
+    monkeypatch.setenv("LOCAL_RANK", "1")
 
-    # Multi-rank worker using default "cuda" resolves to its local GPU.
-    assert resolve_local_rank_cuda_device("cuda", embedding_world_size=4) == "cuda:2"
-    # Explicit overrides are preserved unchanged.
-    assert resolve_local_rank_cuda_device("cuda:1", embedding_world_size=4) == "cuda:1"
-    assert resolve_local_rank_cuda_device("cpu", embedding_world_size=4) == "cpu"
+    # Multi-rank HF worker using default "cuda" resolves to its local GPU.
+    assert resolve_local_rank_cuda_device("cuda", embedding_world_size=4, backend_adapter="hf") == "cuda:1"
+    # Multi-rank vLLM worker with tp=1 also resolves to its single local GPU.
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=4,
+            backend_adapter="vllm",
+            tensor_parallel_size=1,
+        )
+        == "cuda:1"
+    )
+    # Explicit overrides are preserved unchanged regardless of adapter or TP.
+    assert resolve_local_rank_cuda_device("cuda:2", embedding_world_size=4, backend_adapter="hf") == "cuda:2"
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda:0,1",
+            embedding_world_size=4,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+        == "cuda:0,1"
+    )
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda:2",
+            embedding_world_size=4,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+        == "cuda:2"
+    )
+    assert resolve_local_rank_cuda_device("cpu", embedding_world_size=4, backend_adapter="hf") == "cpu"
     # Single-rank runs keep unqualified "cuda".
-    assert resolve_local_rank_cuda_device("cuda", embedding_world_size=1) == "cuda"
+    assert resolve_local_rank_cuda_device("cuda", embedding_world_size=1, backend_adapter="hf") == "cuda"
 
     # Out-of-range LOCAL_RANK is rejected loudly.
     monkeypatch.setenv("LOCAL_RANK", "4")
     with pytest.raises(ValueError, match="out of range"):
-        resolve_local_rank_cuda_device("cuda", embedding_world_size=8)
+        resolve_local_rank_cuda_device("cuda", embedding_world_size=8, backend_adapter="hf")
+
+
+def test_resolve_local_rank_cuda_device_for_sharded_vllm_tp_gt_1(monkeypatch):
+    from retrieval_bench.pipelines.backends import resolve_local_rank_cuda_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+
+    # 4-GPU node with tp=2 slices disjoint 2-GPU groups per local rank.
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=2,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+        == "cuda:0,1"
+    )
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=2,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+        == "cuda:2,3"
+    )
+
+    # Out-of-range rank slice on a 4-GPU node raises ValueError.
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    with pytest.raises(ValueError, match="out of range"):
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=3,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+
+    # Unset LOCAL_RANK preserves unqualified "cuda".
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=2,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+        == "cuda"
+    )
+
+    # Scheduler-isolated worker node (2 visible GPUs for tp=2, LOCAL_RANK=1) preserves "cuda".
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    assert (
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=2,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+        == "cuda"
+    )
+
+    # tp exceeding visible device count fails loudly.
+    with pytest.raises(ValueError, match="requires at least 4 visible CUDA device"):
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=2,
+            backend_adapter="vllm",
+            tensor_parallel_size=4,
+        )
+
+
+def test_init_backend_resolves_sharded_device_after_reading_vllm_kwargs(monkeypatch):
+    from retrieval_bench.pipelines import backends as backends_mod
+
+    class _FakeRetriever:
+        def __init__(self) -> None:
+            self.init_kwargs = None
+
+        def init(self, **kwargs):
+            self.init_kwargs = kwargs
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+
+    # vLLM tp=2 on 4 visible GPUs passes "cuda:2,3" to retriever.init.
+    fake_vllm = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_vllm)
+    backends_mod.init_backend(
+        "qwen3-embedding-0.6b",
+        dataset_name="bright/biology",
+        corpus_ids=["doc-1"],
+        corpus=[{"image": None, "markdown": "body"}],
+        overrides={
+            "backend_adapter": "vllm",
+            "vllm_kwargs": {"tensor_parallel_size": 2},
+            "embedding_rank": 1,
+            "embedding_world_size": 2,
+        },
+        device="cuda",
+    )
+    assert fake_vllm.init_kwargs["device"] == "cuda:2,3"
+
+    # Isolated 2-GPU worker preserves unqualified "cuda".
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    fake_vllm_isolated = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_vllm_isolated)
+    backends_mod.init_backend(
+        "qwen3-embedding-0.6b",
+        dataset_name="bright/biology",
+        corpus_ids=["doc-1"],
+        corpus=[{"image": None, "markdown": "body"}],
+        overrides={
+            "backend_adapter": "vllm",
+            "vllm_kwargs": {"tensor_parallel_size": 2},
+            "embedding_rank": 1,
+            "embedding_world_size": 2,
+        },
+        device="cuda",
+    )
+    assert fake_vllm_isolated.init_kwargs["device"] == "cuda"
+
+    # HF adapter resolves to single local GPU "cuda:1".
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    fake_hf = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_hf)
+    backends_mod.init_backend(
+        "qwen3-embedding-0.6b",
+        dataset_name="bright/biology",
+        corpus_ids=["doc-1"],
+        corpus=[{"image": None, "markdown": "body"}],
+        overrides={
+            "backend_adapter": "hf",
+            "embedding_rank": 1,
+            "embedding_world_size": 2,
+        },
+        device="cuda",
+    )
+    assert fake_hf.init_kwargs["device"] == "cuda:1"
