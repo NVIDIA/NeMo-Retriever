@@ -42,6 +42,11 @@ A nonempty optional glob passed to `.files()` also counts as a configured
 source. If it matches no files, `.ingest()` can return an empty result, and the
 streaming methods can yield no results.
 
+In the `inprocess` and `batch` run modes, `.files()` and
+`create_ingestor(documents=...)` also accept directories, which expand
+recursively to their supported files. A directory that contains no supported
+files raises `FileNotFoundError`.
+
 ### Fetch content from URLs { #fetch-content-from-urls }
 
 Call `.urls()` with one absolute HTTP or HTTPS URL, or a sequence of URLs. URL
@@ -133,21 +138,423 @@ submitted URL instead of an internal transport filename.
 
 `ExtractParams` validates `method` when you construct the model. For PDF
 extraction, use `pdfium`, `pdfium_hybrid`, `ocr`, or `nemotron_parse`. The
-`audio` value remains available for the legacy params-driven audio path. For
-new audio pipelines, use [`GraphIngestor.extract_audio()`](#graph-ingestor)
-instead.
+default, `pdfium_hybrid`, uses native PDF text and OCR for pages that it detects
+as scanned. It also runs page-element detection and OCR for text-only
+configurations, and it OCRs image inputs. To use native PDF text only, set
+`method="pdfium"`.
+
+The `method` value selects how PDF pages are read. The `extract_tables`,
+`extract_charts`, and `extract_infographics` settings choose which structured
+content types to extract. With `nemotron_parse`, Nemotron Parse extracts the
+enabled content types in place of page-element detection and OCR. For audio inputs, use
+[`GraphIngestor.extract_audio()`](#graph-ingestor).
 
 Any other value raises a Pydantic `ValidationError` before pipeline setup. The
 error lists the supported values, so spelling and configuration errors do not
 silently select another extraction path.
 
-For local `nemotron_parse` extraction in NeMo Retriever Library 26.08, omit
-`nemotron_parse_model` to use the default model, or set it to
-`nvidia/NVIDIA-Nemotron-Parse-v1.2`. Other local model values, including
-`nvidia/NVIDIA-Nemotron-Parse-2.0`, raise a Pydantic `ValidationError` before pipeline
-execution. To use a remote Nemotron Parse endpoint, configure
-`nemotron_parse_invoke_url` or `invoke_url` and select the model that matches
-the endpoint contract.
+For local `nemotron_parse` extraction, omit `nemotron_parse_model` to use
+`nvidia/Nemotron-3.5-Parse` through in-process vLLM on a CUDA GPU with BF16
+weights. You can also select this checkpoint explicitly with
+`nemotron_parse_model="nvidia/Nemotron-3.5-Parse"`. Parse 3.5 is the only
+supported local Parse checkpoint. Do not configure an invoke URL for local
+inference. Install the local GPU and Parse dependencies with
+`pip install "nemo-retriever[local,nemotron-parse]"`.
+
+The following example uses the default local Parse 3.5 checkpoint with DFlash2
+and a draft length of 32 tokens. Standalone scripts need the `__main__` guard
+to prevent ingestion from running again in spawned workers.
+
+```python
+from nemo_retriever import create_ingestor
+from nemo_retriever.common.params import ExtractParams, ParseParams
+
+
+def main():
+    result = (
+        create_ingestor(run_mode="inprocess")
+        .files(["report.pdf"])
+        .extract(
+            ExtractParams(
+                method="nemotron_parse",
+                parse=ParseParams(table_format="simple_html"),
+            )
+        )
+        .ingest()
+    )
+    return result
+
+
+if __name__ == "__main__":
+    main()
+```
+
+The Parse 3.5 adapter downloads the checkpoint and its official vLLM plugin
+from the same revision pinned in the model registry. It registers the plugin
+in vLLM workers automatically; no separate plugin installation is required.
+During engine startup, the adapter temporarily selects the pinned plugin
+snapshot and forces `VLLM_WORKER_MULTIPROC_METHOD="spawn"`. It restores both
+environment settings after startup, including when startup fails.
+The adapter executes checkpoint custom code with `trust_remote_code=True`.
+Review the checkpoint and plugin code before use. Parse 3.5 uses
+`<predict_no_text_in_pic>` by default. To extract text inside pictures,
+configure [`ParseParams.task_prompt`](#configure-parse-35) explicitly.
+The default extraction method is `pdfium_hybrid`; select
+`method="nemotron_parse"` to use Parse.
+
+The `NemotronParse35` adapter loads lazily. Before downloading checkpoint
+assets, its first nonempty inference call validates the requested CUDA device.
+Unavailable CUDA raises `RuntimeError`. The vLLM backend accepts only `cuda`
+or `cuda:0` within the worker's visible GPU set; other devices raise
+`ValueError` during construction. Direct
+`NemotronParse35()` calls, the CLI, and the graph pipeline default to vLLM.
+Direct adapter callers can select `NemotronParse35(backend="transformers")`
+for Transformers GPU inference, or
+`NemotronParse35(backend="transformers", device="cpu")` for CPU inference.
+The adapter does not fall back to Transformers or CPU automatically.
+On vLLM, batch parsing converts every page in the batch, then submits the
+pages together to one asynchronous engine that generates up to 128 pages
+concurrently. Graph pipeline actors run 16 batches at a time against that
+engine. The engine allocates a fixed 24 GiB KV cache, so the GPU needs more
+than 24 GiB of free memory for Parse.
+A `uint8` NumPy page whose pixel standard deviation is below 0.01 is blank. It
+returns empty text without inference. The Transformers backend converts and
+generates one page at a time. Results preserve input order. If a page fails,
+the adapter does not return a partial batch.
+
+The local Parse 3.5 adapter accepts PIL images, image paths, and HWC or CHW
+NumPy arrays and tensors with 1, 3, or 4 channels. Arrays and tensors can
+include a leading batch dimension of size one. If both layouts are possible,
+inputs are interpreted as HWC. Inputs are converted to RGB; invalid shapes
+and nonfinite pixels raise `ValueError`. Parse 3.5 scales floating-point
+pixels in `[0, 1]` to `[0, 255]`.
+
+Local Parse v1.2 inference and the `NemotronParseV12` adapter are removed.
+Replace direct adapter calls with `NemotronParse35()`. Remove
+`nemotron_parse_model="nvidia/NVIDIA-Nemotron-Parse-v1.2"` from local ingestion
+configuration to select Parse 3.5. Unsupported local model values raise a
+Pydantic `ValidationError` before pipeline execution.
+
+Remote Parse v1.2 endpoints remain supported. To retain a self-hosted v1.2
+NIM, configure `nemotron_parse_invoke_url` or `invoke_url` with its
+chat-completions endpoint and set
+`nemotron_parse_model="nvidia/nemotron-parse-v1.2"`. Refer to
+[Parse endpoint contracts](prerequisites-support-matrix.md#nemotron-parse-hosted-vs-self-hosted)
+for hosted Build and native Parse 3.5 endpoints. Hosted endpoint selection,
+Helm NIM defaults, and the `nemotron_parse_v1_2` result column are unchanged.
+
+#### Configure DFlash2 for local Parse 3.5
+
+Local Parse 3.5 vLLM inference uses DFlash2 speculative decoding with a draft
+length of 32 tokens by default. `nemotron_parse_dflash_tokens` defaults to
+`"auto"`. Automatic selection leaves remote endpoints and the Transformers
+backend on their existing decoding paths.
+
+Set `nemotron_parse_dflash_tokens` on `ExtractParams` to configure local
+Parse 3.5 decoding for full-page extraction and chart routing.
+
+| Value | Local Parse 3.5 vLLM behavior |
+| --- | --- |
+| `"auto"` | Uses DFlash2 with a draft length of 32 tokens. This is the default. |
+| Integer from 1 through 32 | Selects DFlash2 with that draft length. |
+| `None` | Turns off DFlash2 and retains the pinned plugin's one-token multi-token prediction (MTP) fallback. |
+
+An explicit integer requires local Parse 3.5 on a GPU after actor resolution.
+It is rejected for remote endpoints. When no GPU is available, the graph
+selects the CPU actor, which uses a remote endpoint, including the
+hosted default when you omit an invoke URL. That actor rejects an explicit
+integer instead of silently ignoring it. Use `"auto"` or `None` to allow the
+existing remote fallback.
+
+The target and `dflash2/` drafter load from the same immutable checkpoint
+revision. No separate drafter model ID or plugin installation is required.
+
+Local vLLM prompts concatenate `<pad>` directly with the task prompt, without
+inserting a newline. This input-format change applies to DFlash2 and MTP,
+including custom task prompts. Selecting `None` restores the MTP decoder; it
+does not restore the earlier newline after `<pad>`. Both decoders use the same
+prompt format so you can compare them with consistent input. This formatting
+change is independent of the decoder selection.
+
+The following example selects the MTP fallback for local Parse 3.5.
+
+```python
+from nemo_retriever import create_ingestor
+from nemo_retriever.common.params import ExtractParams
+
+
+def main():
+    return (
+        create_ingestor(run_mode="inprocess")
+        .files(["report.pdf"])
+        .extract(
+            ExtractParams(
+                method="nemotron_parse",
+                nemotron_parse_dflash_tokens=None,
+            )
+        )
+        .ingest()
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Direct `NemotronParse35()` callers use the same `"auto"` default. Set
+`dflash_tokens` to an integer from 1 through 32 to tune DFlash2, or `None`
+to select the MTP fallback. The Transformers backend rejects an explicit
+integer draft length.
+
+If startup reports a missing DFlash2 checkpoint, check the reported
+`<snapshot>/dflash2` directory for `config.json` and `model.safetensors`.
+Refresh the pinned Hugging Face snapshot to restore missing files. To select
+the MTP fallback instead, pass `dflash_tokens=None` to `NemotronParse35`, or
+`nemotron_parse_dflash_tokens=None` to `ExtractParams` for ingestion.
+
+The first DFlash2 startup can compile additional CUDA kernels. Report that
+startup cost separately when measuring steady-state throughput.
+
+Measure ingestion throughput and parsing quality on your documents before
+choosing a draft length. DFlash2 can change generated text, including with
+greedy sampling. Do not assume identical output between DFlash2 and the MTP
+fallback. Keep the task prompt and postprocessing settings fixed when comparing
+results.
+
+### Configure Parse 3.5 { #configure-parse-35 }
+
+Pass `ParseParams` as `ExtractParams(parse=ParseParams(...))` for full-page
+Parse or chart routing. Unset fields inherit the selected path's defaults.
+For a remote Parse 3.5 endpoint, set
+`model="nvidia/Nemotron-3.5-Parse"` to select Parse 3.5 postprocessing.
+
+Blank or whitespace-only Parse-specific endpoints are treated as unset.
+Full-page extraction then falls back to `ExtractParams.invoke_url`; chart
+routing stays local when no Parse-specific endpoint is provided.
+
+The following settings configure Parse independently of the OCR model.
+
+| Field | Behavior |
+| --- | --- |
+| `mode` | Select `single` (default), `double`, or `triple`. Double and triple require full-page Parse 3.5. Refer to [Multi-pass parsing](#parse-35-multi-pass). |
+| `model`, `invoke_url` | Select the model and optional remote endpoint. Omit the URL for local inference. Parse 3.5 sampling and chart routing use `/v1/chat/completions` endpoints. |
+| `api_key`, `request_timeout_s` | Override only Parse credentials and the positive request timeout. Unset values inherit extraction settings. `NO_API_KEY` disables authentication for Parse only. |
+| `table_format` | Select `HTML`, `simple_html`, `markdown`, or `latex`. Full-page Parse defaults to `HTML`; chart routing defaults to `simple_html`. |
+| `task_prompt` | Override the native Parse control-token prompt for single-pass full-page extraction or chart routing. The default, `None`, preserves the selected model's prompt. Double and triple modes require `None` and use the Hugging Face stage prompts. |
+| `temperature`, `repetition_penalty`, `top_k`, `top_p`, `seed`, `max_tokens` | Override generation settings for local Parse 3.5 or a Parse 3.5 chat-completions endpoint. In double and triple modes, overrides affect only the full-page stage. Legacy models retain their defaults. |
+
+To include text inside pictures, pass the complete control-token prompt.
+This setting applies to single-pass full-page Parse and chart routing.
+
+```python
+parse = ParseParams(
+    task_prompt="</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>",
+    table_format="simple_html",
+)
+```
+
+Use
+[`ExtractParams.nemotron_parse_dflash_tokens`](#configure-dflash2-for-local-parse-35)
+to select automatic local decoding, a draft length from 1 through 32, or MTP.
+Remote servers control their own decoding; automatic selection and `None`
+preserve that behavior, while an explicit draft length is rejected.
+
+The selected format applies only to `Table` blocks, as described below.
+
+| Format | Rendering |
+| --- | --- |
+| `HTML` | Keeps the official Hugging Face `postprocess_document()` table rendering. |
+| `simple_html` | Removes `rowspan="1"` and `colspan="1"` from table cells. Preserves actual merged cells. |
+| `markdown` | Converts the raw table with the Hugging Face formatter. If conversion fails, retains HTML and logs a warning. |
+| `latex` | Uses the Hugging Face formatter's LaTeX table output. |
+
+Parse 3.5 preserves model block order, blank-line paragraph separators, and
+captions in page text and Markdown export. Table formatting does not reorder
+blocks or change Chart rendering. Extraction flags select the retained
+modalities.
+
+When editing extraction results, update the original text and modality fields
+before calling `collapse_content_to_page_rows()`. Page collapse and Markdown
+export reflect current content, including removed or replaced regions.
+The `content_columns` selection controls which structured content is included.
+
+You can also edit assembled page text after collapse. Setting `text` to an
+empty string or null clears the existing page text. Changes to modality fields
+and `content_columns` take precedence over edits to their assembled text.
+If an edit makes region positions or identities ambiguous, collapse and
+Markdown export raise `ValueError`. Edit the original extraction fields and
+collapse them again to resolve the ambiguity.
+
+#### Multi-pass parsing { #parse-35-multi-pass }
+
+Set `ParseParams.mode` to refine table and chart regions with the pinned
+Hugging Face `DocumentParser`. A pass is a processing stage, so a page with
+several regions can produce several crop requests.
+
+The following modes are available.
+
+| Mode | Processing |
+| --- | --- |
+| `single` | Parses the full page once. This default preserves existing generation settings and behavior. |
+| `double` | Parses the full page, parses its Table and Chart crops, and merges the results. |
+| `triple` | Also detects regions with Parse 3.5, then refines the union of detected and full-page parsed regions. |
+
+Double and triple modes require `method="nemotron_parse"` and Parse 3.5.
+They support local vLLM, with DFlash2 enabled by default, and remote
+`/v1/chat/completions` endpoints with an explicit
+`model="nvidia/Nemotron-3.5-Parse"`. Native `/v1/parse` endpoints, legacy
+models, chart routing, and any non-`None` task prompt are rejected.
+The hosted NVIDIA Build tool-call endpoint does not support these modes.
+Direct Transformers inference does not support multi-pass parsing.
+
+Multi-pass parsing uses the Hugging Face stage prompts. Its full-page prompt
+includes `<predict_text_in_pic>`, while single-pass parsing preserves the
+NRL default of `<predict_no_text_in_pic>`. Leave `task_prompt` unset or set it
+to `None` for double and triple modes. All non-`None` values are rejected,
+even when they match the Hugging Face full-page prompt.
+
+The following example runs local triple-pass extraction. Change `mode` to
+`"double"` to use double-pass extraction.
+
+```python
+from nemo_retriever import create_ingestor
+from nemo_retriever.common.params import ExtractParams, ParseParams
+
+
+def main():
+    return (
+        create_ingestor(run_mode="inprocess")
+        .files(["report.pdf"])
+        .extract(
+            ExtractParams(
+                method="nemotron_parse",
+                parse=ParseParams(
+                    model="nvidia/Nemotron-3.5-Parse",
+                    mode="triple",
+                ),
+            )
+        )
+        .ingest()
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+To use a compatible remote server, replace `ParseParams(...)` in that example
+with the following configuration. Adjust the URL to match your deployment.
+
+```python
+ParseParams(
+    model="nvidia/Nemotron-3.5-Parse",
+    mode="triple",
+    invoke_url="http://localhost:8000/v1/chat/completions",
+)
+```
+
+Multi-pass parsing uses the following Hugging Face stage defaults.
+
+| Stage | Temperature | Repetition penalty | Maximum output tokens |
+| --- | --- | --- | --- |
+| Full page | `0.2` | `1.05` | `8744` |
+| Detection, in triple mode | `0.2` | `1.05` | `4096` |
+| Table or chart crop | `0.1` | `1.0` | `8744` |
+
+All stages default to `top_k=50`, `top_p=1.0`, and `seed=0`. Explicit
+`ParseParams` generation settings override only the full-page stage.
+Detection and crop settings, image preparation, crop limits, margins, and the
+`alternatives` merge policy retain the pinned Hugging Face defaults.
+
+For a controlled comparison across modes, configure single-pass parsing with
+the same full-page prompt and generation settings as multi-pass parsing.
+
+```python
+ParseParams(
+    model="nvidia/Nemotron-3.5-Parse",
+    mode="single",
+    task_prompt="</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>",
+    temperature=0.2,
+    repetition_penalty=1.05,
+    top_k=50,
+    top_p=1.0,
+    seed=0,
+    max_tokens=8744,
+)
+```
+
+Keep the decoding configuration fixed across modes. Record the model and
+helper revisions, serving configuration, input images, latency, and failures.
+NRL retains its existing output routing, table formatting, and Markdown
+export, so exported Markdown can differ from the Hugging Face renderer.
+Matching inference settings alone does not establish benchmark score parity.
+
+Multi-pass diagnostics record the mode, request count, effective stage
+settings, and helper revision under `nemotron_parse_v1_2.multipass`. Failed
+or truncated stages follow the existing Parse batch-error behavior and
+identify the failing stage and completion reason when available. Multi-pass parsing does not
+silently return single-pass output after a failed stage. Refer to
+[Choose raise or collect behavior](#choose-raise-or-collect-behavior) for
+handling extraction failures.
+
+### Route chart crops to Parse 3.5 { #route-chart-crops-to-parse-35 }
+
+Set `chart_routing=True` with `method="ocr"` or `"pdfium_hybrid"` to replace
+chart-region OCR content with Parse 3.5 output. The default is `False`.
+Routing requires `use_page_elements=True`, `extract_charts=True`, and
+`extract_page_as_image=True`. Local routing requires a CUDA GPU and the Parse
+dependencies. Local routing uses the same Parse engine as full-page Parse, with
+a fixed 24 GiB KV cache, so each routing GPU needs more than 24 GiB of free
+memory. Remote routing requires a Parse 3.5 chat-completions endpoint.
+
+The following example runs OCR and then routes detected chart crops locally.
+Use the same `__main__` guard as the full-page example in standalone scripts.
+
+```python
+from nemo_retriever import create_ingestor
+from nemo_retriever.common.params import ExtractParams, ParseParams
+
+
+def main():
+    return (
+        create_ingestor(run_mode="inprocess")
+        .files(["report.pdf"])
+        .extract(
+            ExtractParams(
+                method="ocr",
+                chart_routing=True,
+                use_page_elements=True,
+                extract_charts=True,
+                extract_page_as_image=True,
+                parse=ParseParams(table_format="simple_html"),
+            )
+        )
+        .ingest()
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Routing selects only Page Elements detections labeled `chart`. It sends crops
+of those regions to Parse and preserves other page content and region boxes.
+Configure local decoding with
+[`nemotron_parse_dflash_tokens`](#configure-dflash2-for-local-parse-35).
+Remote servers control their own decoding settings.
+The default crop generation settings are `temperature=0.1`,
+`repetition_penalty=1.0`, `top_k=50`, `top_p=1.0`, `seed=0`, and
+`max_tokens=8744`. Override them through `ParseParams`.
+
+Inspect the `chart_routing` output column for per-crop raw output and errors.
+Inference or postprocessing failures preserve the corresponding crop's OCR
+content. Chart entries with identical bounding boxes remain distinct.
+Successful empty Parse output replaces that chart's OCR content with empty
+text. Invalid or very small crops are skipped and counted in the diagnostics.
+
+In-process ingestion releases the routing model and HTTP client when the stage
+finishes. Direct routing actor users can call `cleanup()` to release these
+resources explicitly.
 
 ### Choose raise or collect behavior
 
@@ -178,7 +585,7 @@ row-level error fields.
 | `ocr_invoke_url` | `ocr` | OCR NIM |
 | `table_structure_invoke_url` | `table_structure_ocr_v1` | Table Structure NIM |
 | `nemotron_parse_invoke_url` or `invoke_url` | `nemotron_parse_v1_2` | Nemotron Parse NIM |
-| `embed_invoke_url` or `embedding_endpoint` | `output_column` (default `text_embeddings_1b_v2`) | Embedding NIM |
+| `embed_invoke_url` or `embedding_endpoint` | `{output_column}_error` (default `embedding_error`) | Embedding NIM |
 
 Caption and ASR use remote endpoints but are outside this raise path today.
 Remote caption failures can abort the whole ingest instead of returning a
@@ -207,6 +614,12 @@ product-wide error-code enum. HTTP status codes usually appear inside
 `message` text rather than as a separate `status_code` field; when a
 structured status is present, `GraphIngestionError` can include it in the
 rendered exception.
+
+The embedding stage does not use the nested shape. Its output column defaults
+to `embedding` and can be changed with `EmbedParams.output_column`. It sets
+`{output_column}` to null when it produces no vector. `{output_column}_error`
+is null on success or when there is no embeddable content, and contains a
+one-line message only when embedding fails.
 
 ```python
 import os
@@ -350,6 +763,8 @@ Graph loading imports operator classes and invokes their constructors. Load grap
 
 Version 2 graph files preserve shared-node DAG identity and reject cycles. Constructor state must consist of supported JSON-native values, typed Pydantic models, paths, sets and tuples, or importable type/callable references. Runtime data such as DataFrames and opaque client objects is not persistable.
 
+Graph files store every field of each parameter model, including default values, and loading validates them against the current model. When a release removes a parameter field or model, `load_graph()` raises `GraphSerializationError` for a file that still contains it. Rebuild the graph from its source code or configuration with the current release, and save it again with `save_graph()`. The [release notes](releasenotes.md#unreleased-upgrade-notes) list removed fields.
+
 API keys are never written into graph JSON. Use an explicit environment reference in persisted configuration:
 
 ```python
@@ -413,6 +828,35 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 `GraphIngestor` methods include `extract_html()`, `extract_audio()`, `extract_video()`, `get_error_rows()`, and `get_dataset()`. `get_error_rows()` filters rows that contain stage error payloads from a pandas DataFrame or Ray Dataset. If you omit `dataset`, it uses the dataset retained from the last `ingest()` call. `get_dataset()` returns that retained dataset.
 
+#### Choose whether to return result rows { #return-ingest-results }
+
+`IngestExecuteParams.return_results` defaults to `None`. Omitting the setting
+or passing `None` selects the behavior for your pipeline, as shown below.
+You can pass the setting directly to `.ingest()` or through `params`.
+
+| Pipeline | Default result |
+| --- | --- |
+| Batch graph with a final streaming-capable VDB upload, `error_policy="raise"`, and `return_failures=False`. | A one-row summary DataFrame with `input_rows` and `submitted_records`. |
+| Other graph configurations, including in-process and extraction-only pipelines. | Full result rows in a DataFrame. |
+| Service `.ingest()` and `.ingest_async()`. | Completion metadata and failures in `ServiceIngestResult`, with `.dataframe=None`. |
+
+Pass `return_results=True` when your application reads extracted rows. In
+service mode, this also fetches completed result payloads into
+`ServiceIngestResult.dataframe`. Requesting embeddings or a result schema
+does not enable result fetching by itself.
+
+Explicit `GraphIngestor.ingest(return_results=False)` requires the batch
+summary configuration above. Other graph configurations raise
+`ValueError`. In batch summary mode, `get_dataset()` returns the summary.
+Refer to [Return a batch ingest summary](vdbs.md#batch-ingest-summary) for
+supported backends and count definitions.
+
+Direct `RayDataExecutor.ingest()` also defaults `return_results` to `None`.
+It returns a summary when the graph has one streaming-capable VDB upload as
+its final stage, and full records for other graphs. Pass `return_results=True`
+to retain full records. Explicit `False` requires that terminal streaming VDB
+configuration and raises `ValueError` otherwise.
+
 ::: nemo_retriever.ingestor.graph_ingestor.GraphIngestor
     options:
       heading_level: 4
@@ -433,10 +877,18 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 Service-only methods include `split()`, `pdf_split_config()`, `save_to_disk()`, `ingest_stream()`, `aingest_stream()`, and `cancel()`. `cancel()` is part of the public class. It currently raises `NotImplementedError` because the service does not expose a cancel endpoint.
 
+By default, `.ingest()` and `.ingest_async()` skip result downloads. Job IDs,
+document IDs, completion events, and failures remain available on the returned
+`ServiceIngestResult`. Pass `return_results=True` to populate `.dataframe`.
+The future returned by `.ingest_async()` produces the same result contract.
+
+Calling `.save_to_disk(...)` still fetches the payloads needed to write files.
+Without `return_results=True`, those payloads are not retained in `.dataframe`.
+
 #### Choose a service result schema { #service-result-schema }
 
-`ServiceIngestor.ingest()` returns result rows in the `legacy` schema by
-default. You can pass `result_schema="compact"` to use the compact schema.
+When you request result rows, `ServiceIngestor.ingest()` uses the `legacy`
+schema by default. You can pass `result_schema="compact"` to use the compact schema.
 The schemas return text and embeddings as follows.
 
 | Schema | Text | Embeddings |
@@ -465,7 +917,7 @@ result = (
     create_ingestor(run_mode="service", base_url="http://localhost:7670")
     .texts(["Text to embed and return."])
     .embed()
-    .ingest(result_schema="compact", return_embeddings=True)
+    .ingest(return_results=True, result_schema="compact", return_embeddings=True)
 )
 
 for row in result.dataframe.to_dict(orient="records"):
@@ -487,6 +939,56 @@ for row in result.dataframe.to_dict(orient="records"):
 ### Retrieve { #generated-retrieve-api }
 
 `Retriever` embeds queries, retrieves from a vector database, and can rerank results. Pass `embed_kwargs` that match `EmbedParams`, `vdb_kwargs` for `RetrieveVdbOperator`, and `rerank_kwargs` for `NemotronRerankActor`.
+
+Reranking remains opt-in. With `Retriever(rerank=True)` and no remote reranking
+endpoint, local GPU reranking defaults to
+`nvidia/Nemotron-3.5-Rerank-8B-BF16`. Explicit legacy model selections retain
+their existing adapters. Hosted NVIDIA endpoints, NIM, Helm, and Compose
+reranker defaults are unchanged.
+
+When execution selects the CPU actor and no reranker model or endpoint is
+configured, reranking retains the existing hosted 1B default. Configure
+`NVIDIA_API_KEY` or `NGC_API_KEY` for that fallback. It does not download the
+local 8B checkpoint.
+
+For Python agentic retrieval, `AgenticRetrievalConfig` from
+`nemo_retriever.query.agentic` accepts `rerank=True` without a `reranker` model
+ID. Each retrieval hop then selects the GPU-local or CPU-hosted default above.
+Setting an explicit `reranker` model also enables reranking and preserves that
+selection. Reranking remains disabled when both settings are omitted.
+
+The BEIR evaluator also selects Nemotron 3.5 for enabled local GPU reranking
+when `reranker_model_name` is omitted. Its remote and implicit CPU paths retain
+their existing text-only `nvidia/llama-nemotron-rerank-1b-v2` default, not the
+local 8B checkpoint.
+
+For direct local use, import `create_local_reranker` from
+`nemo_retriever.models`. Calling `create_local_reranker()` selects the same
+checkpoint with the `vllm` backend. Select `backend="hf"` for the Hugging Face
+backend. Standalone scripts that start vLLM must guard execution with
+`if __name__ == "__main__":` to avoid rerunning inference in spawned workers.
+
+The local adapter uses the checkpoint's processor and reranking chat template.
+For Nemotron 3.5 with `vllm`, NRL constructs the scoring head directly and loads
+its trained weights from the checkpoint. It does not require a Transformers
+`AutoModelForSequenceClassification` mapping or separate classifier
+registration. The adapter uses bidirectional attention and mean pooling, and
+returns raw relevance logits without a sigmoid activation.
+
+Text remains the default modality; switching the checkpoint does not
+automatically add page images. Supply images explicitly when you need visual
+reranking. The library's local profile limits input to 10,240 tokens, including
+the query, template, document, and image tokens; this is not the checkpoint's
+native maximum. Overlength handling truncates document
+text only; queries and supplied images are preserved. Requests that cannot
+fit without truncating the query or image raise an error.
+
+With the default query graph, `Retriever.queries()` returns one hit list per
+input query, preserving input order and repeated identical inputs. Overlength
+queries are split losslessly, searched, and fused before optional reranking
+with the original full query text. `top_k` limits the final hits per original
+query. For the fusion policy, refer to
+[Text inputs that exceed the model limit](embedding.md#text-input-overflow).
 
 `Retriever.answer()` requires an `LLMClient` and returns `AnswerResult`. Pass an `AnswerJudge` only when you also pass `reference`. Those types are documented in [LLM clients, tasks, and results](#llm-clients-tasks-and-results).
 

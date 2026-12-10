@@ -7,8 +7,15 @@ managed = true
 package = true
 no-build-package = ["nemotron-ocr"]
 # The complete dependency graph, including `local`, must resolve on both Linux
-# architectures. Windows x64 and macOS x64/ARM64 support only the base install
+# architectures. Windows x64 and macOS ARM64 support only the base install
 # and are validated separately by CI.
+# Limit universal resolution to supported platforms; vendor dependencies on
+# unsupported architectures can otherwise conflict with the inference stack.
+environments = [
+  "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')",
+  "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 required-environments = [
   "sys_platform == 'linux' and platform_machine == 'x86_64'",
   "sys_platform == 'linux' and platform_machine == 'aarch64'",
@@ -24,8 +31,8 @@ override-dependencies = [
   "requests>=2.33.0",
   "idna>=3.15",
   "pydantic-settings>=2.14.2",
-  "vllm==0.25.1",
-  "transformers>=5.17.0",
+  "vllm==0.32.0; sys_platform == 'linux'",
+  "transformers>=5.17.0,<5.20",
   "ray>=2.56.1",
   "nltk>=3.10.3",
   "litellm>=1.102.0rc2",
@@ -57,10 +64,10 @@ classifiers = [
 dependencies = [
   # Core orchestration and framework
   "backoff",
+  "nvtx>=0.2.15",
   "ray[data,serve]>=2.56.1",
   "ffmpeg-python",
   "pandas>=2.0,<3",
-  "sqlglot>=30.0.0",
   "tqdm>=4.66.0",
   "typer>=0.12.0",
   "click>=8.2.0",
@@ -80,7 +87,7 @@ dependencies = [
   # HTTP clients
   "httpx>=0.27.0",
   "requests>=2.33.0",
-  "urllib3==2.7.0",
+  "urllib3>=2.8.0,<3",
   # Utilities
   "pydantic>=2.8.0",
   "rich>=13.7.0",
@@ -97,15 +104,15 @@ dependencies = [
   "nltk>=3.10.3",
   "markitdown",
   "langchain-nvidia-ai-endpoints>=1.4.0",
-  # Default VDB solution
+  # Default VDB solution; pylance writes worker-side Lance fragments and compacts tables.
   "lancedb",
+  "pylance>=13.0.0",
   # gRPC client for Parakeet/Riva ASR. Required for ASRCPUActor when it
   # targets the public NVCF Parakeet endpoint (the default) or any remote NIM.
   "nvidia-riva-client>=2.25.1",
   # Exact tokenizer-only TXT/HTML chunking (no transformers, torch, or weights).
-  # Transformers 5.12 uses tokenizers 0.22-0.23; newer local profiles select
-  # their stricter compatible tokenizer through the Transformers requirement.
-  "tokenizers>=0.22.0",
+  # Keep tokenizer-only installs compatible with the local vLLM stack.
+  "tokenizers>=0.23.2",
   "huggingface-hub>=0.34.0",
 ]
 
@@ -137,7 +144,6 @@ service = [
   "addict",
   "scikit-learn>=1.6.0",
   "psutil>=5.9.0",
-  "apscheduler>=3.10",
   # Audio resampling used by ParakeetClient
   "librosa>=0.10.2",
   # Explicitly avoid pulling older numba/llvmlite versions that precede python 3.12
@@ -145,17 +151,18 @@ service = [
 ]
 
 # ── Local model inference (GPU assumed; torch resolves to CUDA on Linux) ─────
-# Stable Nemotron extraction package selection for published local installs.
+# OCR requires a native-extension rebuild for the pinned Torch minor version.
+# Select the published Torch 2.13 build or a newer compatible OCR release.
 local = [
-  "transformers>=5.17.0,<6",
+  "transformers>=5.17.0,<5.20",
   "accelerate==1.15.0",
   "opencv-python-headless>=4.8.0",
-  "torch==2.11.0; sys_platform == 'linux'",
-  "torch==2.11.0; sys_platform == 'win32'",
-  "torch==2.11.0; sys_platform == 'darwin'",
-  "torchvision==0.26.0; sys_platform == 'linux'",
-  "torchvision==0.26.0; sys_platform == 'win32'",
-  "torchvision==0.26.0; sys_platform == 'darwin'",
+  "torch==2.13.0; sys_platform == 'linux'",
+  "torch==2.13.0; sys_platform == 'win32'",
+  "torch==2.13.0; sys_platform == 'darwin'",
+  "torchvision==0.28.0; sys_platform == 'linux'",
+  "torchvision==0.28.0; sys_platform == 'win32'",
+  "torchvision==0.28.0; sys_platform == 'darwin'",
   "tritonclient",
   "einops",
   "easydict",
@@ -165,17 +172,16 @@ local = [
   "albumentations==2.0.8",
   "nemotron-page-elements-v3>=3.0.1,<4",
   "nemotron-table-structure-v1>=1.0.0,<2",
-  "nemotron-ocr>=2.0.0,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "nemotron-ocr>=2.0.3,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "nvidia-ml-py",
-  "apscheduler>=3.10",
   "psutil>=5.9.0",
   # vLLM compiles CUDA kernels at runtime via torch inductor (requires Python.h).
   # Use a uv-managed Python (`uv python install 3.12`) so headers are available;
   # system Python installs typically omit them and will fail with InductorError.
-  "vllm==0.25.1; sys_platform == 'linux'",
-  # Keep the CUDA inference stack reproducible; vLLM 0.25.1 requires FlashInfer 0.6.13.
-  "flashinfer-cubin==0.6.13; sys_platform == 'linux'",
-  "flashinfer-python==0.6.13; sys_platform == 'linux'",
+  "vllm==0.32.0; sys_platform == 'linux'",
+  # Keep CUDA kernel packages aligned with the vLLM runtime.
+  "quack-kernels==0.6.5; sys_platform == 'linux'",
+  "flashinfer-python==0.7.0.post1; sys_platform == 'linux'",
 ]
 
 # ── Multimedia — audio/ASR and SVG rendering ────────────────────────────────
@@ -200,14 +206,6 @@ nemotron-parse = [
 
 # ── Independent extras ───────────────────────────────────────────────────────
 
-# SQL and graph storage backends (lancedb is in core deps).
-tabular = [
-  "duckdb>=1.2.0",
-  "duckdb-engine>=0.13.0",
-  "neo4j>=5.0",
-  "langgraph>=1.2.0",
-]
-
 # BEIR benchmarking and evaluation tools (not needed for production use).
 # Keep open-clip-torch here for compatibility with existing benchmark installs;
 # the production-facing Nemotron Parse path uses the dedicated extra above.
@@ -227,16 +225,21 @@ llm = [
 dev = [
   "build>=1.2.2",
   "pytest>=8.0.2",
+  "duckdb>=1.2.0",
 ]
 
 # ── Convenience: full install ─────────────────────────────────────────────────
 all = [
-  "nemo_retriever[service,local,multimedia,nemotron-parse,tabular,benchmarks,llm]",
+  "nemo_retriever[service,local,multimedia,nemotron-parse,benchmarks,llm]",
 ]
 
 [project.scripts]
 retriever = "nemo_retriever.__main__:main"
-retriever-harness = "nemo_retriever.harness:main"
+
+[project.entry-points."vllm.general_plugins"]
+nrl_nemotron35_embedding = "nemo_retriever.models.inference.nemotron35_vllm:register_nemotron35_vllm"
+nrl_nemotron35_parse = "nemo_retriever.models.inference.nemotron_parse35_vllm:register_nemotron_parse35_vllm"
+nrl_nemotron35_rerank = "nemo_retriever.models.inference.nemotron35_rerank_vllm:register_nemotron35_rerank_vllm"
 
 # uv-only developer install: include every published extra plus the published
 # dev extra, then overlay the prerelease Nemotron selection without exposing it
@@ -247,7 +250,7 @@ dev = [
   "nemo_retriever[dev]",
   "nemotron-page-elements-v3>=3.0.1.dev0,!=3.0.1,!=3.0.2,<4",
   "nemotron-table-structure-v1>=1.0.1.dev0,!=1.0.1,<2",
-  "nemotron-ocr>=2.0.1.dev0,!=2.0.1,!=2.0.2,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "nemotron-ocr>=2.0.3,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
 [tool.setuptools.dynamic]
@@ -272,7 +275,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "nemo_retriever._agentic.nemo_agent.prompts" = ["templates/**/*.j2"]
-"nemo_retriever.harness.portal" = ["static/**/*"]
 "nemo_retriever.service" = ["retriever-service.yaml"]
 "nemo_retriever.tools.skill_eval" = ["prompts/*.j2", "configs/*.yaml"]
 

@@ -18,9 +18,9 @@ from nemo_retriever.ingest.plan import (
     OcrVersionValue,
     TableOutputFormatValue,
 )
-from nemo_retriever.models import NEMOTRON_3_EMBED_MODEL
+from nemo_retriever.models import NEMOTRON_35_EMBED_MODEL
 
-DEFAULT_EMBED_MODEL = NEMOTRON_3_EMBED_MODEL
+DEFAULT_EMBED_MODEL = NEMOTRON_35_EMBED_MODEL
 DEFAULT_CAPTION_MODEL = CaptionParams().model_name
 
 DocumentsArgument = Annotated[
@@ -31,7 +31,7 @@ ProfileOption = Annotated[
     IngestProfileValue,
     typer.Option(
         "--profile",
-        help="Ingest profile: auto or fast-text. Use fast-text for large text-only PDF fallback.",
+        help="Ingest profile: auto.",
     ),
 ]
 LanceDbUriOption = Annotated[
@@ -51,9 +51,10 @@ MethodOption = Annotated[
     typer.Option(
         "--method",
         help=(
-            "PDF text extraction method: pdfium uses native PDF text only; pdfium_hybrid uses native text "
+            "How PDF pages are read: pdfium uses native PDF text only; pdfium_hybrid uses native text "
             "with OCR for scanned pages (the auto-profile default); ocr uses OCR for every page; "
-            "nemotron_parse uses the Nemotron Parse visual extraction path."
+            "nemotron_parse uses Nemotron Parse, which also extracts the enabled tables, charts, and "
+            "infographics. The --extract-* flags choose which content types to extract."
         ),
     ),
 ]
@@ -64,7 +65,13 @@ ExtractTextOption = Annotated[
 ]
 ExtractImagesOption = Annotated[
     bool | None,
-    typer.Option("--extract-images/--no-extract-images", help="Enable or disable PDF image extraction."),
+    typer.Option(
+        "--extract-images/--no-extract-images",
+        help=(
+            "Enable or disable PDF image-region crops. "
+            "Default: on only when captioning, dedup, or the image store reads them."
+        ),
+    ),
 ]
 ExtractNestedImagesOption = Annotated[
     bool | None,
@@ -83,7 +90,9 @@ ExtractChartsOption = Annotated[
 ]
 ExtractInfographicsOption = Annotated[
     bool | None,
-    typer.Option("--extract-infographics", help="Enable PDF infographic extraction."),
+    typer.Option(
+        "--extract-infographics/--no-extract-infographics", help="Enable or disable PDF infographic extraction."
+    ),
 ]
 ExtractPageAsImageOption = Annotated[
     bool | None,
@@ -289,7 +298,10 @@ EmbedModelNameOption = Annotated[
     typer.Option(
         "--embed-model-name",
         envvar="EMBED_MODEL_NAME",
-        help=f"Optional embedding model name override. Defaults to {DEFAULT_EMBED_MODEL} when omitted.",
+        help=(
+            "Optional embedding model override. Local inference defaults to Nemotron 3.5 Embed 1B "
+            f"(NVFP4 on supported vLLM GPUs, BF16 otherwise); remote defaults to {DEFAULT_EMBED_MODEL}."
+        ),
     ),
 ]
 EmbedModelProviderPrefixOption = Annotated[

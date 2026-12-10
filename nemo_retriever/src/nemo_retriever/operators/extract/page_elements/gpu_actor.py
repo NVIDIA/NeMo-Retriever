@@ -6,8 +6,10 @@ from __future__ import annotations
 
 from typing import Any
 
+import nvtx
 import pandas as pd
 
+from nemo_retriever.common import nvtx_layers
 from nemo_retriever.operators.abstract_operator import AbstractOperator
 from nemo_retriever.operators.gpu_operator import GPUOperator
 from nemo_retriever.models.nim.nim import NIMClient
@@ -22,8 +24,10 @@ class PageElementDetectionActor(AbstractOperator, GPUOperator):
       ds = ds.map_batches(PageElementDetectionActor, fn_constructor_kwargs={...}, batch_format="pandas")
     """
 
+    @nvtx.annotate("nrl.batch::page_elements.startup", color="blue")
     def __init__(self, **detect_kwargs: Any) -> None:
         super().__init__(**detect_kwargs)
+        nvtx_layers.install("page_elements")
         self.detect_kwargs = dict(detect_kwargs)
         invoke_url = (
             str(self.detect_kwargs.get("page_elements_invoke_url") or "").strip()
@@ -46,6 +50,7 @@ class PageElementDetectionActor(AbstractOperator, GPUOperator):
     def preprocess(self, data: Any, **kwargs: Any) -> Any:
         return data
 
+    @nvtx.annotate("nrl.batch::page_elements.batch", color="blue")
     def process(self, data: Any, **kwargs: Any) -> Any:
         return detect_page_elements_v3(
             data,

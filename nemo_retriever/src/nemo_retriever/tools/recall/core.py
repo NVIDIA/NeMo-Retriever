@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from nemo_retriever.models import NEMOTRON_3_EMBED_MODEL, VL_RERANK_MODEL
+from nemo_retriever.models import NEMOTRON_35_EMBED_MODEL, VL_RERANK_MODEL
 from nemo_retriever.graph.retriever import Retriever
 
 logger = logging.getLogger(__name__)
@@ -136,7 +136,7 @@ def print_run_summary(
 class RecallConfig:
     vdb_op: str = "lancedb"
     vdb_kwargs: dict[str, Any] = field(default_factory=dict)
-    query_embedder: str = NEMOTRON_3_EMBED_MODEL
+    query_embedder: str | None = None
     embedding_http_endpoint: Optional[str] = None
     embedding_grpc_endpoint: Optional[str] = None
     embedding_endpoint: Optional[str] = None
@@ -584,8 +584,8 @@ def retrieve_and_score(
     queries = df_query["query"].astype(str).tolist()
     gold = df_query["golden_answer"].astype(str).tolist()
     vdb_inner = dict(cfg.vdb_kwargs or {})
-    query_embedder = str(cfg.query_embedder or NEMOTRON_3_EMBED_MODEL)
     embedding_endpoint, embedding_use_grpc = _resolve_embedding_endpoint(cfg)
+    query_embedder = cfg.query_embedder or (NEMOTRON_35_EMBED_MODEL if embedding_endpoint else None)
     if embedding_use_grpc:
         raise ValueError(
             "RecallConfig gRPC query embedding is not supported with the graph-based Retriever. "

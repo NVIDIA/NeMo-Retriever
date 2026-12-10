@@ -43,7 +43,7 @@ def test_parquet_text_actor_projects_only_retrieval_columns_and_builds_metadata(
     assert "content" not in metadata
     assert metadata["content_metadata"] == {"type": "text", "id": "<urn:uuid:example>"}
     row = result.iloc[0].to_dict()
-    row["metadata"]["embedding"] = [0.1, 0.2]
+    row["embedding"] = [0.1, 0.2]
     canonical = to_client_vdb_records(pd.DataFrame([row]))[0][0]
     assert canonical["metadata"]["content"] == "useful text"
 

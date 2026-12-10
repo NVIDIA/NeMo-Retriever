@@ -9,9 +9,13 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from pydantic import ValidationError
 
 from nemo_retriever.common.schemas.collections import QueryHit
@@ -39,6 +43,21 @@ def normalize_content_type(value: Any) -> str | None:
     """Return the canonical public modality for an extracted content type."""
     normalized = str(value or "").strip().lower()
     return _CONTENT_TYPE_ALIASES.get(normalized, normalized) or None
+
+
+def embedding_vector(value: Any) -> list[float] | None:
+    """Return a nonempty embedding as a Python list (values are not rescaled), else ``None``.
+
+    Args:
+        value: A list, tuple, or NumPy array; pandas ``iterrows`` yields arrays for list columns.
+    """
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    elif isinstance(value, tuple):
+        value = list(value)
+    if not isinstance(value, list) or not value:
+        return None
+    return value
 
 
 class RetrievalContractError(RuntimeError):
@@ -148,25 +167,8 @@ class RetrievalHit(TypedDict, total=False):
     content_sha256: str
 
 
-def _embedding_from_graph_row(row: dict[str, Any], metadata: dict[str, Any]) -> Any:
-    if metadata.get("embedding") is not None:
-        embedding = metadata["embedding"]
-    else:
-        payload = row.get("text_embeddings_1b_v2")
-        embedding = payload.get("embedding") if isinstance(payload, dict) else None
-
-    if not isinstance(embedding, list):
-        to_numpy = getattr(embedding, "to_numpy", None)
-        if callable(to_numpy):
-            embedding = to_numpy()
-        tolist = getattr(embedding, "tolist", None)
-        if callable(tolist):
-            embedding = tolist()
-        elif isinstance(embedding, tuple):
-            embedding = list(embedding)
-    if isinstance(embedding, list) and not embedding:
-        return None
-    return embedding
+def _embedding_from_graph_row(row: dict[str, Any], *, embedding_column: str = "embedding") -> list[float] | None:
+    return embedding_vector(row.get(embedding_column))
 
 
 def _first_str(*values: Any) -> str:
@@ -286,13 +288,26 @@ def _derive_fidelity(content_type: Any, metadata: dict[str, Any], content_metada
     return None
 
 
-def _client_record_from_graph_row(row: dict[str, Any], *, require_embedding: bool = True) -> dict[str, Any] | None:
-    metadata = _dict_or_empty(row.get("metadata"))
-
-    embedding = _embedding_from_graph_row(row, metadata)
-    text = _text_from_graph_row(row)
+def _client_record_from_graph_row(
+    row: dict[str, Any],
+    *,
+    require_embedding: bool = True,
+    embedding_column: str = "embedding",
+) -> dict[str, Any] | None:
+    embedding = _embedding_from_graph_row(row, embedding_column=embedding_column)
     if require_embedding and embedding is None:
         return None
+    record = _client_record_without_vector(row, require_embedding=require_embedding)
+    if record is not None and embedding is not None:
+        record["metadata"]["embedding"] = embedding
+    return record
+
+
+def _client_record_without_vector(row: dict[str, Any], *, require_embedding: bool = True) -> dict[str, Any] | None:
+    """Build the canonical record for a row whose vector, if any, is handled by the caller."""
+    metadata = _dict_or_empty(row.get("metadata"))
+
+    text = _text_from_graph_row(row)
     image_only = require_embedding and text is None and _is_image_backed_row(row)
     if text is None and not image_only:
         return None
@@ -342,8 +357,7 @@ def _client_record_from_graph_row(row: dict[str, Any], *, require_embedding: boo
         source_metadata.setdefault("source_name", source_name)
 
     record_metadata = dict(metadata)
-    if embedding is not None:
-        record_metadata["embedding"] = embedding
+    record_metadata.pop("embedding", None)
     record_metadata["content"] = "" if text is None else text
     record_metadata["content_metadata"] = content_metadata
     record_metadata["source_metadata"] = source_metadata
@@ -352,10 +366,13 @@ def _client_record_from_graph_row(row: dict[str, Any], *, require_embedding: boo
     return {"document_type": str(document_type), "metadata": record_metadata}
 
 
-def _row_has_uploadable_content_without_embedding(row: dict[str, Any]) -> bool:
+def _row_has_uploadable_content_without_embedding(
+    row: dict[str, Any],
+    embedding: list[float] | None,
+) -> bool:
     """Return whether a searchable graph row is missing its dense embedding."""
     metadata = _dict_or_empty(row.get("metadata"))
-    if _embedding_from_graph_row(row, metadata) is not None:
+    if embedding is not None:
         return False
     if _text_from_graph_row(row) is not None:
         return True
@@ -383,6 +400,15 @@ def _stage_error_field(path: Any) -> str:
     return "error"
 
 
+def _row_stage_errors(row: dict[str, Any], *, embedding_column: str = "embedding") -> list[dict[str, Any]]:
+    errors = list(iter_stage_errors_from_value(row))
+    error_column = f"{embedding_column}_error"
+    embedding_error = row.get(error_column)
+    if isinstance(embedding_error, str) and embedding_error.strip():
+        errors.append({"path": error_column, "error": embedding_error})
+    return errors
+
+
 def _raise_for_empty_vdb_conversion(
     *,
     row_count: int,
@@ -403,64 +429,234 @@ def _raise_for_empty_vdb_conversion(
         raise VdbUploadError(
             "vdb_upload requires embedded records, but no embeddings were found. "
             f"Received {row_count} nonempty row(s); rejection reasons: {summary}. "
-            "Add an embed stage or provide a supported embedding column."
+            "Add an embed stage or provide vectors in the `embedding` column."
         )
     raise VdbUploadError(
         f"vdb_upload received {row_count} row(s), but none were uploadable; rejection reasons: {summary}."
     )
 
 
-def _iter_client_vdb_records(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+class ConversionTally:
+    """Count graph rows that produced no record and raise the stream's fail-closed errors."""
+
+    def __init__(self, *, embedding_column: str) -> None:
+        self._embedding_column = embedding_column
+        self.row_count = 0
+        self.converted_count = 0
+        self._upstream_error_count = 0
+        self._upstream_error_fields: Counter[str] = Counter()
+        self._rejection_reasons: Counter[str] = Counter()
+        self._missing_embeddings = 0
+
+    def reject(self, row: dict[str, Any], *, has_embedding: bool) -> None:
+        """Count one graph row that produced no record, by reason (stage error, missing embedding, no content)."""
+        missing_embedding = not has_embedding and _row_has_uploadable_content_without_embedding(row, None)
+        if missing_embedding:
+            self._missing_embeddings += 1
+
+        upstream_errors = _row_stage_errors(row, embedding_column=self._embedding_column)
+        if upstream_errors:
+            self._upstream_error_count += len(upstream_errors)
+            self._upstream_error_fields.update(_stage_error_field(error.get("path")) for error in upstream_errors)
+        else:
+            reason = "missing embedding" if missing_embedding else "missing searchable text or image backing"
+            self._rejection_reasons[reason] += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        """JSON-safe counts, so a worker can hand its tally to the driver."""
+        return {
+            "row_count": self.row_count,
+            "converted_count": self.converted_count,
+            "upstream_error_count": self._upstream_error_count,
+            "upstream_error_fields": dict(self._upstream_error_fields),
+            "rejection_reasons": dict(self._rejection_reasons),
+            "missing_embeddings": self._missing_embeddings,
+        }
+
+    def absorb(self, snapshot: dict[str, Any]) -> None:
+        """Add another tally's :meth:`snapshot` to this one."""
+        self.row_count += int(snapshot["row_count"])
+        self.converted_count += int(snapshot["converted_count"])
+        self._upstream_error_count += int(snapshot["upstream_error_count"])
+        self._upstream_error_fields.update(snapshot["upstream_error_fields"])
+        self._rejection_reasons.update(snapshot["rejection_reasons"])
+        self._missing_embeddings += int(snapshot["missing_embeddings"])
+
+    def finish(self) -> None:
+        """Apply the fail-closed rules to the counts so far.
+
+        Raises:
+            VdbUploadError: searchable rows are missing embeddings while other rows converted, or rows
+                arrived and none of them converted.
+        """
+        if self.converted_count and self._missing_embeddings:
+            raise VdbUploadError(
+                "vdb_upload is refusing a partial write because searchable rows are missing embeddings: "
+                f"input rows={self.row_count}, uploadable rows={self.converted_count}, "
+                f"missing embedding={self._missing_embeddings}."
+            )
+        if self.row_count and not self.converted_count:
+            _raise_for_empty_vdb_conversion(
+                row_count=self.row_count,
+                upstream_error_count=self._upstream_error_count,
+                upstream_error_fields=self._upstream_error_fields,
+                rejection_reasons=self._rejection_reasons,
+            )
+
+
+def _iter_client_vdb_records(
+    rows: Iterable[dict[str, Any]],
+    *,
+    embedding_column: str = "embedding",
+    tally: ConversionTally | None = None,
+) -> Iterator[dict[str, Any]]:
     """Lazily convert graph rows into individual canonical NRL records.
 
     Rows without searchable content are skipped. Missing embeddings fail the
-    stream on exhaustion, matching :func:`to_client_vdb_records`.
+    stream on exhaustion, matching :func:`to_client_vdb_records`. A caller that
+    passes ``tally`` applies the fail-closed rules itself, over every partition.
     """
 
-    row_count = 0
-    converted_count = 0
-    upstream_error_count = 0
-    upstream_error_fields: Counter[str] = Counter()
-    rejection_reasons: Counter[str] = Counter()
-    missing_embeddings = 0
-
+    owns_tally = tally is None
+    tally = tally or ConversionTally(embedding_column=embedding_column)
     for row in rows:
         if not isinstance(row, dict):
             continue
-        row_count += 1
-        record = _client_record_from_graph_row(row)
+        tally.row_count += 1
+        record = _client_record_from_graph_row(row, embedding_column=embedding_column)
         if record is not None:
-            converted_count += 1
+            tally.converted_count += 1
             yield record
             continue
+        embedding = _embedding_from_graph_row(row, embedding_column=embedding_column)
+        tally.reject(row, has_embedding=embedding is not None)
+    if owns_tally:
+        tally.finish()
 
-        missing_embedding = _row_has_uploadable_content_without_embedding(row)
-        if missing_embedding:
-            missing_embeddings += 1
 
-        upstream_errors = list(iter_stage_errors_from_value(row))
-        if upstream_errors:
-            upstream_error_count += len(upstream_errors)
-            upstream_error_fields.update(_stage_error_field(error.get("path")) for error in upstream_errors)
-        else:
-            reason = "missing embedding" if missing_embedding else "missing searchable text or image backing"
-            rejection_reasons[reason] += 1
+@dataclass(frozen=True, slots=True)
+class CanonicalRecordBatch:
+    """Canonical NRL records whose dense vectors stay in one Arrow column.
 
-    if converted_count and missing_embeddings:
-        raise VdbUploadError(
-            "vdb_upload is refusing a partial write because searchable rows are missing embeddings: "
-            f"input rows={row_count}, uploadable rows={converted_count}, missing embedding={missing_embeddings}."
+    ``records[i]`` has no ``metadata["embedding"]``; its vector is ``vectors[i]``,
+    a non-null, non-empty ``list<float>`` value. Backends that set
+    ``worker_write_batches`` receive these in ``write_partition`` instead of record dictionaries,
+    so a vector is never expanded into Python floats on the way to storage.
+    """
+
+    records: list[dict[str, Any]]
+    vectors: pa.Array
+
+
+def _deferred_float_text(item: Any) -> str | None:
+    """Spell one embedding element so Arrow's string-to-float cast reproduces ``float(item)``."""
+
+    if item is None or isinstance(item, str):
+        return item
+    try:
+        return repr(float(item))
+    except (TypeError, ValueError):
+        return str(item)
+
+
+def embedding_arrow_column(values: Any, *, length: int) -> pa.Array:
+    """Return an embedding column as a ``list`` Arrow array with one slot per row.
+
+    Arrow-backed pandas columns are taken as they are, without touching rows.
+    Anything else is normalized per row with :func:`embedding_vector`, so empty
+    and non-list values become null slots, matching the record path.
+
+    Args:
+        values: One embedding column: a pandas ``Series`` (Arrow-backed or
+            object dtype), an Arrow array, or any iterable of per-row vectors.
+        length: Row count of the batch, used when no row carries a vector.
+
+    Returns:
+        A ``list<float>`` array, or ``list<string>`` when an object column
+        contains string elements; the LanceDB policy casts those to floats after
+        its width check, in the order the record path applies ``float()``.
+        Null slots mark rows without an embedding.
+    """
+    backing = getattr(values, "array", values)
+    if callable(getattr(backing, "__arrow_array__", None)):
+        column = pa.array(backing)
+        if isinstance(column, pa.ChunkedArray):
+            column = column.combine_chunks()
+        if (
+            pa.types.is_list(column.type)
+            or pa.types.is_large_list(column.type)
+            or pa.types.is_fixed_size_list(column.type)
+        ):
+            return column
+        values = column.to_pylist()
+    vectors = [embedding_vector(value) for value in values]
+    if any(isinstance(item, str) for vector in vectors if vector for item in vector):
+        return pa.array(
+            [None if vector is None else [_deferred_float_text(item) for item in vector] for vector in vectors],
+            type=pa.list_(pa.string()),
         )
-    if row_count and not converted_count:
-        _raise_for_empty_vdb_conversion(
-            row_count=row_count,
-            upstream_error_count=upstream_error_count,
-            upstream_error_fields=upstream_error_fields,
-            rejection_reasons=rejection_reasons,
-        )
+    return pa.array(vectors, type=pa.list_(pa.float64()))
 
 
-def to_client_vdb_records(rows: Any) -> list[list[dict[str, Any]]]:
+def iter_canonical_record_batches(
+    batches: Iterable[tuple[list[dict[str, Any]], pa.Array]],
+    *,
+    embedding_column: str = "embedding",
+    tally: ConversionTally | None = None,
+) -> Iterator[CanonicalRecordBatch]:
+    """Lazily convert graph row batches into :class:`CanonicalRecordBatch` values.
+
+    Each input item pairs graph rows (without their embedding column) with the
+    aligned embedding column from :func:`embedding_arrow_column`. Row selection and
+    the fail-closed errors match :func:`_iter_client_vdb_records` exactly.
+
+    Args:
+        batches: Pairs of ``(rows, vectors)``; ``vectors[i]`` is row ``i``'s
+            embedding or null.
+        embedding_column: Name of the embedding column, used to find upstream
+            ``{embedding_column}_error`` messages for the error summary.
+        tally: Counts into this tally and leaves ``finish()`` to the caller, for
+            inputs that are only one partition of a larger upload.
+
+    Yields:
+        One :class:`CanonicalRecordBatch` per input item that still has
+        uploadable rows; rows without text or image backing are dropped and
+        counted.
+
+    Raises:
+        ValueError: If ``rows`` and ``vectors`` differ in length.
+        VdbUploadError: On exhaustion, if searchable rows lacked embeddings
+            while others had them (no partial write), or if no row converted.
+    """
+
+    finish = tally is None
+    if tally is None:
+        tally = ConversionTally(embedding_column=embedding_column)
+    for rows, vectors in batches:
+        if len(rows) != len(vectors):
+            raise ValueError(f"Embedding column has {len(vectors)} rows but the batch has {len(rows)}")
+        present = pc.greater(pc.fill_null(pc.list_value_length(vectors), 0), 0).to_numpy(zero_copy_only=False)
+        records: list[dict[str, Any]] = []
+        indices: list[int] = []
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            tally.row_count += 1
+            has_embedding = bool(present[index])
+            record = _client_record_without_vector(row) if has_embedding else None
+            if record is None:
+                tally.reject(row, has_embedding=has_embedding)
+                continue
+            tally.converted_count += 1
+            records.append(record)
+            indices.append(index)
+        if records:
+            yield CanonicalRecordBatch(records, vectors.take(pa.array(indices, type=pa.int64())))
+    if finish:
+        tally.finish()
+
+
+def to_client_vdb_records(rows: Any, *, embedding_column: str = "embedding") -> list[list[dict[str, Any]]]:
     """Convert graph-ingest rows into the nested record shape expected by client VDBs.
 
     Dense rows require an embedding and either nonblank text or concrete image backing.
@@ -475,7 +671,13 @@ def to_client_vdb_records(rows: Any) -> list[list[dict[str, Any]]]:
     if isinstance(rows, list) and all(isinstance(batch, list) for batch in rows):
         nonempty_batches = [batch for batch in rows if batch]
         canonical_records = [record for batch in nonempty_batches for record in batch if isinstance(record, dict)]
-        missing_embeddings = sum(_row_has_uploadable_content_without_embedding(record) for record in canonical_records)
+        missing_embeddings = sum(
+            _row_has_uploadable_content_without_embedding(
+                record,
+                embedding_vector(_dict_or_empty(record.get("metadata")).get("embedding")),
+            )
+            for record in canonical_records
+        )
         if missing_embeddings:
             raise VdbUploadError(
                 "vdb_upload is refusing canonical records with missing embeddings: "
@@ -490,19 +692,34 @@ def to_client_vdb_records(rows: Any) -> list[list[dict[str, Any]]]:
     # Walrus: bind conversion once per row — a plain ``if f(row)`` + ``f(row)`` list comp
     # would call _client_record_from_graph_row twice per row on large datasets.
     # isinstance(row, dict): plain lists are not normalized like DataFrame rows; skip None/Series/etc.
-    inner = [record for row in graph_rows if (record := _client_record_from_graph_row(row)) is not None]
-    missing_embeddings = sum(_row_has_uploadable_content_without_embedding(row) for row in graph_rows)
+    inner = [
+        record
+        for row in graph_rows
+        if (record := _client_record_from_graph_row(row, embedding_column=embedding_column)) is not None
+    ]
+    missing_embeddings = sum(
+        _row_has_uploadable_content_without_embedding(
+            row,
+            _embedding_from_graph_row(row, embedding_column=embedding_column),
+        )
+        for row in graph_rows
+    )
     if inner and missing_embeddings:
         raise VdbUploadError(
             "vdb_upload is refusing a partial write because searchable rows are missing embeddings: "
             f"input rows={len(graph_rows)}, uploadable rows={len(inner)}, missing embedding={missing_embeddings}."
         )
     if not inner and graph_rows:
-        upstream_errors = [error for row in graph_rows for error in iter_stage_errors_from_value(row)]
+        upstream_errors = [
+            error for row in graph_rows for error in _row_stage_errors(row, embedding_column=embedding_column)
+        ]
         rejection_reasons = Counter(
             (
                 "missing embedding"
-                if _row_has_uploadable_content_without_embedding(row)
+                if _row_has_uploadable_content_without_embedding(
+                    row,
+                    _embedding_from_graph_row(row, embedding_column=embedding_column),
+                )
                 else "missing searchable text or image backing"
             )
             for row in graph_rows

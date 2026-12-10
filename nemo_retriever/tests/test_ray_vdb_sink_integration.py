@@ -17,6 +17,7 @@ lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
 from nemo_retriever.graph.executor import RayDataExecutor
 from nemo_retriever.graph.pipeline_graph import Graph
+from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.operators.abstract_operator import AbstractOperator
 from nemo_retriever.operators.vdb import IngestVdbOperator
 
@@ -24,10 +25,8 @@ _GRAPH_SCHEMA = pa.schema(
     [
         pa.field("block_id", pa.int64()),
         pa.field("text", pa.string()),
-        pa.field(
-            "text_embeddings_1b_v2",
-            pa.struct([pa.field("embedding", pa.list_(pa.float32()))]),
-        ),
+        pa.field("embedding", pa.list_(pa.float32())),
+        pa.field("embedding_error", pa.string()),
         pa.field("source_id", pa.string()),
         pa.field("page_number", pa.int64()),
         pa.field(
@@ -58,7 +57,7 @@ def _source_table(block_id: int) -> pa.Table:
             {
                 "block_id": block_id,
                 "text": f"chunk-{row_id}",
-                "text_embeddings_1b_v2": {"embedding": [float(row_id), 1.0]},
+                "embedding": [float(row_id), 1.0],
                 "source_id": f"/tmp/doc-{row_id}.pdf",
                 "page_number": row_id,
                 "metadata": {
@@ -76,7 +75,20 @@ def _source_table(block_id: int) -> pa.Table:
 
 
 @pytest.mark.integration
-def test_ray_streams_three_blocks_into_real_lancedb_and_preserves_contract(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "entry_point,options,downstream",
+    [
+        ("executor", {}, False),
+        ("executor", {"return_results": None}, False),
+        ("executor", {"return_results": False}, False),
+        ("executor", {"return_results": True}, True),
+        ("executor", {}, True),
+        ("fluent", {}, False),
+    ],
+)
+def test_ray_streams_three_blocks_into_real_lancedb_and_preserves_contract(
+    tmp_path, monkeypatch, entry_point, options, downstream
+) -> None:
     """Streaming ingest avoids the global sink barrier and executes in order once."""
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -84,7 +96,7 @@ def test_ray_streams_three_blocks_into_real_lancedb_and_preserves_contract(tmp_p
 
     if ray.is_initialized():
         ray.shutdown()
-    ray.init(num_cpus=4, num_gpus=0, include_dashboard=False, log_to_driver=False)
+    ray.init(address="local", num_cpus=4, num_gpus=0, include_dashboard=False, log_to_driver=False)
 
     try:
 
@@ -129,21 +141,19 @@ def test_ray_streams_three_blocks_into_real_lancedb_and_preserves_contract(tmp_p
             def postprocess(self, data, **kwargs):
                 return data
 
-        graph = (
-            Graph()
-            >> IngestVdbOperator(
-                vdb_op="lancedb",
-                vdb_kwargs={
-                    "uri": str(tmp_path),
-                    "table_name": "chunks",
-                    "vector_dim": 2,
-                    "overwrite": True,
-                    "build_index": False,
-                    "stream_batch_bytes": 512,
-                },
-            )
-            >> RequireFinalizedWrite()
+        graph = Graph() >> IngestVdbOperator(
+            vdb_op="lancedb",
+            vdb_kwargs={
+                "uri": str(tmp_path),
+                "table_name": "chunks",
+                "vector_dim": 2,
+                "overwrite": True,
+                "build_index": False,
+                "stream_batch_bytes": 512,
+            },
         )
+        if downstream:
+            graph = graph >> RequireFinalizedWrite()
         executor = RayDataExecutor(graph)
 
         lazy = executor.build_dataset(dataset)
@@ -160,14 +170,24 @@ def test_ray_streams_three_blocks_into_real_lancedb_and_preserves_contract(tmp_p
 
         monkeypatch.setattr(ray.data.Dataset, "repartition", reject_global_repartition)
 
-        result = executor.ingest(dataset)
+        if entry_point == "fluent":
+            ingestor = GraphIngestor(run_mode="batch").texts(["source"]).vdb_upload()
+            monkeypatch.setattr("nemo_retriever.ingestor.graph_ingestor.build_graph", lambda **_kwargs: graph)
+            monkeypatch.setattr(ingestor, "_inline_text_dataset", lambda _data: dataset)
+            result = ingestor.ingest(**options)
+            assert ingestor.get_dataset() is result
+        else:
+            result = executor.ingest(dataset, **options)
 
         assert Counter(ray.get(completed.completed_blocks.remote())) == Counter({0: 1, 1: 1, 2: 1})
 
-        assert result["page_number"].tolist() == list(range(6))
-        assert result["text"].tolist() == [f"chunk-{row_id}" for row_id in range(6)]
-        assert result["result_only"].tolist() == [f"not-stored-{row_id}" for row_id in range(6)]
-        assert result["after_sink"].tolist() == [True] * 6
+        if downstream or options.get("return_results") is True:
+            assert result["page_number"].tolist() == list(range(6))
+            assert result["text"].tolist() == [f"chunk-{row_id}" for row_id in range(6)]
+            assert result["result_only"].tolist() == [f"not-stored-{row_id}" for row_id in range(6)]
+            assert result["after_sink"].tolist() == [True] * 6
+        else:
+            assert result.to_dict("records") == [{"input_rows": 6, "submitted_records": 6}]
 
         stored_table = lancedb.connect(str(tmp_path)).open_table("chunks")
         stored = stored_table.to_arrow().sort_by("id")
@@ -208,11 +228,7 @@ def test_ray_prepares_vdb_batches_in_parallel_and_writes_arrow_native(tmp_path, 
 
         result = executor.ingest(dataset)
 
-        assert result.empty
-        stats = executor._last_stream_ingest_stats
-        assert stats["rows"] == 6
-        assert stats["operator_timings"]["converted_records"] == 6
-        assert stats["operator_timings"]["prepared_arrow"] is True
+        assert result.to_dict("records") == [{"input_rows": 6, "submitted_records": 6}]
         stored = lancedb.connect(str(tmp_path)).open_table("prepared_chunks").to_arrow().sort_by("id")
         assert stored.column_names == ["vector", "text", "metadata", "source", "id"]
         assert stored.column("id").to_pylist() == [f"row-{row_id}" for row_id in range(6)]
@@ -254,15 +270,8 @@ def test_ray_spools_prepared_batches_and_removes_consumed_files(tmp_path, monkey
             stream_ingest_spool_max_bytes=1 << 20,
         )
 
-        result = executor.ingest(dataset)
-
-        assert result.empty
-        stats = executor._last_stream_ingest_stats
-        assert stats["rows"] == 12
-        assert stats["spooled_batches"] > 0
-        assert stats["spooled_bytes"] > 0
-        assert list(spool_root.iterdir()) == []
-        stored = lancedb.connect(str(tmp_path / "lancedb")).open_table("spooled_chunks")
-        assert stored.count_rows() == 12
+        with pytest.raises(ValueError, match="does not support acknowledged disk spooling"):
+            executor.ingest(dataset)
+        assert not spool_root.exists()
     finally:
         ray.shutdown()

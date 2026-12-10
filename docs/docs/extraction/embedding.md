@@ -1,18 +1,82 @@
 # Use Embedding with NeMo Retriever Library
 
-NeMo Retriever Library defaults to the text-only [Nemotron 3 Embed 1B](https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16) model. The logical model ID is `nvidia/nemotron-3-embed-1b`.
+## Local checkpoint defaults
 
-For local inference, the default `vllm` backend resolves that logical ID as follows:
+This development branch defaults to the Nemotron 3.5 Embed 1B family for local inference. These changes are not part of the documented 26.08.1 release.
 
-- On Blackwell systems where every visible CUDA device has compute capability 10.0 or later, it selects `nvidia/Nemotron-3-Embed-1B-NVFP4`.
-- On older GPUs, unknown devices, or systems without visible CUDA devices, it selects `nvidia/Nemotron-3-Embed-1B-BF16`.
-- When you explicitly select the `hf` backend, it selects the BF16 checkpoint because the NVFP4 checkpoint requires vLLM.
+This integration remains experimental while the checkpoints require private repository access. Validate retrieval quality on your data before deployment; successful model loading alone is not production retrieval validation.
 
-The BF16 and NVFP4 checkpoints share an embedding space. Validate retrieval quality on representative data before you change the precision used by an existing index.
+When you omit the local embedding model, the library selects a checkpoint as follows:
 
-The previous default, `nvidia/llama-nemotron-embed-vl-1b-v2`, does not share this embedding space. Before upgrading a persistent LanceDB index, back it up and follow [Keep the embedding model aligned](vdbs.md#lancedb-embedding-model-compatibility) to retain the old model or rebuild and re-ingest with the new default.
+- For in-process inference with the default `vllm` backend, it selects `nvidia/Nemotron-3.5-Embed-1B-NVFP4` when every visible CUDA device supports native NVFP4.
+- On other supported local GPUs, it selects `nvidia/Nemotron-3.5-Embed-1B-BF16`.
+- With the `hf` backend, it selects the BF16 checkpoint. The compressed-tensors NVFP4 checkpoint requires vLLM.
+- For single-node Ray batch GPU execution with `vllm`, automatic selection uses NVFP4 when every visible CUDA device has compute capability major 10 or later, and BF16 otherwise. Explicit Nemotron 3.5 precision checkpoint IDs remain unchanged.
 
-Helm deploys `nvcr.io/nim/nvidia/nemotron-3-embed-1b:2.2.2`. The NIM selects a supported NVFP4 or BF16 engine automatically. For NIM product details, refer to the [NeMo Retriever Text Embedding NIM documentation](https://docs.nvidia.com/nim/nemo-retriever/text-embedding/latest/overview.html).
+The default modality remains `text`. Nemotron 3.5 also supports `image` and `text_image` inputs when you explicitly select those modalities.
+
+The prerelease checkpoints require Hugging Face repository access. Set `HF_TOKEN` to a token from an account with access before loading them. Do not include tokens in source files or shared configuration.
+
+For Nemotron 3.5, local inference uses the checkpoint's processor and retrieval chat template for query and document formatting. Pass unformatted content; do not add `query: ` or `passage: ` yourself. By default, the local backends produce normalized, masked mean-pooled embeddings.
+
+The local adapters preserve the checkpoint's bidirectional text attention. The vLLM path registers an NRL-specific embedding model; it does not patch vendor model classes or change attention for unrelated models.
+
+The 1B checkpoints produce 2,048-dimensional vectors. This adapter supports only the checkpoint's full output dimension; reduced-dimension overrides are rejected.
+
+Before changing an existing index's model or precision, validate retrieval quality on representative data. Follow [Keep the embedding model aligned](vdbs.md#lancedb-embedding-model-compatibility) to retain its recorded model or rebuild and re-ingest with the new default.
+
+## Hosted embedding defaults
+
+Hosted embedding defaults to Nemotron 3.5 Embed 1B, with logical model ID `nvidia/nemotron-3.5-embed-1b`. A remote endpoint with no model name set uses the same default.
+
+When graph execution selects the CPU embedding actor without an explicit endpoint, it calls `https://integrate.api.nvidia.com/v1/embeddings`. This hosted fallback uses the same default and records that model on the index. Set `NVIDIA_API_KEY` or `NGC_API_KEY` before ingest.
+
+## Self-hosted Helm and development Compose defaults
+
+The current development Helm chart and Compose `nims-core` profile use
+`nvcr.io/nim/nvidia/nemotron-embed:latest`. This Helm change is unreleased.
+Helm uses `pullPolicy: Always` for the floating image tag.
+
+> **Compatible service image required.** Helm still defaults to the published
+> `nrl-service:26.8.2` image, which lacks the Nemotron 3.5 alias and revision pin.
+> Its embedding input policy rejects `nvidia/nemotron-3.5-embed-1b` before
+> passage or query inference. Build a service image from current source and set
+> `service.image.repository` and `service.image.tag`. For in-pod local models,
+> also use a compatible `service-gpu` build through `service.gpuImage`.
+> Refer to the [service image build instructions](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#1-service-image).
+> Validate ingestion and query embedding with that image. A compatible published
+> service release has not yet been validated for this development default.
+
+The native runtime automatically
+selects NVFP4 on supported GPUs and the BF16 checkpoint with FP16 execution
+on other supported GPUs. Helm `serviceConfig.vectordb.embedModel` and the
+Compose `nims-core.env` preset use `nvidia/nemotron-3.5-embed-1b` for ingestion
+and query embedding.
+This served alias does not select the checkpoint or precision.
+For client-side input validation and splitting, the library resolves the alias
+to the revision-pinned `nvidia/Nemotron-3.5-Embed-1B-BF16` tokenizer and input
+policy. HTTP embedding requests retain the served alias, including when the
+NIM selects NVFP4.
+The default modality remains `text`. Both deployments enable throughput mode,
+one GPU, and one engine stream per GPU, while retaining image batch and sequence
+limits.
+
+Helm requires NIM Operator 3.1.2 or newer. The operator owns the model path and
+mounts one PVC writable at `/model` and `/opt/cache`. Compose keeps separate
+persistent volumes at those paths. For Helm migration and runtime details, refer
+to [Native embedding NIM](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#native-embedding-nim).
+For development startup commands and cache configuration, refer to the
+[development Compose README](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/dev/compose/README.md#self-hosted-nim-profiles).
+
+Before migrating an existing Nemotron 3 index, back up its data and rebuild
+and re-ingest the affected tables or collections. Matching vector dimensions
+do not make embeddings from different models compatible. Follow
+[Keep the embedding model aligned](vdbs.md#lancedb-embedding-model-compatibility)
+and evaluate retrieval quality on representative data.
+Changing GPU hardware can change the selected checkpoint or precision.
+Validate retrieval quality and rebuild and re-ingest affected collections
+when their embedding model or precision changes, even if the API alias stays
+the same.
 
 ## Example with Default Text-Based Embedding { #example-with-default-text-based-embedding }
 
@@ -65,8 +129,7 @@ model or precision used by an existing index.
 
 For text inputs, including `text_image` inputs without an image, NeMo Retriever
 Library checks the complete formatted input against the embedding model's token
-limit. Image inputs and `text_image` inputs with an image are outside this
-text-splitting policy.
+limit. Local Nemotron 3.5 paired text-and-image inputs also use admission planning, as described below. Legacy and remote image-bearing inputs retain their existing behavior.
 The check includes the model's document or query prefix and special tokens.
 The default configured limits are 8,192 tokens for passages and 128 tokens for
 queries. If the checkpoint declares a smaller supported limit, the checkpoint
@@ -83,11 +146,45 @@ losslessly, not truncated.
 formatted embedding-input limit. `EmbedParams.query_max_length` controls the
 separate query limit.
 
+For remote requests using the model name `nvidia/nemotron-3.5-embed-1b`,
+`nvidia/Nemotron-3.5-Embed-1B-BF16`, or `nvidia/Nemotron-3.5-Embed-1B-NVFP4`, text
+admission also enforces a safety limit of 65,536 UTF-8 bytes per formatted input.
+The budget includes template escaping and the server-added prefix, even when
+your content already starts with that prefix.
+Token and byte limits are independent: text can fit the token budget and
+still require splitting. Unicode characters can occupy multiple UTF-8 bytes.
+Each split child fits both limits and preserves its exact source text.
+Increasing `max_length` does not raise this byte limit.
+
+With its default query graph, `Retriever` searches every split query chunk
+using the chunk's embedding and matching text for hybrid retrieval. It combines
+the chunk rankings for each original query with equal-weight reciprocal rank
+fusion: `score(hit) = sum(1 / (60 + rank))`, with ranks starting at 1.
+Each hit contributes at most once per chunk. Equal scores retain first-encounter
+order. Queries that do not split retain their existing ranking and scores.
+
+`Retriever.queries()` returns one result group per input query, in input order,
+including repeated identical inputs. `top_k` limits the final hits for each
+original query. When enabled, reranking runs after fusion and uses the original
+full query text. Caller-supplied query graphs and direct vector retrieval retain
+their own result contracts.
+
+For local Nemotron 3.5 `text_image` ingestion, `max_length` covers the combined retrieval template, expanded image tokens, and text. The default passage limit remains 8,192 tokens; it is not a separate text budget plus an image allowance.
+
+The library counts tokens with the checkpoint's processor before inference. If paired text does not fit, it splits the text losslessly and repeats the unchanged full image for every child row. Children preserve source and page metadata and receive the same `metadata["embedding_split"]` provenance described below. This policy does not crop images or truncate image tokens. Repeating an image can increase inference work and the number of stored vectors.
+
+Processor truncation is disabled for image-bearing admission and inference. The vLLM adapter rejects a request if its expanded token count differs from the checkpoint processor's admission count.
+
+If the image and template leave no text budget, planning raises an actionable error. Increase `max_length` within the checkpoint's supported maximum. Direct `embed_text_image()` calls cannot change the number of returned vectors and reject oversized pairs instead of splitting them.
+
 For a registered revision-pinned model, an explicitly revision-pinned model,
 or a local checkpoint, the library loads the tokenizer and prompt configuration
 for that exact model version. If the text does not fit, the library splits it
 into deterministic contiguous token ranges that fit. This split does not
 truncate text and occurs before either local or remote embedding.
+The tokenizer used for text counting and splitting disables checkpoint-defined
+truncation and padding so it measures the complete input. This does not change
+the inference tokenizer's settings.
 If the exact tokenizer, selected prompt prefix, or checkpoint-supported token
 limit is unavailable, embedding stage setup fails before inference rather than
 guessing an admission policy.
@@ -117,7 +214,7 @@ the JSON `metadata` field. After decoding that field, use
 A collection row's top-level `chunk_id` remains a storage key derived from the
 document, version, and row index; it is not the embedding child ID.
 
-Local and remote text embedding use the same prepared rows. When this client-side
+Local and remote text embedding both use prepared rows. When this client-side
 policy is active for a remote endpoint, text requests use `truncate="NONE"` so
 the endpoint cannot silently replace the client decision. Image-bearing inputs
 retain `truncate="END"`. For mixed `text_image` batches, the library sends
@@ -140,14 +237,34 @@ row, it also logs a summary with `input_rows`, `output_rows`, `overlength`,
 `split`, `split_children`, `truncated`, `failed`, `embedded`, and `unembedded`.
 The deterministic split policy reports `truncated=0`.
 
+## Local Nemotron 3.5 vLLM cache recovery { #local-vllm-multimodal-cache-recovery }
+
+Local Nemotron 3.5 embedding models with the `vllm` backend use the asynchronous embedding adapter.
+When a request through this adapter returns a retryable
+`multimodal_cache_miss` response, the adapter retries that request once.
+The retry reprocesses the original input with a fresh request ID and
+resends the image data without relying on cached processor references.
+Successful requests in the same batch are not repeated, and results retain
+their original input order. Recovery does not restart the engine, disable
+caching globally, discard inputs, or substitute embedding vectors.
+
+The asynchronous adapter raises `RuntimeError` for other error responses, including
+non-retryable cache misses, or when the retry still reports a cache miss.
+An embedding request that returns no output also raises `RuntimeError`.
+Check the vLLM engine logs for details. If the failure repeats, report it
+with those logs.
+Embedding validation and ingestion failure handling remain active. The vector
+database boundary still refuses mixed partial writes when searchable rows are
+missing embeddings.
+
 ## Example with Embedding Structured Elements as Text + Images { #example-with-embedding-structured-elements-as-text-images }
 
 It is common to process PDFs by embedding standard text as text and visual elements such as tables and charts as images.
 The following example enables the multimodal model to capture the spatial and structural information of the visual content.
 
-- Set `embed_model_name="nvidia/llama-nemotron-embed-vl-1b-v2"` to override the text-only default with the legacy multimodal model.
+- For local inference, the Nemotron 3.5 default supports combined text and images without a model override.
 - The `embed` method is configured with `embed_modality="text_image"` to embed the extracted tables and charts as images.
-- This configuration is more accurate than text only, with a performance cost.
+- Evaluate retrieval quality and throughput on your data before selecting this modality.
 
 For parameter details, refer to the [Python API guide](nemo-retriever-api-reference.md) (`create_ingestor` and `.embed()`).
 
@@ -159,13 +276,15 @@ ingestor = (
     .files("./data/*.pdf")
     .extract()
     .embed(
-        embed_model_name="nvidia/llama-nemotron-embed-vl-1b-v2",
         embed_modality="text_image",
     )
 )
 results = ingestor.ingest()
 ```
 
+For a remote endpoint, explicitly select a multimodal model that the endpoint supports.
+
+For CPU preparation concurrency and remote image request batch sizes, refer to [Tune embedding preparation and remote requests](performance_guide.md#tune-embedding-preparation-and-remote-requests).
 
 ## Example with Embedding Entire PDF Pages as Images { #example-with-embedding-entire-pdf-pages-as-images }
 
@@ -175,7 +294,7 @@ The following example extracts and embeds each page as an image.
 
 - Set `embed_modality="image"` to use the rendered page image as the embedding input.
 - Set `embed_granularity="page"` to create one result row for each PDF page.
-- Set `embed_model_name="nvidia/llama-nemotron-embed-vl-1b-v2"` to use the legacy multimodal model.
+- For local inference, use the multimodal Nemotron 3.5 default.
 
 These arguments work together. When you set both arguments, the pipeline
 enables page-image rendering during extraction, creates one row for each page,
@@ -192,7 +311,6 @@ ingestor = (
     .files("./data/*.pdf")
     .extract()
     .embed(
-        embed_model_name="nvidia/llama-nemotron-embed-vl-1b-v2",
         embed_modality="image",
         embed_granularity="page",
     )

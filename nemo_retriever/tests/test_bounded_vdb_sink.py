@@ -314,8 +314,8 @@ def test_conversion_failure_does_not_commit_a_partial_stream(tmp_path: Path) -> 
     backend = _backend(tmp_path)
     rows = pd.DataFrame(
         [
-            {"text": "embedded", "metadata": {"embedding": [1.0, 1.0]}},
-            {"text": "missing", "metadata": {"embedding": []}},
+            {"text": "embedded", "embedding": [1.0, 1.0]},
+            {"text": "missing", "embedding": None, "embedding_error": "embedding failed"},
         ]
     )
 
@@ -352,8 +352,6 @@ def test_stream_controls_are_rejected_by_legacy_mutations(tmp_path: Path, contro
 
     with pytest.raises(ValueError, match=message):
         backend.run([])
-    with pytest.raises(ValueError, match=message):
-        backend.put([])
 
 
 def test_stream_optimize_runs_after_the_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -378,10 +376,7 @@ def test_stream_optimize_runs_after_the_write(tmp_path: Path, monkeypatch: pytes
     assert _table(tmp_path).count_rows() == 2
 
 
-def test_stream_refreshes_cached_table_for_legacy_mutations(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_stream_refreshes_cached_table_for_legacy_mutations(tmp_path: Path) -> None:
     backend = _backend(tmp_path, overwrite=False)
     backend.run([_records(0, 1)])
     assert backend._open_table("chunks").count_rows() == 1
@@ -389,22 +384,10 @@ def test_stream_refreshes_cached_table_for_legacy_mutations(
     backend.stream_ingest(_records(1, 2))
     assert backend._open_table("chunks").count_rows() == 2
 
-    class ArrowTableView:
-        def __init__(self, table) -> None:
-            self.table = table
-
-        def to_table(self, *, columns, filter):
-            return self.table.to_arrow().select(columns)
-
-    table_type = type(backend._open_table("chunks"))
-    monkeypatch.setattr(table_type, "to_lance", lambda table, **kwargs: ArrowTableView(table))
-    counts = backend.put([[_record(1, text_prefix="updated")]])
     backend.run([_records(2, 3)])
 
     rows = {row["id"]: row for row in backend._open_table("chunks").to_arrow().to_pylist()}
-    assert counts["put"] == 1
     assert set(rows) == {"row-0", "row-1", "row-2"}
-    assert rows["row-1"]["text"].startswith("updated-1")
 
 
 @pytest.mark.parametrize(
@@ -870,7 +853,7 @@ def test_stream_waits_for_legacy_index_finalization_across_processes(tmp_path: P
     )
     streaming = context.Process(
         target=_writer_process,
-        args=(str(tmp_path), _records(20, 24)),
+        args=(str(tmp_path), _records(20, 28)),
         kwargs={
             "operation": "stream",
             "operation_id": None,
@@ -910,7 +893,7 @@ def test_stream_waits_for_legacy_index_finalization_across_processes(tmp_path: P
                 process.join(timeout=10)
 
     ids, _versions = _state(tmp_path)
-    expected_ids = [f"row-{row_id}" for row_id in [*range(4), *range(10, 14), *range(20, 24)]]
+    expected_ids = [f"row-{row_id}" for row_id in [*range(4), *range(10, 14), *range(20, 28)]]
     assert ids == sorted(expected_ids)
     table = _table(tmp_path)
     vector_index = next(index for index in table.list_indices() if tuple(index.columns) == ("vector",))

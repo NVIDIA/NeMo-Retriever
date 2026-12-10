@@ -291,6 +291,7 @@ def main() -> None:
     graph = Graph()
     if embedding_parquet_output is not None:
         parquet_output = EmbeddingParquetActor(
+            embedding_column=embed_params.output_column,
             vector_dim=args.vector_dim,
             embedding_model=args.model,
             embedding_revision=args.model_revision,
@@ -298,6 +299,7 @@ def main() -> None:
         graph.add_chain(parquet, embed, parquet_output)
     else:
         sink = IngestVdbOperator(
+            embedding_column=embed_params.output_column,
             vdb_op="lancedb",
             vdb_kwargs={
                 "uri": args.output,

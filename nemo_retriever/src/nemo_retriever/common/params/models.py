@@ -7,13 +7,12 @@ from __future__ import annotations
 import os
 import re
 import warnings
-from typing import Any, ClassVar, Literal, Optional, Tuple
+from typing import Annotated, Any, ClassVar, Literal, Optional, Tuple
 from urllib.parse import urlparse
 
 
 from upath import UPath
 
-from nemo_retriever.tabular_data.sql_database import SQLDatabase
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -26,8 +25,12 @@ from pydantic import (
 
 from nemo_retriever.common.modality.caption.model_profiles import DEFAULT_LOCAL_CAPTION_MODEL_ID
 from nemo_retriever.common.params.utils import (
+    NEMOTRON_PARSE35_MODEL,
     NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL,
+    NEMOTRON_PARSE_LOCAL_MODELS,
+    resolve_nemotron_parse_dflash_tokens,
     validate_nemotron_parse_endpoint_list,
+    validate_nemotron_parse_mode,
 )
 from nemo_retriever.common.remote_auth import resolve_remote_api_key
 
@@ -202,6 +205,7 @@ class _ParamsModel(BaseModel):
     _no_api_key_fields: set[str] = PrivateAttr(default_factory=set)
     _api_key_env_references: dict[str, str] = PrivateAttr(default_factory=dict)
     _api_key_env_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _api_key_env_defaulted: set[str] = PrivateAttr(default_factory=set)
     _auto_resolve_unset_api_keys: ClassVar[bool] = True
 
     @model_validator(mode="after")
@@ -212,6 +216,7 @@ class _ParamsModel(BaseModel):
                 if value is None:
                     if field_name in self._no_api_key_fields:
                         continue
+                    self._api_key_env_defaulted.discard(field_name)
                     if not type(self)._auto_resolve_unset_api_keys:
                         self._api_key_env_references.pop(field_name, None)
                         self._api_key_env_values.pop(field_name, None)
@@ -225,10 +230,12 @@ class _ParamsModel(BaseModel):
                     if resolved and source_name:
                         self._api_key_env_references[field_name] = f"{ENVIRONMENT_REFERENCE_PREFIX}{source_name}"
                         self._api_key_env_values[field_name] = resolved
+                        self._api_key_env_defaulted.add(field_name)
                     else:
                         self._api_key_env_references.pop(field_name, None)
                         self._api_key_env_values.pop(field_name, None)
                 elif value == NO_API_KEY:
+                    self._api_key_env_defaulted.discard(field_name)
                     self._no_api_key_fields.add(field_name)
                     self._api_key_env_references.pop(field_name, None)
                     self._api_key_env_values.pop(field_name, None)
@@ -237,6 +244,7 @@ class _ParamsModel(BaseModel):
                     self._no_api_key_fields.discard(field_name)
                     explicit_reference = environment_reference_name(value)
                     if explicit_reference is not None:
+                        self._api_key_env_defaulted.discard(field_name)
                         self._api_key_env_references[field_name] = value
                         if type(self)._auto_resolve_unset_api_keys:
                             value = resolve_environment_reference(value)
@@ -245,6 +253,7 @@ class _ParamsModel(BaseModel):
                     else:
                         prior_value = self._api_key_env_values.get(field_name)
                         if prior_value != value:
+                            self._api_key_env_defaulted.discard(field_name)
                             self._api_key_env_references.pop(field_name, None)
                             self._api_key_env_values.pop(field_name, None)
         return self
@@ -260,6 +269,12 @@ class _ParamsModel(BaseModel):
         if self._api_key_env_values.get(field_name) != value:
             return None
         return reference
+
+    def _api_key_was_env_defaulted(self, field_name: str) -> bool:
+        """Return whether an unset API-key field was filled from ``NVIDIA_API_KEY`` or ``NGC_API_KEY``."""
+        return field_name in self._api_key_env_defaulted and self._api_key_env_values.get(field_name) == getattr(
+            self, field_name, None
+        )
 
     def _uses_no_api_key(self, field_name: str) -> bool:
         """Return whether an API-key field was explicitly disabled.
@@ -344,16 +359,20 @@ class IngestExecuteParams(_ParamsModel):
     show_progress: bool = False
     return_failures: bool = False
     return_traces: bool = False
-    return_results: bool = True
+    return_results: bool | None = Field(
+        default=None,
+        description=(
+            "Return full result rows when true. None selects the context default: "
+            "summary counts for eligible batch VDB uploads, metadata only for service ingestion, "
+            "and full rows for other graph pipelines."
+        ),
+    )
     result_schema: Literal["legacy", "compact"] = "legacy"
     return_embeddings: bool = False
     return_images: bool = False
     parallel: bool = False
     max_workers: Optional[int] = None
     gpu_devices: list[str] = Field(default_factory=list)
-    page_chunk_size: int = 32
-    runtime_metrics_dir: Optional[str] = None
-    runtime_metrics_prefix: Optional[str] = None
 
 
 class PdfSplitParams(_ParamsModel):
@@ -489,7 +508,7 @@ class LanceDbParams(_ParamsModel):
     index_accelerator: Optional[str] = None
     index_cache_size_bytes: Optional[int] = None
     metadata_cache_size_bytes: Optional[int] = None
-    embedding_column: str = "text_embeddings_1b_v2"
+    embedding_column: str = "embedding"
     embedding_key: str = "embedding"
     include_text: bool = True
     text_column: str = "text"
@@ -498,24 +517,57 @@ class LanceDbParams(_ParamsModel):
 
 
 class BatchTuningParams(_ParamsModel):
-    debug_run_id: str = "unknown"
     pdf_split_batch_size: int = 1
     pdf_extract_batch_size: int = 4
-    pdf_extract_num_cpus: float = 2
+    pdf_extract_rows_per_block: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Target rows per Ray block before PDF extraction, which sets the pages per extraction task. "
+            "None uses pdf_extract_batch_size."
+        ),
+    )
+    pdf_extract_num_cpus: float = 1
     pdf_extract_workers: Optional[int] = None
     page_elements_batch_size: int = 24
-    detect_batch_size: int = 24
+    page_elements_repartition: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether to derive the Page Elements block-size target. False skips the target without changing "
+            "batch sizes or worker counts. None skips it when the default per-GPU cell sizes the GPU stages "
+            "and derives it otherwise."
+        ),
+    )
     ocr_inference_batch_size: Optional[int] = None
     page_elements_workers: Optional[int] = None
     ocr_workers: Optional[int] = None
-    detect_workers: Optional[int] = None
     page_elements_cpus_per_actor: float = 1
     ocr_cpus_per_actor: float = 1
     table_structure_workers: Optional[int] = None
     table_structure_batch_size: Optional[int] = None
+    table_structure_repartition: bool = Field(
+        default=True,
+        description=(
+            "Whether to derive the Table Structure block-size target. False skips the target without changing "
+            "batch sizes or worker counts."
+        ),
+    )
     table_structure_cpus_per_actor: float = 1
     embed_workers: Optional[int] = None
+    embed_reshape_workers: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Number of workers for content collapse/explode before embedding. None uses executor defaults.",
+    )
     embed_batch_size: int = 32
+    embed_repartition: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether to derive the embedding block-size target. False skips the target without changing "
+            "batch sizes or worker counts. None skips it when the default per-GPU cell sizes the GPU stages "
+            "and derives it otherwise."
+        ),
+    )
     embed_cpus_per_actor: float = 1
     gpu_page_elements: Optional[float] = None
     gpu_ocr: Optional[float] = None
@@ -528,15 +580,160 @@ class BatchTuningParams(_ParamsModel):
     inference_batch_size: int = 8
 
 
-class GpuAllocationParams(_ParamsModel):
-    gpu_devices: list[str] = Field(default_factory=list)
-    startup_timeout: float = 600.0
+class ParseParams(_ParamsModel):
+    """Parse 3.5 model, connection, generation, and Table rendering options.
+
+    Pass this group as ``ExtractParams(parse=ParseParams(...))``. Unset fields
+    inherit the extraction configuration and the selected path's defaults.
+    Full-page Parse 3.5 defaults to HTML; chart routing defaults to Simple
+    HTML and temperature=0.1, repetition_penalty=1.0, top_k=50, top_p=1.0,
+    seed=0, max_tokens=8744. Sampling overrides require local Parse 3.5 or a
+    Parse 3.5 chat-completions endpoint. Legacy models keep their defaults.
+
+    Attributes:
+        mode: Single (default), double, or triple full-page parsing. Multi-pass requires Parse 3.5.
+        model: Model identifier; explicitly select ``nvidia/Nemotron-3.5-Parse``
+            for a remote Parse 3.5 service.
+        invoke_url: Optional comma-separated remote service URLs; omit for local inference.
+        api_key: Optional Parse-only credential, inheriting the extraction key when
+            unset. Use ``NO_API_KEY`` to disable authentication for Parse only.
+        request_timeout_s: Optional positive Parse request timeout, in seconds.
+        task_prompt: Optional native control prompt; unset preserves the model default.
+        table_format: Rendering for Table blocks only: HTML, simple_html, markdown,
+            or latex. Other block classes retain their model output rendering.
+        temperature: Nonnegative sampling temperature; zero selects greedy decoding.
+        repetition_penalty: Positive repetition penalty.
+        top_k: Positive top-k cutoff, or -1 to disable top-k filtering.
+        top_p: Nucleus probability in (0, 1].
+        seed: Optional nonnegative random seed.
+        max_tokens: Positive limit on generated output tokens per page or crop.
+
+    Raises:
+        ValueError: For invalid field values, unsupported formats, or unknown fields.
+            ExtractParams additionally rejects conflicting flat/nested options and
+            incompatible models or endpoint contracts before building the graph.
+    """
+
+    _auto_resolve_unset_api_keys: ClassVar[bool] = False
+    mode: Literal["single", "double", "triple"] = Field(
+        default="single",
+        description=(
+            "Full-page Parse mode. Single preserves backend defaults; double refines Table/Chart crops; "
+            "triple also detects regions with Parse 3.5. Multi-pass sampling overrides affect only the full page."
+        ),
+    )
+    model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Parse model identifier. Local inference defaults to nvidia/Nemotron-3.5-Parse; remote 3.5 "
+            "postprocessing requires that explicit identifier."
+        ),
+    )
+    invoke_url: Optional[str] = Field(
+        default=None, description="Optional comma-separated Parse endpoint URLs. Omit for local inference."
+    )
+    api_key: Optional[str] = Field(
+        default=None,
+        description=(
+            "Parse-only API key. Unset inherits the extraction key; NO_API_KEY disables Parse " "authentication."
+        ),
+    )
+    request_timeout_s: Optional[float] = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Positive Parse request timeout in seconds. Unset inherits the extraction timeout.",
+    )
+    task_prompt: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional native Parse control prompt. Unset preserves the model's default prompt.",
+    )
+    table_format: Optional[Literal["HTML", "simple_html", "markdown", "latex"]] = Field(
+        default=None,
+        description=(
+            "Rendering for Table blocks: HTML, simple_html, markdown, or latex. Defaults to HTML for "
+            "full pages and simple_html for chart crops."
+        ),
+    )
+    temperature: Optional[float] = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "Nonnegative sampling temperature; zero selects greedy decoding. Unset inherits the page "
+            "backend default or 0.1 for chart crops."
+        ),
+    )
+    repetition_penalty: Optional[float] = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Positive repetition penalty. Unset inherits the page backend default or 1.0 for chart crops.",
+    )
+    top_k: Optional[int] = Field(
+        default=None,
+        description=(
+            "Positive top-k cutoff, or -1 to disable filtering. Unset inherits the page backend default "
+            "or 50 for chart crops."
+        ),
+    )
+    top_p: Optional[float] = Field(
+        default=None,
+        gt=0,
+        le=1,
+        allow_inf_nan=False,
+        description="Nucleus probability in (0, 1]. Unset inherits the page backend default or 1.0 for chart crops.",
+    )
+    seed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Nonnegative sampling seed. Unset inherits the page backend default or 0 for chart crops.",
+    )
+    max_tokens: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Positive output token limit per page or crop. Unset inherits the page backend default or "
+            "8744 for chart crops."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: Any) -> dict[str, Any]:
+        values = handler(self)
+        if self._uses_no_api_key("api_key"):
+            values["api_key"] = NO_API_KEY
+        return values
+
+    @field_validator("invoke_url")
+    @classmethod
+    def _normalize_parse_endpoint(cls, value: Optional[str]) -> Optional[str]:
+        return ",".join(validate_nemotron_parse_endpoint_list(value)) or None
+
+    @field_validator("top_k")
+    @classmethod
+    def _validate_top_k(cls, value: Optional[int]) -> Optional[int]:
+        if value is not None and value != -1 and value < 1:
+            raise ValueError("Parse top_k must be a positive integer or -1 to disable top-k filtering.")
+        return value
+
+    def _sampling_overrides(self) -> dict[str, Any]:
+        keys = ("temperature", "repetition_penalty", "top_k", "top_p", "seed", "max_tokens")
+        return {key: getattr(self, key) for key in keys if getattr(self, key) is not None}
 
 
 class ExtractParams(_ParamsModel):
     # Extraction flags
     extract_text: bool = True
-    extract_images: bool = True
+    extract_images: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Crop PDFium image regions into the images column. None selects them automatically: GraphIngestor "
+            "enables them only when nested images, captioning, dedup, or the image store reads them, and other "
+            "PDF extraction callers treat None as True."
+        ),
+    )
     extract_nested_images: bool = Field(
         default=False,
         description=(
@@ -546,20 +743,26 @@ class ExtractParams(_ParamsModel):
     )
     extract_tables: bool = True
     extract_charts: bool = True
-    extract_infographics: bool = False
+    extract_infographics: bool = True
     extract_page_as_image: Optional[bool] = True
 
     # Extraction options
-    method: Literal["pdfium", "pdfium_hybrid", "ocr", "nemotron_parse", "audio"] = Field(
-        default="pdfium",
+    method: Literal["pdfium", "pdfium_hybrid", "ocr", "nemotron_parse"] = Field(
+        default="pdfium_hybrid",
         description=(
-            "Extraction method. PDF extraction supports 'pdfium', 'pdfium_hybrid', 'ocr', and "
-            "'nemotron_parse'; 'audio' is retained for the legacy params-driven audio path."
+            "How PDF pages are read. 'pdfium' uses the native text layer, 'pdfium_hybrid' uses native text "
+            "and OCRs pages without it, 'ocr' OCRs every page, and 'nemotron_parse' parses pages with "
+            "Nemotron Parse, which also extracts the enabled tables, charts, and infographics. The extract_* flags "
+            "choose which content types to extract."
         ),
     )
     # Run PageElementDetection (layout/yolox). Required by TableStructure and
     # OCR. Safe to disable for text-only ingests.
     use_page_elements: bool = True
+    chart_routing: bool = Field(
+        default=False,
+        description="Route Page Elements chart crops to Parse 3.5; configure the model with parse=ParseParams(...).",
+    )
     use_table_structure: bool = False
     table_output_format: Optional[Literal["pseudo_markdown", "markdown"]] = None
     dpi: int = 200
@@ -567,7 +770,6 @@ class ExtractParams(_ParamsModel):
     jpeg_quality: int = 100
     render_mode: Literal["full_dpi", "fit_to_model"] = "fit_to_model"
     inference_batch_size: int = 8
-    ocr_model_dir: Optional[str] = None
     ocr_version: Literal["v1", "v2"] = "v2"
     ocr_lang: Optional[Literal["multi", "english"]] = None
 
@@ -577,13 +779,28 @@ class ExtractParams(_ParamsModel):
     request_timeout_s: float = 60.0
     page_elements_invoke_url: Optional[str] = None
     page_elements_api_key: Optional[str] = None
-    page_elements_request_timeout_s: Optional[float] = None
     ocr_invoke_url: Optional[str] = None
     ocr_api_key: Optional[str] = None
     ocr_request_timeout_s: Optional[float] = None
     table_structure_invoke_url: Optional[str] = None
     nemotron_parse_invoke_url: Optional[str] = None
     nemotron_parse_model: Optional[str] = None
+    nemotron_parse_table_format: Optional[Literal["HTML", "simple_html", "markdown", "latex"]] = Field(
+        default=None,
+        description="Parse 3.5 Table format. Defaults to HTML for 3.5; legacy Parse keeps Markdown.",
+    )
+
+    parse: Optional[ParseParams] = Field(
+        default=None,
+        description="Parse model, endpoint, sampling overrides, and Table format for full pages or chart crops.",
+    )
+    nemotron_parse_dflash_tokens: Annotated[int, Field(strict=True, ge=1, le=32)] | Literal["auto"] | None = Field(
+        default="auto",
+        description=(
+            "DFlash2 draft length for local Parse 3.5 vLLM. 'auto' selects 32 tokens only for that backend/model; "
+            "None preserves the vendor MTP default. Applies to full-page Parse and chart routing."
+        ),
+    )
 
     # Output columns
     output_column: str = "page_elements_v3"
@@ -592,6 +809,37 @@ class ExtractParams(_ParamsModel):
 
     remote_retry: RemoteRetryParams = Field(default_factory=RemoteRetryParams)
     batch_tuning: BatchTuningParams = Field(default_factory=BatchTuningParams)
+
+    def stage_api_key(self, field_name: str) -> Optional[str]:
+        """Return the key for one remote stage, falling back to the shared ``api_key``.
+
+        A stage key that was only filled from ``NVIDIA_API_KEY`` or ``NGC_API_KEY``
+        does not override an explicitly supplied shared ``api_key``.
+
+        Args:
+            field_name: Stage credential field, ``ocr_api_key`` or
+                ``page_elements_api_key``. An unknown field falls back to ``api_key``.
+
+        Returns:
+            The selected stage or shared key, or ``None`` when neither is configured.
+
+        Raises:
+            TypeError: If ``field_name`` is not a string.
+        """
+        stage_key = getattr(self, field_name, None)
+        if (
+            stage_key
+            and self.api_key
+            and self._api_key_was_env_defaulted(field_name)
+            and not self._api_key_was_env_defaulted("api_key")
+        ):
+            return self.api_key
+        return stage_key or self.api_key
+
+    @field_validator("nemotron_parse_invoke_url")
+    @classmethod
+    def _normalize_parse_endpoint(cls, value: Optional[str]) -> Optional[str]:
+        return ",".join(validate_nemotron_parse_endpoint_list(value)) or None
 
     @model_validator(mode="after")
     def _auto_enable_features(self) -> "ExtractParams":
@@ -602,34 +850,115 @@ class ExtractParams(_ParamsModel):
         * Default ``table_output_format`` to ``"markdown"`` when the stage is
           enabled and the caller did not explicitly choose a format.
         """
+        if self.parse is not None:
+            if self.method != "nemotron_parse" and not self.chart_routing:
+                raise ValueError("parse=ParseParams(...) requires method='nemotron_parse' or chart_routing=True.")
+            for nested, flat in (
+                ("model", "nemotron_parse_model"),
+                ("invoke_url", "nemotron_parse_invoke_url"),
+                ("table_format", "nemotron_parse_table_format"),
+            ):
+                value = getattr(self.parse, nested)
+                existing = getattr(self, flat)
+                if value is not None:
+                    if existing is not None and value != existing:
+                        raise ValueError(f"parse.{nested} conflicts with {flat}; use one value for both.")
+                    setattr(self, flat, value)
+            if self.parse.task_prompt is not None:
+                endpoints = validate_nemotron_parse_endpoint_list(
+                    self.nemotron_parse_invoke_url or (self.invoke_url if not self.chart_routing else None)
+                )
+                if any(not url.rstrip("/").endswith("/v1/chat/completions") for url in endpoints):
+                    raise ValueError("Parse task_prompt requires local inference or /v1/chat/completions URLs.")
+            if self.parse.mode != "single":
+                if self.method != "nemotron_parse" or self.chart_routing:
+                    raise ValueError("Multi-pass Parse requires method='nemotron_parse' without chart_routing.")
+                if self.parse.task_prompt is not None:
+                    raise ValueError("Multi-pass Parse uses the HF stage prompts; custom task_prompt is not supported.")
+                validate_nemotron_parse_mode(
+                    self.parse.mode,
+                    model=self.nemotron_parse_model,
+                    invoke_url=self.nemotron_parse_invoke_url or self.invoke_url,
+                )
+            if self.parse._sampling_overrides():
+                endpoints = validate_nemotron_parse_endpoint_list(
+                    self.nemotron_parse_invoke_url or (self.invoke_url if not self.chart_routing else None)
+                )
+                model = self.nemotron_parse_model or (
+                    NEMOTRON_PARSE35_MODEL if self.chart_routing or not endpoints else None
+                )
+                if str(model or "").lower() != NEMOTRON_PARSE35_MODEL.lower():
+                    raise ValueError(f"Parse sampling overrides require model='{NEMOTRON_PARSE35_MODEL}'.")
+                if any(not url.rstrip("/").endswith("/v1/chat/completions") for url in endpoints):
+                    raise ValueError("Parse sampling overrides require local inference or /v1/chat/completions URLs.")
         if self.table_structure_invoke_url and not self.use_table_structure:
             self.use_table_structure = True
         if self.table_output_format is None:
             self.table_output_format = "markdown" if self.use_table_structure else "pseudo_markdown"
         if self.ocr_version == "v1" and self.ocr_lang is not None:
             raise ValueError("ocr_lang is only supported when ocr_version='v2'.")
-        if self.extract_nested_images and not self.extract_images:
+        if self.extract_nested_images and self.extract_images is False:
             raise ValueError(
                 "extract_nested_images=True requires extract_images=True because nested images extend image output."
             )
-        if self.method != "nemotron_parse" and (
-            self.nemotron_parse_invoke_url is not None or self.nemotron_parse_model is not None
+        if self.chart_routing:
+            if self.method not in ("ocr", "pdfium_hybrid"):
+                raise ValueError("chart_routing=True requires method='ocr' or 'pdfium_hybrid'.")
+            if not self.use_page_elements or not self.extract_charts or self.extract_page_as_image is False:
+                raise ValueError(
+                    "chart_routing=True requires use_page_elements=True, extract_charts=True, "
+                    "and extract_page_as_image=True."
+                )
+            if self.nemotron_parse_model and self.nemotron_parse_model.lower() != NEMOTRON_PARSE35_MODEL.lower():
+                raise ValueError(f"chart_routing requires nemotron_parse_model='{NEMOTRON_PARSE35_MODEL}'.")
+            endpoints = validate_nemotron_parse_endpoint_list(self.nemotron_parse_invoke_url)
+            if any(not url.rstrip("/").endswith("/v1/chat/completions") for url in endpoints):
+                raise ValueError("chart_routing requires Parse 3.5 /v1/chat/completions endpoints.")
+        if (
+            self.method != "nemotron_parse"
+            and not self.chart_routing
+            and (
+                self.nemotron_parse_invoke_url is not None
+                or self.nemotron_parse_model is not None
+                or self.nemotron_parse_table_format is not None
+                or self.nemotron_parse_dflash_tokens not in (None, "auto")
+            )
         ):
             raise ValueError(
-                "`nemotron_parse_invoke_url` and `nemotron_parse_model` require "
-                "`method='nemotron_parse'`; Parse-specific configuration is otherwise ignored."
+                "`nemotron_parse_invoke_url`, `nemotron_parse_model`, and `nemotron_parse_table_format` require "
+                "`method='nemotron_parse'` or `chart_routing=True`; Parse-specific configuration is otherwise ignored."
+            )
+        if self.chart_routing:
+            resolve_nemotron_parse_dflash_tokens(
+                self.nemotron_parse_dflash_tokens,
+                model_id=self.nemotron_parse_model,
+                invoke_url=self.nemotron_parse_invoke_url,
             )
         if self.method == "nemotron_parse":
+            resolve_nemotron_parse_dflash_tokens(
+                self.nemotron_parse_dflash_tokens,
+                model_id=self.nemotron_parse_model,
+                invoke_url=self.nemotron_parse_invoke_url or self.invoke_url,
+            )
             parse_endpoints = validate_nemotron_parse_endpoint_list(self.nemotron_parse_invoke_url or self.invoke_url)
+            if self.nemotron_parse_table_format is not None:
+                parse_model = self.nemotron_parse_model or (
+                    None if parse_endpoints else NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL
+                )
+                if str(parse_model or "").lower() != NEMOTRON_PARSE35_MODEL.lower():
+                    raise ValueError(
+                        "nemotron_parse_table_format requires Parse 3.5; select "
+                        f"nemotron_parse_model='{NEMOTRON_PARSE35_MODEL}' or omit the format for legacy models."
+                    )
             if (
                 not parse_endpoints
                 and self.nemotron_parse_model is not None
-                and self.nemotron_parse_model != NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL
+                and self.nemotron_parse_model not in NEMOTRON_PARSE_LOCAL_MODELS
             ):
                 raise ValueError(
-                    f"Local Nemotron Parse supports only `{NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL}` in this release; "
-                    f"received `{self.nemotron_parse_model}`. Configure `nemotron_parse_invoke_url` or `invoke_url` "
-                    "to use a compatible remote model."
+                    f"Local Nemotron Parse supports only {', '.join(NEMOTRON_PARSE_LOCAL_MODELS)} in this release; "
+                    f"received `{self.nemotron_parse_model}`. Select the supported local model, or configure "
+                    "`nemotron_parse_invoke_url` or `invoke_url` to use a compatible remote model."
                 )
         if not self.use_page_elements:
             consumers = [("use_table_structure", self.use_table_structure and self.extract_tables)]
@@ -658,10 +987,7 @@ class EmbedParams(_ParamsModel):
     structured_elements_modality: Optional[str] = None  # per-type override for table/chart/infographic rows
     text_column: str = "text"
     inference_batch_size: int = 32
-    output_column: str = "text_embeddings_1b_v2"
-    embedding_dim_column: str = "text_embeddings_1b_v2_dim"
-    has_embedding_column: str = "text_embeddings_1b_v2_has_embedding"
-    embed_output_column: str = "text_embeddings_1b_v2"
+    output_column: str = "embedding"
     embed_inference_batch_size: int = 16
 
     local_ingest_embed_backend: str = (
@@ -708,6 +1034,17 @@ class EmbedParams(_ParamsModel):
         if modality not in VALID_EMBED_MODALITIES:
             raise ValueError(f"Modality must be one of {sorted(VALID_EMBED_MODALITIES)}")
         return modality
+
+    @model_validator(mode="after")
+    def _reject_conflicting_endpoint_aliases(self) -> "EmbedParams":
+        invoke_url = str(self.embed_invoke_url or "").strip()
+        endpoint = str(self.embedding_endpoint or "").strip()
+        if invoke_url and endpoint and invoke_url != endpoint:
+            raise ValueError(
+                "embed_invoke_url and embedding_endpoint are aliases for the remote embedding URL but were set to "
+                f"different values ({invoke_url!r} and {endpoint!r}). Set only one."
+            )
+        return self
 
     @model_validator(mode="after")
     def _warn_page_granularity_overrides(self) -> "EmbedParams":
@@ -780,39 +1117,6 @@ class StoreParams(_ParamsModel):
         if not urlparse(self.storage_uri).scheme:
             self.storage_uri = str(UPath(self.storage_uri).resolve())
         return self
-
-
-class PageElementsParams(_ParamsModel):
-    remote: RemoteInvokeParams = Field(default_factory=RemoteInvokeParams)
-    remote_retry: RemoteRetryParams = Field(default_factory=RemoteRetryParams)
-    inference_batch_size: int = 8
-    output_column: str = "page_elements_v3"
-    num_detections_column: str = "page_elements_v3_num_detections"
-    counts_by_label_column: str = "page_elements_v3_counts_by_label"
-
-
-class OcrParams(_ParamsModel):
-    remote: RemoteInvokeParams = Field(default_factory=RemoteInvokeParams)
-    remote_retry: RemoteRetryParams = Field(default_factory=RemoteRetryParams)
-    inference_batch_size: int = 8
-    extract_tables: bool = False
-    extract_charts: bool = False
-    extract_infographics: bool = False
-
-
-class TableParams(_ParamsModel):
-    remote: RemoteInvokeParams = Field(default_factory=RemoteInvokeParams)
-    remote_retry: RemoteRetryParams = Field(default_factory=RemoteRetryParams)
-    inference_batch_size: int = 8
-    output_column: str = "table_structure_v1"
-    num_detections_column: str = "table_structure_v1_num_detections"
-    counts_by_label_column: str = "table_structure_v1_counts_by_label"
-
-
-class ChartParams(_ParamsModel):
-    remote: RemoteInvokeParams = Field(default_factory=RemoteInvokeParams)
-    remote_retry: RemoteRetryParams = Field(default_factory=RemoteRetryParams)
-    inference_batch_size: int = 8
 
 
 class LLMInferenceParams(_ParamsModel):
@@ -1081,23 +1385,3 @@ class DedupParams(_ParamsModel):
     content_hash: bool = True
     bbox_iou: bool = True
     iou_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
-
-
-# ---------------------------------------------------------------------------
-# Structured (database) ingestion params
-# ---------------------------------------------------------------------------
-
-
-class TabularExtractParams(_ParamsModel):
-    """Params for step 1: extract schema metadata and write to Neo4j.
-
-    Covers SQLAlchemy reflection of a live database and/or parsing of
-    pre-existing SQL DDL/query files.  Produces Database, Schema, Table,
-    Column, View and Query nodes together with their relationships.
-    The Neo4j connection is provided by get_neo4j_conn() (see
-    tabular_data.neo4j) and is not configured here.
-    """
-
-    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
-
-    connector: Optional[SQLDatabase] = None

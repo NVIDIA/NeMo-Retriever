@@ -23,6 +23,7 @@ from nemo_retriever.common.api.util.pdf.pdfium import (
     is_scanned_page as _is_scanned_page,
 )
 
+import nvtx
 import pandas as pd
 
 from nemo_retriever.models.nim.error_reporter import report_error
@@ -70,7 +71,7 @@ def build_pdf_extraction_kwargs(params: ExtractParams) -> dict[str, Any]:
         "jpeg_quality": int(params.jpeg_quality),
         "render_mode": params.render_mode,
         "extract_text": params.extract_text,
-        "extract_images": params.extract_images,
+        "extract_images": params.extract_images is not False,
         "extract_nested_images": params.extract_nested_images,
         "extract_tables": params.extract_tables,
         "extract_charts": params.extract_charts,
@@ -258,7 +259,6 @@ def pdf_extraction(
     image_format: str = "jpeg",
     jpeg_quality: int = 100,
     text_extraction_method: str = "pdfium_hybrid",
-    text_depth: str = "page",
     render_mode: RenderMode = "fit_to_model",
     **kwargs: Any,
 ) -> Any:
@@ -346,7 +346,14 @@ def pdf_extraction(
                 try:
                     # we can safely assume page[0] only because pre-splitting has already occurred.
                     page = doc.get_page(0)
-                    is_scanned_page = _is_scanned_page(page)
+                    # Reuse native text for scan detection and the output row.
+                    # Previously both paths built a PDFium text page.
+                    page_text = _extract_page_text(page) if extract_text else ""
+                    is_scanned_page = bool(
+                        extract_text
+                        and text_extraction_method == "pdfium_hybrid"
+                        and _is_scanned_page(page, page_text=page_text)
+                    )
 
                     ocr_extraction_needed_for_text = extract_text and (
                         (text_extraction_method == "pdfium_hybrid" and is_scanned_page)
@@ -362,23 +369,19 @@ def pdf_extraction(
 
                     # Text extraction
                     if extract_text and not ocr_extraction_needed_for_text:
-                        page_text = _extract_page_text(page)
-                        # TODO: Tiddy up logic here for document depth option
-                        if text_depth == "page":
-                            text = page_text
-                        else:
-                            text = page_text
+                        text = page_text
 
                     has_text = bool(text.strip()) if extract_text else False
 
-                    want_any_raster = bool(
-                        extract_images
+                    # Page elements and OCR read page_image on every page when they run,
+                    # including native-text pages under pdfium_hybrid.
+                    page_elements_or_ocr_runs = (
+                        (extract_text and text_extraction_method in ("pdfium_hybrid", "ocr"))
                         or extract_tables
                         or extract_charts
                         or extract_infographics
-                        or extract_page_as_image
-                        or ocr_extraction_needed_for_text
                     )
+                    want_any_raster = bool(extract_images or extract_page_as_image or page_elements_or_ocr_runs)
                     render_info: Optional[Dict[str, Any]] = None
                     if want_any_raster:
                         render_info = _render_page_to_base64(
@@ -490,6 +493,7 @@ class PDFExtractionCPUActor(AbstractOperator, CPUOperator):
     def preprocess(self, data: Any, **kwargs: Any) -> Any:
         return data
 
+    @nvtx.annotate("nrl.batch::pdf_extract.batch", color="blue")
     def process(self, data: Any, **kwargs: Any) -> Any:
         return pdf_extraction(data, **self.extract_kwargs, **kwargs)
 

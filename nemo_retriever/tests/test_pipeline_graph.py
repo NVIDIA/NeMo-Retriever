@@ -31,6 +31,7 @@ from nemo_retriever.common.params import (
     EmbedParams,
     ExtractParams,
     TextChunkParams,
+    VdbUploadParams,
     VideoFrameTextDedupParams,
 )
 from nemo_retriever.common.input_files import INPUT_TYPE_EXTENSIONS
@@ -64,6 +65,30 @@ def test_post_extract_graph_can_skip_content_reshape() -> None:
     graph = build_post_extract_graph(embed_params=EmbedParams(), reshape_content_before_embed=False)
 
     assert "ExplodeContentToRows" not in _graph_node_names(graph)
+
+
+def test_post_extract_graph_wires_embed_output_column_to_vdb_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nemo_retriever.graph.ingestor_runtime as runtime
+
+    class _CaptureUploadOperator(AbstractOperator):
+        def preprocess(self, data: Any, **kwargs: Any) -> Any:
+            return data
+
+        def process(self, data: Any, **kwargs: Any) -> Any:
+            return data
+
+        def postprocess(self, data: Any, **kwargs: Any) -> Any:
+            return data
+
+    monkeypatch.setattr(runtime, "IngestVdbOperator", _CaptureUploadOperator)
+    graph = build_post_extract_graph(
+        embed_params=EmbedParams(output_column="vec"),
+        vdb_upload_params=VdbUploadParams(),
+        reshape_content_before_embed=False,
+    )
+
+    upload = next(node.operator for node in _graph_nodes(graph) if isinstance(node.operator, _CaptureUploadOperator))
+    assert upload.embedding_column == "vec"
 
 
 def test_text_build_graph_does_not_use_modal_content_reshape() -> None:
@@ -140,6 +165,7 @@ def test_auto_remote_page_embedding_without_local_extraction_resolves_to_cpu() -
     graph = build_graph(
         extraction_mode="auto",
         extract_params=ExtractParams(
+            method="pdfium",
             extract_text=True,
             extract_images=False,
             extract_tables=False,
@@ -366,6 +392,40 @@ class TestNode:
     def test_node_infers_private_constructor_attrs(self):
         node = Node(ParamsHolderOperator({"value": 9}))
         assert node.operator_kwargs == {"params": {"value": 9}}
+
+    def test_node_preserves_annotated_embedding_constructor(self):
+        from ray import cloudpickle
+
+        from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor
+
+        params = EmbedParams(embed_invoke_url="http://unused")
+        node = Node(_BatchEmbedActor(params=params))
+        assert node.operator_kwargs == {"params": params}
+        actor_class, kwargs = cloudpickle.loads(cloudpickle.dumps((node.operator_class, node.operator_kwargs)))
+        assert actor_class(**kwargs)._params == params
+
+    def test_node_preserves_annotated_cpu_embedding_constructor(self):
+        from ray import cloudpickle
+
+        from nemo_retriever.operators.embed.cpu_operator import _BatchEmbedCPUActor
+
+        params = EmbedParams(embed_invoke_url="http://unused")
+        node = Node(_BatchEmbedCPUActor(params=params))
+        assert node.operator_kwargs == {"params": params}
+        actor_class, kwargs = cloudpickle.loads(cloudpickle.dumps((node.operator_class, node.operator_kwargs)))
+        assert actor_class(**kwargs)._params == params
+
+    def test_node_preserves_annotated_table_structure_cpu_constructor(self, monkeypatch):
+        from ray import cloudpickle
+
+        from nemo_retriever.operators.extract.table import cpu_actor
+
+        monkeypatch.setattr(cpu_actor, "probe_endpoint", lambda *args, **kwargs: None)
+        operator = cpu_actor.TableStructureCPUActor(table_structure_invoke_url="http://unused")
+        node = Node(operator)
+        assert node.operator_kwargs["table_structure_invoke_url"] == "http://unused"
+        actor_class, kwargs = cloudpickle.loads(cloudpickle.dumps((node.operator_class, node.operator_kwargs)))
+        assert actor_class(**kwargs)._table_structure_invoke_url == "http://unused"
 
     def test_node_rejects_non_operator(self):
         with pytest.raises(TypeError, match="operator must be an AbstractOperator"):
@@ -1072,6 +1132,11 @@ class TestMultiTypeExtractOperator:
             lambda self, data: data,
         )
 
+        monkeypatch.setattr(
+            "nemo_retriever.operators.graph_ops.multi_type_extract_operator.PDFExtractionActor.run",
+            lambda self, data: data,
+        )
+
         def _fake_resolve(operator_class, resources, operator_kwargs=None):
             calls.append((operator_class.__name__, resources, operator_kwargs))
             return _IdentityStage
@@ -1265,6 +1330,56 @@ class TestRayDataExecutor:
             + second._node_overrides["CPUAdaptiveAddOperator"]["concurrency"]
             <= 4
         )
+
+    def test_preflight_leaves_cpus_for_repartition_stages(self):
+        graph = Graph()
+        graph.add_root(CPUAdaptiveAddOperator())
+        executor = RayDataExecutor(
+            graph,
+            node_overrides={
+                "CPUAdaptiveAddOperator": {"concurrency": 64, "num_cpus": 1, "target_num_rows_per_block": 8}
+            },
+            auto_concurrency_nodes={"CPUAdaptiveAddOperator"},
+            source_cpu_reservation=1,
+        )
+
+        executor._preflight_resources(executor._linearize(graph), available_cpus=32, available_gpus=0)
+
+        # 32 CPUs - 1 source read - (1 repartition + 4 margin + 1 Ray system).
+        assert executor._node_overrides["CPUAdaptiveAddOperator"]["concurrency"] == 25
+
+    def test_preflight_skips_repartition_margin_below_32_cpus(self):
+        graph = Graph()
+        graph.add_root(CPUAdaptiveAddOperator())
+        executor = RayDataExecutor(
+            graph,
+            node_overrides={
+                "CPUAdaptiveAddOperator": {"concurrency": 64, "num_cpus": 1, "target_num_rows_per_block": 8}
+            },
+            auto_concurrency_nodes={"CPUAdaptiveAddOperator"},
+            source_cpu_reservation=1,
+        )
+
+        executor._preflight_resources(executor._linearize(graph), available_cpus=16, available_gpus=0)
+
+        # 16 CPUs - 1 source read - (1 repartition + 1 Ray system).
+        assert executor._node_overrides["CPUAdaptiveAddOperator"]["concurrency"] == 13
+
+    def test_preflight_warns_when_fixed_pools_consume_repartition_reserve(self, caplog):
+        graph = Graph()
+        graph.add_root(CPUAdaptiveAddOperator())
+        executor = RayDataExecutor(
+            graph,
+            node_overrides={
+                "CPUAdaptiveAddOperator": {"concurrency": 30, "num_cpus": 1, "target_num_rows_per_block": 8}
+            },
+        )
+
+        with caplog.at_level("WARNING", logger="nemo_retriever.graph.executor"):
+            executor._preflight_resources(executor._linearize(graph), available_cpus=32, available_gpus=0)
+
+        assert executor._node_overrides["CPUAdaptiveAddOperator"]["concurrency"] == 30
+        assert "reserved for 1 Ray Data task stages" in caplog.text
 
     def test_shared_preflight_admits_file_and_inline_workers_with_normalization(self):
         graph = Graph()
@@ -1739,6 +1854,113 @@ class TestRayDataExecutor:
         assert input_dataset.context.batch_to_block_arrow_format
         assert input_dataset.context.enable_tensor_extension_casting
 
+    @pytest.mark.parametrize(
+        ("concurrency", "pool", "extra", "threads"),
+        [
+            (3, {"size": 3}, {}, 2),
+            ((1, 4, 2), {"min_size": 1, "max_size": 4, "initial_size": 2}, {}, 2),
+            (3, {"size": 3}, {"max_concurrency": 1}, 1),
+        ],
+    )
+    def test_build_dataset_runs_udf_threads_on_a_true_multithreaded_pool(
+        self, monkeypatch, concurrency, pool, extra, threads
+    ):
+        import sys
+        from types import SimpleNamespace
+
+        captured: list[dict[str, Any]] = []
+
+        class _FakeDataContext:
+            @classmethod
+            def get_current(cls):
+                return cls()
+
+        class _FakeDataset:
+            def __init__(self):
+                self.context = _FakeDataContext()
+
+            @classmethod
+            def copy(cls, _dataset, _deep_copy=False):
+                return cls()
+
+            def map_batches(self, _operator_class, **kwargs):
+                captured.append(kwargs)
+                return self
+
+        class _ThreadedUDF(UDFOperator):
+            UDF_THREADS = 2
+
+        fake_ray_data = SimpleNamespace(
+            Dataset=_FakeDataset, DataContext=_FakeDataContext, ActorPoolStrategy=lambda **kwargs: kwargs
+        )
+        fake_ray = SimpleNamespace(is_initialized=lambda: True, init=lambda **kwargs: None, data=fake_ray_data)
+        monkeypatch.setitem(sys.modules, "ray", fake_ray)
+        monkeypatch.setitem(sys.modules, "ray.data", fake_ray_data)
+        monkeypatch.setattr(
+            "nemo_retriever.graph.executor.gather_cluster_resources",
+            lambda _ray: SimpleNamespace(available_gpu_count=lambda: 0),
+        )
+        monkeypatch.setattr("nemo_retriever.graph.executor.resolve_graph", lambda graph, cluster: graph)
+
+        graph = Graph() >> _ThreadedUDF(lambda frame: frame)
+        (node,) = graph.roots
+        executor = RayDataExecutor(graph, node_overrides={node.name: {"concurrency": concurrency, **extra}})
+        executor._resources_preflight_complete = True
+        executor.build_dataset(_FakeDataset())
+
+        (call,) = captured
+        assert "concurrency" not in call
+        assert call["compute"] == {**pool, "enable_true_multi_threading": True}
+        assert call["max_concurrency"] == threads
+
+    @pytest.mark.parametrize(("batch_override", "expected"), [(None, 64), (1, 1), (4, 4)])
+    def test_build_dataset_preserves_explicit_parse_batch_size(self, monkeypatch, batch_override, expected):
+        import sys
+        from types import SimpleNamespace
+
+        from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor
+
+        captured = []
+
+        class _FakeDataContext:
+            @classmethod
+            def get_current(cls):
+                return cls()
+
+        class _FakeDataset:
+            def __init__(self):
+                self.context = _FakeDataContext()
+
+            @classmethod
+            def copy(cls, _dataset, _deep_copy=False):
+                return cls()
+
+            def map_batches(self, _operator_class, **kwargs):
+                captured.append(kwargs)
+                return self
+
+        fake_ray_data = SimpleNamespace(
+            Dataset=_FakeDataset, DataContext=_FakeDataContext, ActorPoolStrategy=lambda **kwargs: kwargs
+        )
+        fake_ray = SimpleNamespace(is_initialized=lambda: True, init=lambda **kwargs: None, data=fake_ray_data)
+        monkeypatch.setitem(sys.modules, "ray", fake_ray)
+        monkeypatch.setitem(sys.modules, "ray.data", fake_ray_data)
+        monkeypatch.setattr(
+            "nemo_retriever.graph.executor.gather_cluster_resources",
+            lambda _ray: SimpleNamespace(available_gpu_count=lambda: 2),
+        )
+        monkeypatch.setattr("nemo_retriever.graph.executor.resolve_graph", lambda graph, cluster: graph)
+
+        graph = Graph() >> NemotronParseActor()
+        overrides = {"NemotronParseActor": {"concurrency": 2}}
+        if batch_override is not None:
+            overrides["NemotronParseActor"]["batch_size"] = batch_override
+        executor = RayDataExecutor(graph, node_overrides=overrides)
+        executor._resources_preflight_complete = True
+        executor.build_dataset(_FakeDataset())
+
+        assert captured[0]["batch_size"] == expected
+
     def test_node_overrides_stored(self):
 
         g = Graph()
@@ -1747,7 +1969,10 @@ class TestRayDataExecutor:
         executor = RayDataExecutor(g, node_overrides=overrides)
         assert executor._node_overrides == overrides
 
-    def test_ingest_rejects_invalid_data_type(self):
+    def test_ingest_rejects_invalid_data_type(self, monkeypatch):
+        import ray
+
+        monkeypatch.setattr("nemo_retriever.graph.executor.ensure_local_ray_runtime", lambda _address: ray)
         g = Graph()
         g.add_chain(AddOperator(1))
         executor = RayDataExecutor(g)
@@ -2274,3 +2499,49 @@ class TestInprocessExecutor:
 
         assert isinstance(result, pd.DataFrame)
         assert result["val"].iloc[0] == 13
+
+
+@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("routing", [False, True])
+def test_inprocess_executor_cleans_up_only_routing_before_next_stage(monkeypatch, failure, routing):
+    import nemo_retriever.graph.executor as module
+
+    expected = ["run", "cleanup"] if routing else ["run"]
+    events = []
+
+    class ResourceStage(AbstractOperator):
+        def preprocess(self, data, **kwargs):
+            return data
+
+        def process(self, data, **kwargs):
+            events.append("run")
+            if failure:
+                raise RuntimeError("stage failed")
+            return data
+
+        def postprocess(self, data, **kwargs):
+            return data
+
+        def cleanup(self):
+            events.append("cleanup")
+
+    class NextStage(ResourceStage):
+        def process(self, data, **kwargs):
+            assert events == expected
+            return data
+
+        def cleanup(self):
+            pass
+
+    if routing:
+        import nemo_retriever.operators.extract.parse.chart_routing as routing_module
+
+        monkeypatch.setattr(routing_module, "ChartRoutingCPUActor", ResourceStage)
+    monkeypatch.setattr(module, "resolve_graph", lambda graph, resources: graph)
+    executor = InprocessExecutor(Graph() >> ResourceStage() >> NextStage(), show_progress=False)
+    if failure:
+        with pytest.raises(RuntimeError, match="stage failed"):
+            executor.ingest(pd.DataFrame([{"text": "page"}]))
+    else:
+        executor.ingest(pd.DataFrame([{"text": "page"}]))
+    assert events == expected

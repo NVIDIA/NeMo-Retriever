@@ -306,7 +306,7 @@ def create_vectordb_app(
     lancedb_uri: str = "/data/vectordb",
     table_name: str = "nemo_retriever",
     embed_endpoint: str = "",
-    embed_model: str = "nvidia/nemotron-3-embed-1b",
+    embed_model: str = "nvidia/nemotron-3.5-embed-1b",
     embed_model_provider_prefix: str | None = None,
     embed_api_key: str = "",
     *,
@@ -871,7 +871,7 @@ def main() -> None:
         help="Fresh-table index mode; auto creates hybrid and preserves existing table capabilities.",
     )
     parser.add_argument("--embed-endpoint", default="", help="Remote NIM/OpenAI-compatible embed URL")
-    parser.add_argument("--embed-model", default="nvidia/nemotron-3-embed-1b")
+    parser.add_argument("--embed-model", default="nvidia/nemotron-3.5-embed-1b")
     parser.add_argument(
         "--embed-model-provider-prefix",
         default="",

@@ -79,7 +79,7 @@ troubleshooting path. A single document can pass through several stages.
 | `ExtractParams(method="pdfium")` | File loading, PDF splitting, PDFium parsing, page rendering; optionally Page Elements and Table Structure when enabled | Malformed or encrypted input, `pypdfium2` import failure, local Python exception, or remote-stage `GraphIngestionError` when an invoke URL is explicitly configured |
 | `ExtractParams(method="pdfium_hybrid")` | PDFium plus Page Elements, OCR, and optionally Table Structure | The local PDF signals above, or a row-level/HTTP failure attributed to Page Elements, OCR, or Table Structure |
 | `ExtractParams(method="ocr")` | Page rendering, Page Elements, and the local or remote OCR backend | Missing local model dependencies, invalid image payload, authentication/transport status, or OCR row-level failure |
-| `ExtractParams(method="nemotron_parse")` | PDF rendering and local Nemotron Parse model or configured Nemotron Parse NIM | Missing `open_clip`, missing local model configuration, unsupported image input, or Nemotron Parse row-level/HTTP failure |
+| `ExtractParams(method="nemotron_parse")` | PDF rendering and local Nemotron Parse model or configured Nemotron Parse NIM | Missing `open_clip`, missing local model configuration, unsupported image input, Nemotron Parse row-level/HTTP failure, or an [incomplete page](#nemotron-parse-incomplete-page) warning |
 | `.caption(...)` | Local caption model or remote VLM endpoint | `ValueError` at setup when credentials or endpoint/protocol are invalid; remote inference failures can abort the whole ingest rather than populate a row error column |
 | `.embed(...)` | Local embedding model or configured embedding NIM | Model/dependency error, input-size or schema rejection, authentication/transport status, or embedding row-level failure; `GraphIngestionError` when a remote embed URL is configured |
 | Audio or video extraction | `ffmpeg`/`ffprobe`, media decoding, frame/chunk creation, and local or remote ASR | Missing executable, malformed media, codec failure, gRPC status, or credential error; ASR failures may omit rows and log warnings instead of raising, so verify logs when output is unexpectedly empty |
@@ -207,14 +207,14 @@ ulimit -u 10000
 ## Out-of-Memory (OOM) Error when Processing Large Datasets { #out-of-memory-oom-error-when-processing-large-datasets }
 
 When you process a very large dataset with thousands of documents, you might encounter an Out-of-Memory (OOM) error.
-This happens because NeMo Retriever Library materializes extraction results in system memory (RAM) while the job runs.
-If the total size of the results exceeds the available memory, the process fails.
+Retaining full extraction results can consume system memory (RAM) while the job runs.
+If the total size of the retained results exceeds the available memory, the process can fail.
 
 To reduce memory pressure, try one or more of the following:
 
 - Process documents in smaller batches instead of submitting the entire corpus in one job.
-- Route outputs to a sink (for example, `.vdb_upload(...)`, `.webhook(...)`, or `.store(...)`) so results are written out instead of held in memory until the job finishes.
-- In `run_mode="service"`, pass `return_results=False` to `.ingest(...)` when you do not need the full result payload returned to the client. For parameter details, refer to the [Python API guide](nemo-retriever-api-reference.md).
+- In `run_mode="batch"`, end the pipeline with a streaming-capable `.vdb_upload(...)` and keep `error_policy="raise"` with `return_failures=False`. This configuration returns a summary by default without retaining every consumed batch for the final result. A `.store(...)` or `.webhook(...)` stage alone does not enable summary mode. Refer to [Return a batch ingest summary](vdbs.md#batch-ingest-summary).
+- In `run_mode="service"`, leave `return_results` unset or set it to `False` when you only need completion metadata. The default skips result downloads. `.save_to_disk(...)` still fetches payloads to write files. Refer to [Choose whether to return result rows](nemo-retriever-api-reference.md#return-ingest-results).
 - Increase available host or pod memory for the ingest workload.
 
 
@@ -235,34 +235,40 @@ Helm process environment does not change NIM startup.
 Configure the embedding NIM container instead. Use the supported maximum
 from the error message. In this example, that value is `3`.
 
-**Helm:** The default chart deploys `nemotron-3-embed-1b:2.2.2`
-as `nimOperator.vlm_embed`. For that image, set `NIM_PIPELINE_MAX_BATCH_SIZE`
-on `nimOperator.vlm_embed.env`. That list replaces the chart default, so
-keep the default entries. The following example keeps those defaults, leaves
-the optional performance mode disabled, and adds the batch-size variable.
-Uncomment `NIM_PERFORMANCE_MODE` only if your NIM build supports it for this
-SKU:
+**Helm:** The current development chart deploys `nemotron-embed:latest`
+as `nimOperator.vlm_embed`, serving `nvidia/nemotron-3.5-embed-1b`.
+Set `NIM_PIPELINE_MAX_BATCH_SIZE` on `nimOperator.vlm_embed.env`.
+That list replaces the chart default, so keep the native runtime entries.
+The following example preserves throughput mode and adds the batch-size variable:
 
 ```yaml
 nimOperator:
   vlm_embed:
     env:
-      - name: NIM_HTTP_API_PORT
-        value: "8000"
-      - name: NIM_TRITON_LOG_VERBOSE
-        value: "1"
+      - name: NIM_SERVER_BIND_ADDR
+        value: "0.0.0.0:8000"
+      - name: NIM_ENGINE_MODEL_DOWNLOAD_PROVIDER
+        value: ngc
+      - name: NIM_SERVER_SERVED_MODEL_NAME
+        value: "nvidia/nemotron-3.5-embed-1b"
       - name: OMP_NUM_THREADS
+        value: "1"
+      - name: NIM_PERFORMANCE_MODE
         value: "1"
       - name: NIM_ENGINE_COUNT
         value: "1"
-      # Optional: enable if your NIM build supports throughput mode for this SKU.
-      # - name: NIM_PERFORMANCE_MODE
-      #   value: "1"
+      - name: NIM_ENGINE_STREAM_COUNT
+        value: "1"
       - name: NIM_PIPELINE_MAX_BATCH_SIZE
         value: "3"
 ```
 
-**Development Compose:** The default `nim-embedding` image is also `nemotron-3-embed-1b:2.2.2`. Add `NIM_PIPELINE_MAX_BATCH_SIZE` to its existing environment mapping in `nemo_retriever/dev/compose/service-mode.compose.yaml`:
+**Development Compose:** The `nim-embedding` service uses `nemotron-embed:latest`
+with automatic GPU-dependent checkpoint and precision selection. Its served
+alias is `nvidia/nemotron-3.5-embed-1b`. To override its batch limit,
+add `NIM_PIPELINE_MAX_BATCH_SIZE` to the existing environment mapping in
+`nemo_retriever/dev/compose/service-mode.compose.yaml`, using a supported value
+for your model and GPU:
 
 ```yaml
 NIM_PIPELINE_MAX_BATCH_SIZE: "3"
@@ -327,6 +333,20 @@ This can occur when you send a versioned self-hosted model (for example `nvidia/
 To use hosted Build, omit `nemotron_parse_model` so the library selects `nvidia/nemotron-parse` automatically, or set `nemotron_parse_model="nvidia/nemotron-parse"` explicitly. Send `nvidia/nemotron-parse-v1.2` only to a compatible self-hosted chat endpoint.
 
 Do not combine hosted Build and self-hosted endpoints in one `nemotron_parse_invoke_url` list. The library rejects this configuration because one workflow cannot send different model IDs and request contracts to individual endpoints. Setting `nemotron_parse_model` does not override this restriction. Use a homogeneous endpoint list, or configure separate ingestors or extraction workflows for hosted Build and self-hosted capacity. For more information, refer to [Nemotron Parse: hosted Build and self-hosted NIM contracts](prerequisites-support-matrix.md#nemotron-parse-hosted-vs-self-hosted).
+
+## Nemotron Parse reports an incomplete page { #nemotron-parse-incomplete-page }
+
+When a Nemotron 3.5 Parse page reaches its output token limit, PDF extraction with `method="nemotron_parse"` logs a warning, through the Python `logging` module under `nemo_retriever.operators.extract.parse.nemotron_parse`, similar to the following:
+
+```text
+Warning: Nemotron Parse page incomplete: path=/data/report.pdf page=3 finish_reason=length output_tokens=9000
+```
+
+The native Parse NIM and the default local vLLM model generate at most 9,000 tokens per page. Very dense pages, or output that repeats until the limit, can stop before the page is finished. The library keeps the elements that the model completed and drops the unfinished final element. If the limit is reached before the first element finishes, the page has no extracted elements and is still reported as incomplete.
+
+To find incomplete pages in extraction results, read the `completion` field in each row's `nemotron_parse_v1_2` metadata. Its `status` is `complete`, `incomplete`, `unknown`, or `failed`, with the model's `finish_reason` and `output_tokens` when available. `unknown` means the backend did not report why generation stopped, as with chat-completions endpoints and the Transformers backend, so a cut-off page cannot be ruled out. Pages that fail log `Warning: Nemotron Parse page failed:` or `Warning: Nemotron Parse batch failed:` and record an `error`.
+
+Sending the unchanged page again does not raise the limit. If missing content matters, review the page and consider extracting dense regions separately or using another extraction method for that document.
 
 ## Hosted Page Elements NIM image size limits { #hosted-page-elements-nim-image-size-limits }
 
@@ -613,7 +633,9 @@ The affected NIM is unavailable during re-cache. Repeat the sequence for every N
 
 Changing `service.image.repository` or `service.image.tag` does not use `NIMCache` and is not subject to this rule.
 
-For default cache names, PVC cleanup, and the full upgrade sequence, refer to [Changing a NIM image repository or tag](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#changing-nim-image-repository-or-tag).
+The migration from `nemotron-3-embed-1b:2.2.2` to native `nemotron-embed:latest` follows this same manual cache and PVC procedure. The resource name stays `nemotron-3-embed-1b`. Back up, rebuild, and re-ingest affected indexes before using the Nemotron 3.5 model. Refer to [Self-hosted embedding defaults](embedding.md#self-hosted-helm-and-development-compose-defaults).
+
+For default cache names, PVC cleanup, and the full upgrade sequence, refer to [Changing a NIM image repository or tag](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#changing-nim-image-repository-or-tag).
 
 ## NIMCache or NIMService still uses ngc-secret after a global Secret rename { #helm-nim-secret-names }
 

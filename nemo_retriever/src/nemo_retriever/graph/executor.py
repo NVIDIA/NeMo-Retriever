@@ -7,15 +7,18 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 from queue import Empty, Full
+import json
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set
+import nvtx
 import pandas as pd
+import pyarrow as pa
 
 if TYPE_CHECKING:
     import ray.data
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
 from nemo_retriever.operators.gpu_operator import GPUOperator
 from nemo_retriever.graph.pipeline_graph import Graph, Node
 from nemo_retriever.graph.operator_resolution import resolve_graph
+from nemo_retriever.graph.gpu_placement import GpuPlacementCheck, with_placement_report
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources
 from nemo_retriever.common.input_files import (
     _is_explicit_glob_path,
@@ -56,6 +60,30 @@ _DatasetSegment = Literal["all", "before_stream_ingest", "after_stream_ingest"]
 # not capacity held by another active workload.
 _RESOURCE_RELEASE_WAIT_SECONDS = 1.0
 _RESOURCE_RELEASE_POLL_SECONDS = 0.01
+_WORKER_WRITE_ACTORS = 2
+# Ray Data task stages (repartitions) book 1 CPU per task and cannot run when
+# actors hold every CPU, so actor growth leaves one CPU per stage, 1 CPU for the
+# driver and Ray system processes, and on hosts with at least 32 CPUs a margin
+# of 10% of CPUs (at most 8).
+_TASK_STAGE_CPU_MARGIN_FRACTION = 0.10
+_TASK_STAGE_CPU_MARGIN_MAX = 8
+_TASK_STAGE_CPU_MARGIN_MIN_CPUS = 32
+_RAY_SYSTEM_CPU_RESERVATION = 1
+_CPU_POOL_FLOOR_PER_GPU = 2
+_CPU_POOL_FLOOR_TARGET_DIVISOR = 8
+
+
+def resolve_batch_return_results(graph: Graph, return_results: bool | None) -> bool:
+    """Default eligible terminal VDB graphs to summary mode before execution."""
+    if return_results is not None:
+        return_results = bool(return_results)
+    if return_results is True:
+        return True
+    nodes = RayDataExecutor._linearize(graph)
+    sink_index = RayDataExecutor._stream_ingest_index(nodes, require_terminal=return_results is False)
+    if return_results is False:
+        return False
+    return sink_index is None or sink_index != len(nodes) - 1
 
 
 def _contains_null_arrow_child(data_type: Any) -> bool:
@@ -140,6 +168,7 @@ def arrow_table_to_pandas(table: Any) -> pd.DataFrame:
     return _normalize_object_tensor_columns(_materialize_row_unsafe_columns(table, frame))
 
 
+@nvtx.annotate("nrl.batch::ray.materialize", color="blue")
 def ray_dataset_to_pandas(dataset: ray.data.Dataset) -> pd.DataFrame:
     """Materialize a Ray Dataset without returning malformed Arrow arrays.
 
@@ -420,6 +449,36 @@ def _refresh_cluster_resources() -> ClusterResources:
     return gather_cluster_resources(ray)
 
 
+def _task_stage_count(node: Node, override: dict[str, Any]) -> int:
+    """Return how many Ray Data task stages ``_build_dataset`` adds in front of ``node``."""
+    if getattr(node.operator_class, "REQUIRES_GLOBAL_BATCH", False):
+        return 2
+    target_num_rows_per_block = override.get("target_num_rows_per_block")
+    return 1 if target_num_rows_per_block is not None and int(target_num_rows_per_block) > 0 else 0
+
+
+def _task_stage_cpu_reservation(task_stages: int, available_cpus: float) -> float:
+    """Return the CPUs that actor growth leaves free for Ray Data task stages."""
+    if task_stages <= 0:
+        return 0.0
+    margin = 0
+    if available_cpus >= _TASK_STAGE_CPU_MARGIN_MIN_CPUS:
+        margin = min(_TASK_STAGE_CPU_MARGIN_MAX, math.ceil(_TASK_STAGE_CPU_MARGIN_FRACTION * available_cpus))
+    return float(task_stages + margin + _RAY_SYSTEM_CPU_RESERVATION)
+
+
+def _growth_tier(item: tuple, planned: int, available_gpus: int) -> int:
+    """Order actor growth: CPU-only pools up to a small floor, then GPU pools, then the rest.
+
+    The floor is the smaller of a per-GPU count and an eighth of the pool's target, so small pools such as
+    the embed reshape do not take CPUs that GPU pools need on hosts with few CPUs per GPU.
+    """
+    if item[6] > 0:
+        return 1
+    floor = min(_CPU_POOL_FLOOR_PER_GPU * available_gpus, item[3] // _CPU_POOL_FLOOR_TARGET_DIVISOR)
+    return 0 if planned < floor else 2
+
+
 def _preflight_executor_nodes(
     executor_nodes: list[tuple[RayDataExecutor, list[Node]]],
     available_cpus: int,
@@ -430,11 +489,13 @@ def _preflight_executor_nodes(
 ) -> ClusterResources | None:
     """Admit resolved pools together, adjusting only automatically sized concurrency."""
     entries = []
+    task_stages = 0
     if reserved_cpus < 0:
         raise ValueError("reserved_cpus must be non-negative")
     for executor, nodes in executor_nodes:
         for node in nodes:
             override = executor._node_overrides.get(node.name, {})
+            task_stages += _task_stage_count(node, override)
             concurrency = override.get("concurrency", 1)
             entries.append(
                 (
@@ -484,7 +545,8 @@ def _preflight_executor_nodes(
                 reserved_cpus=reserved_cpus,
             )
             return effective_resources
-    actor_cpu_budget = available_cpus - task_cpu_reservation
+    task_stage_cpus = _task_stage_cpu_reservation(task_stages, available_cpus)
+    actor_cpu_budget = available_cpus - task_cpu_reservation - task_stage_cpus
     if requested_cpu > available_cpus or requested_gpu > available_gpus:
         raise ValueError(
             "Infeasible Ray CPU/GPU plan: requested at least "
@@ -495,11 +557,24 @@ def _preflight_executor_nodes(
             "Reduce explicit *_workers or node_overrides concurrency, or wait for cluster capacity."
         )
     used_cpu, used_gpu = fixed_cpu + min_cpu, fixed_gpu + min_gpu
+    if fixed and used_cpu > actor_cpu_budget:
+        logger.warning(
+            "Ray batch resource preflight: explicit and minimum actor pools book %g CPUs, leaving %g of the "
+            "%g CPUs reserved for %d Ray Data task stages (repartitions). Those stages can stall; "
+            "reduce explicit *_workers or *_cpus_per_actor values.",
+            used_cpu,
+            max(0.0, available_cpus - task_cpu_reservation - used_cpu),
+            task_stage_cpus,
+            task_stages,
+        )
     planned = {(id(item[0]), item[1]): item[4] for item in auto}
     while True:
         candidates = sorted(
             (item for item in auto if planned[(id(item[0]), item[1])] < item[3]),
-            key=lambda item: planned[(id(item[0]), item[1])] / item[3],
+            key=lambda item: (
+                _growth_tier(item, planned[(id(item[0]), item[1])], available_gpus),
+                planned[(id(item[0]), item[1])] / item[3],
+            ),
         )
         selected = next(
             (
@@ -521,11 +596,13 @@ def _preflight_executor_nodes(
     executors = [executor for executor, _nodes in executor_nodes]
     logger.info(
         "Ray batch resource preflight admitted actor_cpus=%g/%g source_read_cpus=%g "
-        "other_task_cpus=%g actor_gpus=%g/%g pools=%s",
+        "other_task_cpus=%g task_stage_cpus=%g (%d stages) actor_gpus=%g/%g pools=%s",
         used_cpu,
         actor_cpu_budget,
         source_cpu_reservation,
         reserved_cpus,
+        task_stage_cpus,
+        task_stages,
         used_gpu,
         available_gpus,
         [
@@ -626,14 +703,28 @@ class InprocessExecutor(AbstractExecutor):
         except ImportError:
             tqdm = None
 
-        if self._show_progress and tqdm is not None:
-            pbar = tqdm(operators, desc="Pipeline stages", unit="stage")
-            for name, op in pbar:
-                pbar.set_postfix_str(name)
+        from nemo_retriever.operators.extract.parse.chart_routing import (
+            ChartRoutingActor,
+            ChartRoutingCPUActor,
+            ChartRoutingGPUActor,
+        )
+        from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseGPUActor
+
+        stages = (
+            tqdm(operators, desc="Pipeline stages", unit="stage")
+            if self._show_progress and tqdm is not None
+            else operators
+        )
+        for name, op in stages:
+            if stages is not operators:
+                stages.set_postfix_str(name)
+            try:
                 df = op.run(df)
-        else:
-            for _name, op in operators:
-                df = op.run(df)
+            finally:
+                if isinstance(
+                    op, (ChartRoutingActor, ChartRoutingCPUActor, ChartRoutingGPUActor, NemotronParseGPUActor)
+                ):
+                    op.cleanup()
 
         return df
 
@@ -707,6 +798,7 @@ class RayDataExecutor(AbstractExecutor):
         if not isinstance(retain_stream_ingest_output, bool):
             raise TypeError("retain_stream_ingest_output must be a boolean.")
         self._preflight_cluster_resources: ClusterResources | None = None
+        self._stream_sink_node: Node | None = None
         self._ray_address = ray_address
         self._source_cpu_reservation = source_cpu_reservation
         # ``preflight_executors`` records the source reservation it budgeted.
@@ -801,26 +893,142 @@ class RayDataExecutor(AbstractExecutor):
         return ordered
 
     @staticmethod
-    def _stream_ingest_index(nodes: List[Node]) -> int | None:
+    def _stream_ingest_index(nodes: List[Node], *, require_terminal: bool = False) -> int | None:
         """Return one VDB streaming position, falling back for ambiguous graphs."""
         from nemo_retriever.operators.vdb import IngestVdbOperator
 
         positions = [
             index
             for index, node in enumerate(nodes)
-            if isinstance(node.operator, IngestVdbOperator) and node.operator._supports_stream_ingest()
+            if isinstance(node.operator, IngestVdbOperator)
+            and (node.operator._supports_stream_ingest() or node.operator._supports_worker_write())
         ]
-        return positions[0] if len(positions) == 1 else None
+        sink_index = positions[0] if len(positions) == 1 else None
+        if require_terminal and (sink_index is None or sink_index != len(nodes) - 1):
+            raise ValueError(
+                "return_results=False requires a terminal VDB that supports streaming or worker-native ingest"
+            )
+        return sink_index
 
-    def ingest(self, data: Any, **kwargs: Any) -> Any:
-        """Build, execute, and materialize a Ray Data pipeline from the graph."""
+    def ingest(
+        self,
+        data: Any,
+        *,
+        return_results: bool | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run the graph and complete any streaming VDB write.
+
+        Parameters
+        ----------
+        data : Any
+            Input accepted by ``build_dataset``.
+        return_results : bool or None, default None
+            With ``None``, return a one-row summary when the graph has one
+            streaming-capable VDB upload as its final stage, and full result
+            rows otherwise. Set ``True`` to retain full results. Set ``False``
+            to require that terminal VDB configuration. Summary mode releases
+            consumed batches and returns ``input_rows`` and
+            ``submitted_records`` counts. Submitted records are counted before
+            backend filtering.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Full graph results, or the counts after a successful terminal write.
+
+        Raises
+        ------
+        ValueError
+            Summary mode requires a terminal VDB that supports streaming or worker-native ingest.
+        TypeError
+            Additional keyword settings are not supported.
+        """
 
         if kwargs:
             unsupported = ", ".join(sorted(kwargs))
             raise TypeError(f"RayDataExecutor.ingest() does not accept setting(s): {unsupported}")
+        return self._ingest(data, return_results=resolve_batch_return_results(self.graph, return_results))
 
+    def _worker_write_ingest(
+        self,
+        dataset: Any,
+        sink_node: Node,
+        *,
+        validate_batch: Callable[[pd.DataFrame], None] | None = None,
+        preserve_pandas_blocks: bool = False,
+    ) -> pd.DataFrame:
+        """Worker-native VDB sink: a pool of long-lived Ray Data write actors projects and writes
+        the rows; the driver commits once.
+
+        Each of the ``_WORKER_WRITE_ACTORS`` actors runs ``_write_partition`` on one bundle of
+        ``worker_write_rows`` rows per call and returns a one-row receipt frame. Receipts are the only
+        data that crosses to the driver. ``validate_batch`` runs inside the actor before the write, so a
+        stage error surfaces as a ``RayTaskError`` wrapping it.
+        Blocks that upstream stages deliberately keep in pandas are handed over as pandas, not re-encoded
+        as Arrow. Write actors run on the driver's node, so backends that stage local files can commit
+        them from the driver.
+        """
+        import ray
+        from ray.data import ActorPoolStrategy
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+        with sink_node.operator._worker_write() as writer:
+
+            class PartitionWriter:
+                def __call__(self, block: pa.Table | pd.DataFrame) -> pd.DataFrame:
+                    frame = block if isinstance(block, pd.DataFrame) else arrow_table_to_pandas(block)
+                    if validate_batch is not None:
+                        validate_batch(frame)
+                    receipt = writer._write_partition(frame)
+                    receipt["input_rows"] = len(frame)
+                    return pd.DataFrame({"receipt": [json.dumps(receipt)]})
+
+            # num_cpus=0: with 1-CPU writers Ray Data has no budget left for the read task,
+            # so execution never starts.
+            written = dataset.map_batches(
+                PartitionWriter,
+                compute=ActorPoolStrategy(size=_WORKER_WRITE_ACTORS),
+                num_cpus=0,
+                batch_format="pandas" if preserve_pandas_blocks else "pyarrow",
+                batch_size=writer._vdb.worker_write_rows,
+                zero_copy_batch=True,
+                scheduling_strategy=NodeAffinitySchedulingStrategy(
+                    node_id=ray.get_runtime_context().get_node_id(), soft=False
+                ),
+            )
+            receipts = [json.loads(row["receipt"]) for row in written.iter_rows()]
+            submitted_records = writer._commit_partitions(receipts)
+        input_rows = sum(int(receipt["input_rows"]) for receipt in receipts)
+        return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])
+
+    def _ingest(
+        self,
+        data: Any,
+        *,
+        return_results: bool,
+        validate_batch: Callable[[pd.DataFrame], None] | None = None,
+    ) -> Any:
+        self._check_gpu_placement = True
+        try:
+            return self._ingest_graph(data, return_results=return_results, validate_batch=validate_batch)
+        finally:
+            self._check_gpu_placement = False
+            check, self._gpu_placement_check = getattr(self, "_gpu_placement_check", None), None
+            if check is not None:
+                check.stop()
+
+    @nvtx.annotate("nrl.batch::pipeline.ingest", color="blue")
+    def _ingest_graph(
+        self,
+        data: Any,
+        *,
+        return_results: bool,
+        validate_batch: Callable[[pd.DataFrame], None] | None = None,
+    ) -> Any:
+        """Execute ingestion with optional stage-error validation before upload."""
         nodes = self._linearize(self.graph)
-        sink_index = self._stream_ingest_index(nodes)
+        sink_index = self._stream_ingest_index(nodes, require_terminal=not return_results)
         if sink_index is None:
             return ray_dataset_to_pandas(self.build_dataset(data))
 
@@ -831,6 +1039,33 @@ class RayDataExecutor(AbstractExecutor):
             data,
             segment="before_stream_ingest",
         )
+        # The sink of the same resolved graph as the dataset's stages, so it records the model that embeds.
+        sink_node = self._stream_sink_node
+        sink_operator = sink_node.operator
+
+        if sink_operator._supports_worker_write():
+            if self._stream_ingest_spool_directory is not None:
+                raise ValueError("The worker-native sink does not support acknowledged disk spooling.")
+            preserve_pandas_blocks = _requires_stable_pandas_blocks(nodes[:sink_index])
+            if return_results:
+                # The write tasks and the returned rows read the same computed blocks.
+                dataset = dataset.materialize()
+            summary = self._worker_write_ingest(
+                dataset,
+                sink_node,
+                validate_batch=validate_batch,
+                preserve_pandas_blocks=preserve_pandas_blocks,
+            )
+            if not return_results:
+                return summary
+            if has_downstream_nodes:
+                downstream = self._build_dataset(
+                    dataset,
+                    segment="after_stream_ingest",
+                    input_preserves_pandas_output=preserve_pandas_blocks,
+                )
+                return ray_dataset_to_pandas(downstream)
+            return ray_dataset_to_pandas(dataset)
 
         import ray
         from ray.util.queue import Queue
@@ -866,6 +1101,7 @@ class RayDataExecutor(AbstractExecutor):
             spool_directory.mkdir(parents=True, exist_ok=False)
 
         terminal_frames: list[pd.DataFrame] = []
+        input_rows = 0
         batch_iterator = iter(
             dataset.iter_batches(
                 batch_format=None,
@@ -904,8 +1140,12 @@ class RayDataExecutor(AbstractExecutor):
 
         try:
             for block in batch_iterator:
-                if has_downstream_nodes or self._retain_stream_ingest_output:
-                    terminal_frames.append(arrow_table_to_pandas(block))
+                frame = arrow_table_to_pandas(block)
+                if validate_batch is not None:
+                    validate_batch(frame)
+                input_rows += len(frame)
+                if has_downstream_nodes or return_results:
+                    terminal_frames.append(frame)
                 queue_item: Any = block
                 if spool_directory is not None:
                     estimated_bytes = int(getattr(block, "nbytes", 0))
@@ -929,6 +1169,7 @@ class RayDataExecutor(AbstractExecutor):
                 _put_stream_ingest_item(input_queue, queue_item, sink_ref)
             _put_stream_ingest_item(input_queue, _STREAM_INGEST_QUEUE_END, sink_ref)
             self._last_stream_ingest_stats = ray.get(sink_ref)
+            submitted_records = self._last_stream_ingest_stats["rows"]
             drain_spool_acknowledgements()
             if spool_directory is not None:
                 spool_directory.rmdir()
@@ -940,6 +1181,9 @@ class RayDataExecutor(AbstractExecutor):
             if spool_ack_queue is not None:
                 spool_ack_queue.shutdown(force=True)
             ray.kill(sink_actor, no_restart=True)
+
+        if not return_results:
+            return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])
 
         if has_downstream_nodes:
             import ray.data as rd
@@ -958,7 +1202,8 @@ class RayDataExecutor(AbstractExecutor):
             return ray_dataset_to_pandas(downstream)
 
         if terminal_frames:
-            return pd.concat(terminal_frames, ignore_index=True)
+            with nvtx.annotate("nrl.batch::result.concat", color="blue"):
+                return pd.concat(terminal_frames, ignore_index=True)
         schema = dataset.schema()
         names = getattr(schema, "names", None)
         return pd.DataFrame(columns=list(names) if names is not None else None)
@@ -1030,6 +1275,7 @@ class RayDataExecutor(AbstractExecutor):
         sink_index = self._stream_ingest_index(all_nodes)
         if sink_index is not None and segment == "before_stream_ingest":
             nodes = all_nodes[:sink_index]
+            self._stream_sink_node = all_nodes[sink_index]
         elif sink_index is not None and segment == "after_stream_ingest":
             nodes = all_nodes[sink_index + 1 :]
         else:
@@ -1076,6 +1322,7 @@ class RayDataExecutor(AbstractExecutor):
         for node in nodes:
             overrides = dict(self._node_overrides.get(node.name, {}))
             target_num_rows_per_block = overrides.pop("target_num_rows_per_block", None)
+            explicit_batch_size = "batch_size" in overrides
             batch_size = overrides.pop("batch_size", self._default_batch_size)
             batch_format = overrides.pop("batch_format", self._default_batch_format)
             num_cpus = overrides.pop("num_cpus", self._default_num_cpus)
@@ -1089,8 +1336,10 @@ class RayDataExecutor(AbstractExecutor):
             from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor, NemotronParseGPUActor
             from nemo_retriever.operators.extract.caption.caption import CaptionGPUActor
 
-            if batch_size == self._default_batch_size and issubclass(
-                node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor)
+            if (
+                not explicit_batch_size
+                and batch_size == self._default_batch_size
+                and issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor))
             ):
                 batch_size = NEMOTRON_PARSE_BATCH_SIZE
 
@@ -1145,6 +1394,33 @@ class RayDataExecutor(AbstractExecutor):
                     "operator_class": node.operator_class,
                     "operator_kwargs": node.operator_kwargs,
                 }
+
+            concurrency = overrides.get("concurrency")
+            if (
+                getattr(self, "_check_gpu_placement", False)
+                and 0 < num_gpus < 1
+                and available_gpus >= 2
+                and isinstance(concurrency, int)
+            ):
+                if getattr(self, "_gpu_placement_check", None) is None:
+                    self._gpu_placement_check = GpuPlacementCheck.start(int(available_gpus))
+                if self._gpu_placement_check is not None:
+                    self._gpu_placement_check.expect(node.name, concurrency)
+                    constructor_kwargs = {"operator_class": map_operator_class, "operator_kwargs": constructor_kwargs}
+                    map_operator_class = with_placement_report(map_operator_class, node.name)
+
+            udf_threads = int(getattr(node.operator_class, "UDF_THREADS", 1))
+            if udf_threads > 1 and "compute" not in overrides:
+                from ray.data import ActorPoolStrategy
+
+                pool_concurrency = overrides.pop("concurrency")
+                if isinstance(pool_concurrency, tuple):
+                    minimum, maximum, initial = _concurrency_bounds(pool_concurrency)
+                    pool = {"min_size": minimum, "max_size": maximum, "initial_size": initial}
+                else:
+                    pool = {"size": int(pool_concurrency)}
+                overrides["compute"] = ActorPoolStrategy(**pool, enable_true_multi_threading=True)
+                overrides.setdefault("max_concurrency", udf_threads)
 
             ds = ds.map_batches(
                 map_operator_class,
