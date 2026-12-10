@@ -29,12 +29,11 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, replace
-from functools import partial
 from io import BytesIO
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Tuple, Union
 
 from nemo_retriever.graph import InprocessExecutor, RayDataExecutor
-from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, plan_resources
+from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, sets_gpu_share
 from nemo_retriever.graph.executor import (
     arrow_table_to_pandas,
     call_pandas_function_on_arrow,
@@ -108,7 +107,6 @@ from nemo_retriever.common.url_fetch import (
 )
 from nemo_retriever.common.remote_auth import resolve_remote_api_key
 from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
-from nemo_retriever.common.ray_resource_hueristics import gather_cluster_resources
 from nemo_retriever.common.stage_errors import (
     ERROR_FIELD_KEYS,
     is_populated_error_field,
@@ -642,7 +640,7 @@ class GraphIngestor(ingestor):
         original filename (including extension) so downstream operators can
         detect file type.  Accepts a single tuple or a list of tuples.
 
-        Only supported for ``run_mode='inprocess'`` and ``run_mode='live'``.
+        With ``run_mode='batch'`` or ``run_mode='live'``, pass buffers and files in separate ``ingest()`` calls.
         """
         if isinstance(buffers, tuple) and len(buffers) == 2 and isinstance(buffers[0], str):
             self._buffers = [buffers]
@@ -945,7 +943,7 @@ class GraphIngestor(ingestor):
         return_failures = self._resolve_execute_flag(params, kwargs, "return_failures", default=False)
         return_results = resolve_return_results_option(params, kwargs)
         summary_eligible = (
-            self._run_mode != "inprocess"
+            self._run_mode in ("batch", "live")
             and self._vdb_upload_params is not None
             and self._error_policy == "raise"
             and not return_failures
@@ -953,13 +951,11 @@ class GraphIngestor(ingestor):
         if return_results is None and not summary_eligible:
             return_results = True
         if return_results is False:
-            if self._run_mode == "inprocess" or self._vdb_upload_params is None:
+            if self._run_mode not in ("batch", "live") or self._vdb_upload_params is None:
                 raise ValueError("return_results=False requires run_mode='batch' or 'live' with a VDB upload")
             if return_failures or self._error_policy == "collect":
                 raise ValueError("return_results=False requires error_policy='raise' and return_failures=False")
         self._validate_input_sources(self._inline_texts)
-        if self._run_mode == "live" and self._urls:
-            raise ValueError("run_mode='live' does not accept URLs. Use run_mode='batch'.")
         self._prepare_url_inputs()
         try:
             return self._ingest_prepared(return_failures=return_failures, return_results=return_results)
@@ -976,7 +972,7 @@ class GraphIngestor(ingestor):
             and is_blank_inline_corpus(self._inline_texts or [])
         ):
             result = empty_text_chunks_df()
-            if self._run_mode != "inprocess":
+            if self._run_mode in ("batch", "live"):
                 self._rd_dataset = result
             else:
                 self._rd_dataset = None
@@ -1012,8 +1008,8 @@ class GraphIngestor(ingestor):
         if execute_branches:
             if self._run_mode == "live":
                 raise ValueError(
-                    "run_mode='live' ingests one input type per call and does not accept URLs or source maps. "
-                    "Call ingest() once per input type, or use run_mode='batch'."
+                    "run_mode='live' runs one extraction graph per call, so it does not accept mixed input types, "
+                    "URLs, or source maps. Call ingest() once per input type, or use run_mode='batch'."
                 )
             result = self._execute_extraction_branches(
                 default_branches,
@@ -1041,7 +1037,7 @@ class GraphIngestor(ingestor):
         post_extract_order: tuple[str, ...],
         return_results: bool | None = None,
     ) -> Any:
-        if self._run_mode != "inprocess":
+        if self._run_mode in ("batch", "live"):
             return self._execute_single_graph_batch(
                 effective_extraction,
                 dedup_params=dedup_params,
@@ -1096,7 +1092,7 @@ class GraphIngestor(ingestor):
             self._rd_dataset = result
             return result
 
-        ray, cluster_resources = self._ensure_batch_runtime()
+        _, cluster_resources = self._ensure_batch_runtime()
         effective_allow_no_gpu = self._allow_no_gpu or cluster_resources.total_gpu_count() == 0
         derived_overrides = batch_tuning_to_node_overrides(
             effective_extraction.extract_params,
@@ -1108,47 +1104,35 @@ class GraphIngestor(ingestor):
             video_frame_params=effective_extraction.video_frame_params,
             extraction_mode=effective_extraction.extraction_mode,
         )
-        live = self._run_mode == "live"
-        auto_concurrency_nodes = default_concurrency_node_names(
-            effective_extraction.extract_params,
-            self._embed_params,
-            self._store_params,
-            self._caption_params,
-        ) - {name for name, override in self._node_overrides.items() if "concurrency" in override}
-        live_executor = partial(
-            LiveExecutor,
-            pools=self._live_pools,
-            # A stage keeps its loaded size only while the caller sets no GPU share for any stage.
-            planner_sized_nodes=(
-                () if self._sets_gpu_share(effective_extraction.extract_params) else auto_concurrency_nodes
-            ),
-        )
-        executor = (live_executor if live else RayDataExecutor)(
-            graph,
+        executor_kwargs: dict[str, Any] = dict(
             ray_address=self._ray_address,
             batch_size=self._batch_size,
             num_cpus=self._num_cpus,
             num_gpus=self._num_gpus,
             node_overrides=merge_node_overrides(derived_overrides, self._node_overrides),
-            auto_concurrency_nodes=auto_concurrency_nodes,
-        )
-        if live and self._all_buffers():
-            import pandas as pd
-
-            if self._documents or self._inline_texts:
-                raise ValueError(
-                    "run_mode='live' ingests one input type per call; buffers were mixed with other input."
+            auto_concurrency_nodes=(
+                default_concurrency_node_names(
+                    effective_extraction.extract_params,
+                    self._embed_params,
+                    self._store_params,
+                    self._caption_params,
                 )
-
-            executor_input = pd.DataFrame(
-                [{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()]
+                - {name for name, override in self._node_overrides.items() if "concurrency" in override}
+            ),
+        )
+        executor: RayDataExecutor
+        if self._run_mode == "live":
+            executor = LiveExecutor(
+                graph,
+                pools=self._live_pools,
+                gpu_share_set=sets_gpu_share(
+                    self._node_overrides, effective_extraction.extract_params, self._embed_params
+                ),
+                **executor_kwargs,
             )
-        elif not self._inline_texts:
-            executor_input = self._documents
-        elif live:
-            executor_input = self._inline_text_dataframe()
         else:
-            executor_input = self._inline_text_dataset(ray.data)
+            executor = RayDataExecutor(graph, **executor_kwargs)
+        executor_input = self._ray_input()
         if return_results:
             result = executor.ingest(executor_input, return_results=True)
         else:
@@ -1249,7 +1233,8 @@ class GraphIngestor(ingestor):
 
     def _ensure_batch_runtime(self) -> tuple[Any, Any]:
         ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
-        return ray, (plan_resources if self._run_mode == "live" else gather_cluster_resources)(ray)
+        executor_class = LiveExecutor if self._run_mode == "live" else RayDataExecutor
+        return ray, executor_class.plan_resources(ray)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1274,17 +1259,6 @@ class GraphIngestor(ingestor):
     def _url_documents(self) -> list[str]:
         return [str(item.local_path) for item in self._fetched_urls]
 
-    def _sets_gpu_share(self, extract_params: Any) -> bool:
-        """Whether the caller set a GPU share for a stage through batch tuning or node overrides."""
-        tuning = [getattr(params, "batch_tuning", None) for params in (extract_params, self._embed_params)]
-        return any("num_gpus" in override for override in self._node_overrides.values()) or any(
-            value is not None
-            for model in tuning
-            if model is not None
-            for name, value in model.model_dump().items()
-            if name.startswith("gpu_")
-        )
-
     def _all_buffers(self) -> list[tuple[str, BytesIO]]:
         return list(self._buffers)
 
@@ -1301,8 +1275,17 @@ class GraphIngestor(ingestor):
 
         return pd.DataFrame(self._inline_text_rows(), columns=["text", "path"])
 
-    def _inline_text_dataset(self, ray_data: Any) -> Any:
-        return ray_data.from_items(self._inline_text_rows())
+    def _ray_input(self) -> Any:
+        """File paths, or one frame of in-memory rows, for the Ray executors."""
+        if sum(bool(source) for source in (self._inline_texts, self._all_buffers(), self._documents)) > 1:
+            raise ValueError("Pass files, texts, and buffers in separate ingest() calls.")
+        if self._inline_texts:
+            return self._inline_text_dataframe()
+        if not self._all_buffers():
+            return self._documents
+        import pandas as pd
+
+        return pd.DataFrame([{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()])
 
     def _configured_input_paths(self) -> list[str]:
         paths: list[str] = []

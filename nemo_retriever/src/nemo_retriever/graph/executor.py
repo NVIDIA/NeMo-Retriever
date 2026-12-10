@@ -646,6 +646,11 @@ class RayDataExecutor(AbstractExecutor):
         self._auto_concurrency_nodes = auto_concurrency_nodes or set()
         self._resources_preflight_complete = False
 
+    @staticmethod
+    def plan_resources(ray: Any) -> ClusterResources:
+        """Cluster resources that size this executor's stages."""
+        return gather_cluster_resources(ray)
+
     def _has_remote_endpoint(self, node: Node) -> bool:
         """Return whether a node delegates inference to a remote endpoint."""
         if any("invoke_url" in key and bool(value) for key, value in node.operator_kwargs.items()):
@@ -983,9 +988,12 @@ class RayDataExecutor(AbstractExecutor):
         ray = ensure_local_ray_runtime(self._ray_address)
         import ray.data as rd
 
+        if isinstance(data, pd.DataFrame):
+            data = rd.from_items(data.to_dict("records"))
         if not isinstance(data, (rd.Dataset, str, list)):
             raise TypeError(
-                f"data must be a path/glob string, list of globs, or ray.data.Dataset, " f"got {type(data).__name__}"
+                "data must be a path/glob string, list of globs, pandas.DataFrame, or ray.data.Dataset, "
+                f"got {type(data).__name__}"
             )
 
         input_paths: Optional[List[str]] = None

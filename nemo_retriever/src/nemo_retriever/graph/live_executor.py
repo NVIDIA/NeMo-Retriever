@@ -95,10 +95,17 @@ def _comparable(value: object) -> object:
     return value
 
 
-def plan_resources(ray: ModuleType) -> ClusterResources:
-    """Cluster resources for planning a live graph: totals, so loaded actors do not shrink the plan."""
-    cluster = gather_cluster_resources(ray)
-    return cluster.model_copy(update={"available_resources": cluster.total_resources})
+def sets_gpu_share(node_overrides: dict[str, dict[str, Any]], *params: object) -> bool:
+    """Whether the caller set a stage's GPU share through node overrides or a params model's ``batch_tuning``."""
+    if any("num_gpus" in override for override in node_overrides.values()):
+        return True
+    for model in params:
+        tuning = getattr(model, "batch_tuning", None)
+        if tuning is not None and any(
+            value is not None for name, value in tuning.model_dump().items() if name.startswith("gpu_")
+        ):
+            return True
+    return False
 
 
 def _fits(ray: ModuleType, specs: list[_StageSpec], wait_seconds: float) -> bool:
@@ -200,12 +207,17 @@ class LiveExecutor(RayDataExecutor):
     ``REQUIRES_GLOBAL_BATCH`` are rejected. Result row order is not preserved.
     """
 
-    def __init__(
-        self, graph: Graph, *, pools: LiveActorPools, planner_sized_nodes: Collection[str] = (), **kwargs: Any
-    ) -> None:
+    def __init__(self, graph: Graph, *, pools: LiveActorPools, gpu_share_set: bool = False, **kwargs: Any) -> None:
         super().__init__(graph, **kwargs)
         self._pools = pools
-        self._planner_sized_nodes = planner_sized_nodes
+        # A planner-sized stage keeps its loaded size only while the caller sets no GPU share for any stage.
+        self._planner_sized_nodes: Collection[str] = () if gpu_share_set else self._auto_concurrency_nodes
+
+    @staticmethod
+    def plan_resources(ray: ModuleType) -> ClusterResources:
+        """Cluster totals, so the actors this executor keeps loaded do not shrink the next plan."""
+        cluster = gather_cluster_resources(ray)
+        return cluster.model_copy(update={"available_resources": cluster.total_resources})
 
     def _specs(self, nodes: list[Node], cluster: ClusterResources) -> list[_StageSpec]:
         # Sizes automatically planned pools; acquire() checks the result against free resources.
@@ -235,7 +247,7 @@ class LiveExecutor(RayDataExecutor):
         validate_batch: Callable[[pd.DataFrame], None] | None = None,
     ) -> pd.DataFrame:
         ray = ensure_local_ray_runtime(self._ray_address)
-        cluster = plan_resources(ray)
+        cluster = self.plan_resources(ray)
         nodes = self._linearize(resolve_graph(self.graph, cluster))
         is_sink = [isinstance(node.operator, IngestVdbOperator) for node in nodes]
         split = is_sink.index(True) if True in is_sink else len(nodes)

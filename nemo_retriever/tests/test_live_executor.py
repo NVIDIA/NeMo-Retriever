@@ -19,7 +19,8 @@ ray = pytest.importorskip("ray", minversion="2.56.1")
 lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
 from nemo_retriever.common.params import BatchTuningParams, EmbedParams, ExtractParams, TextChunkParams
-from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch
+from nemo_retriever.common.url_fetch import FetchedUrl
+from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch, sets_gpu_share
 from nemo_retriever.graph.pipeline_graph import Graph
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.operators.abstract_operator import AbstractOperator
@@ -202,9 +203,7 @@ class Tag2(Tag):
 def _auto_run(pools, graph, concurrency: int, **sizes: float) -> list[int]:
     overrides = {name: {"concurrency": concurrency, **sizes} for name in ("Tag", "Tag2")}
     auto = {"Tag", "Tag2"}
-    executor = LiveExecutor(
-        graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes=auto, planner_sized_nodes=auto
-    )
+    executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes=auto)
     assert len(executor.ingest(_rows(4))) == 4
     return [len(stage.actors) for stage in pools.stages]
 
@@ -419,7 +418,7 @@ def test_live_is_an_accepted_run_mode_and_rejects_mixed_input_types(tmp_path) ->
 
     ingestor = GraphIngestor(run_mode="live").files([str(pdf), str(txt)]).extract()
 
-    with pytest.raises(ValueError, match="one input type per call"):
+    with pytest.raises(ValueError, match="one extraction graph per call"):
         ingestor.ingest()
     ingestor.close()
 
@@ -430,21 +429,23 @@ def test_live_rejects_buffers_mixed_with_files(tmp_path, local_ray) -> None:
     pdf.write_bytes(b"%PDF-1.4")
     ingestor = GraphIngestor(run_mode="live").files([str(pdf)]).buffers([("b.pdf", BytesIO(b"%PDF-1.4"))]).extract()
 
-    with pytest.raises(ValueError, match="one input type per call"):
+    with pytest.raises(ValueError, match="separate ingest"):
         ingestor.ingest()
     ingestor.close()
 
 
-def test_live_rejects_urls_before_fetching_them(tmp_path, monkeypatch) -> None:
-    pdf = tmp_path / "a.pdf"
+def test_live_rejects_urls(tmp_path, monkeypatch) -> None:
+    pdf, fetched = tmp_path / "a.pdf", tmp_path / "fetched.pdf"
     pdf.write_bytes(b"%PDF-1.4")
+    fetched.write_bytes(b"%PDF-1.4")
+    url = "https://example.com/a.pdf"
     monkeypatch.setattr(
         "nemo_retriever.ingestor.graph_ingestor.fetch_urls",
-        lambda *_args, **_kwargs: pytest.fail("live mode fetched a URL"),
+        lambda *_args, **_kwargs: ([FetchedUrl(url, fetched, "application/pdf", "a.pdf", "pdf", str(fetched))], []),
     )
-    ingestor = GraphIngestor(run_mode="live").files([str(pdf)]).urls("https://example.com/a.pdf").extract()
+    ingestor = GraphIngestor(run_mode="live").files([str(pdf)]).urls(url).extract()
 
-    with pytest.raises(ValueError, match="does not accept URLs"):
+    with pytest.raises(ValueError, match="URLs"):
         ingestor.ingest()
     ingestor.close()
 
@@ -556,7 +557,6 @@ def test_stage_error_leaves_no_call_running_on_the_actor(pools, tmp_path) -> Non
 
 
 def test_a_gpu_share_set_by_the_caller_is_detected() -> None:
-    ingestor = GraphIngestor(run_mode="live")
-    assert not ingestor._sets_gpu_share(ExtractParams())
-    assert ingestor._sets_gpu_share(ExtractParams(batch_tuning=BatchTuningParams(gpu_ocr=0.5)))
-    assert GraphIngestor(run_mode="live", node_overrides={"Tag": {"num_gpus": 0.5}})._sets_gpu_share(None)
+    assert not sets_gpu_share({}, ExtractParams(), None)
+    assert sets_gpu_share({}, ExtractParams(batch_tuning=BatchTuningParams(gpu_ocr=0.5)))
+    assert sets_gpu_share({"Tag": {"num_gpus": 0.5}}, None)

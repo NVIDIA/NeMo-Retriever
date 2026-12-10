@@ -911,6 +911,10 @@ def test_graph_ingestor_autodetects_no_gpu_for_batch_overrides(monkeypatch) -> N
         def __init__(self, graph, **kwargs):
             self.graph = graph
 
+        @staticmethod
+        def plan_resources(ray):
+            return cluster
+
         def ingest(self, data, *, return_results):
             assert return_results is True
             return {"data": data, "graph": self.graph}
@@ -931,7 +935,6 @@ def test_graph_ingestor_autodetects_no_gpu_for_batch_overrides(monkeypatch) -> N
     monkeypatch.setattr(
         "nemo_retriever.ingestor.graph_ingestor.batch_tuning_to_node_overrides", _fake_batch_tuning_to_node_overrides
     )
-    monkeypatch.setattr("nemo_retriever.ingestor.graph_ingestor.gather_cluster_resources", lambda ray: cluster)
     monkeypatch.setattr("nemo_retriever.ingestor.graph_ingestor.RayDataExecutor", _FakeExecutor)
     monkeypatch.setattr("ray.is_initialized", _FakeRay.is_initialized)
 
