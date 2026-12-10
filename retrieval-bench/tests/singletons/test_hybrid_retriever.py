@@ -51,9 +51,37 @@ def test_hybrid_legacy_arm_fallback_rejects_effective_exclusions():
     assert arm.calls == 0
 
 
-def test_hybrid_unload_logs_warning_and_unloads_remaining_arm(caplog):
-    import logging
+def test_hybrid_unload_unloads_both_arms_and_clears_state():
+    from retrieval_bench.singletons.hybrid_retriever import HybridSingletonRetriever
 
+    class _RecordingArm:
+        def __init__(self) -> None:
+            self.unloaded = False
+
+        def unload(self) -> None:
+            self.unloaded = True
+
+    bm25 = _RecordingArm()
+    dense = _RecordingArm()
+    hybrid = HybridSingletonRetriever()
+    hybrid.init(
+        dataset_name="bright/biology",
+        corpus_ids=[],
+        corpus=[],
+        bm25_arm=bm25,
+        dense_arm=dense,
+    )
+
+    hybrid.unload()
+
+    assert dense.unloaded is True
+    assert bm25.unloaded is True
+    assert hybrid._state is None
+    with pytest.raises(RuntimeError, match="not initialized"):
+        hybrid.retrieve("query")
+
+
+def test_hybrid_unload_propagates_dense_error_after_unloading_bm25_and_clearing_state():
     from retrieval_bench.singletons.hybrid_retriever import HybridSingletonRetriever
 
     class _FailingArm:
@@ -67,21 +95,23 @@ def test_hybrid_unload_logs_warning_and_unloads_remaining_arm(caplog):
         def unload(self) -> None:
             self.unloaded = True
 
-    rec = _RecordingArm()
+    bm25 = _RecordingArm()
     hybrid = HybridSingletonRetriever()
     hybrid.init(
         dataset_name="bright/biology",
         corpus_ids=[],
         corpus=[],
-        bm25_arm=_FailingArm(),
-        dense_arm=rec,
+        bm25_arm=bm25,
+        dense_arm=_FailingArm(),
     )
 
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(RuntimeError, match="boom"):
         hybrid.unload()
 
-    assert rec.unloaded is True
-    assert "Failed to unload hybrid retriever arm" in caplog.text
+    assert bm25.unloaded is True
+    assert hybrid._state is None
+    with pytest.raises(RuntimeError, match="not initialized"):
+        hybrid.retrieve("query")
 
 
 def test_iter_with_progress_surfaces_unexpected_tqdm_errors(monkeypatch):

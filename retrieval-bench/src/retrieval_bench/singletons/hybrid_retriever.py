@@ -27,14 +27,11 @@ The adapter implements the standard retriever contract used by
 
 from __future__ import annotations
 
-import logging
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from retrieval_bench.nemo_agentic.utils import rrf as _rrf
 from retrieval_bench.singletons.bm25s_retriever import bm25_model_id
-
-logger = logging.getLogger(__name__)
 
 
 def hybrid_model_id(
@@ -247,16 +244,14 @@ class HybridSingletonRetriever:
         with self._lock:
             state = self._state
             self._state = None
-        # Best-effort: unload both arms. Wrap each in its own try so a
-        # failure on one doesn't strand the other.
-        if state is not None:
-            for arm in (state.bm25_arm, state.dense_arm):
-                if arm is None:
-                    continue
-                try:
-                    arm.unload()
-                except Exception:
-                    logger.warning("Failed to unload hybrid retriever arm %r", arm, exc_info=True)
+        if state is None:
+            return
+        try:
+            if state.dense_arm is not None:
+                state.dense_arm.unload()
+        finally:
+            if state.bm25_arm is not None:
+                state.bm25_arm.unload()
 
 
 # ---------------------------------------------------------------------------
