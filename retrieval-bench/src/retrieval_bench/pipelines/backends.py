@@ -76,6 +76,20 @@ def _embedding_rank_world_from_cfg(cfg: Dict[str, Any]) -> Tuple[int, int]:
     return rank, world
 
 
+def _env_embedding_world_size() -> int:
+    """Resolve world size from ``WORLD_SIZE`` for backends without per-cfg sharding."""
+    world_raw = os.environ.get("WORLD_SIZE")
+    if world_raw is None or not str(world_raw).strip():
+        return 1
+    try:
+        world = int(world_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid WORLD_SIZE={world_raw!r}: expected a positive integer.") from exc
+    if world < 1:
+        raise ValueError(f"WORLD_SIZE must be >= 1, got {world!r}")
+    return world
+
+
 def _vllm_tensor_parallel_size(backend_adapter: str, vllm_kwargs: Dict[str, Any]) -> int:
     if backend_adapter != "vllm":
         return 1
@@ -110,13 +124,14 @@ def resolve_local_rank_cuda_device(
     ordinal is within the visible CUDA devices.
 
     For vLLM workers with ``tensor_parallel_size > 1``:
+      - When ``LOCAL_RANK`` is unset, or when a single local worker owns a scheduler-isolated
+        ``tp``-GPU allocation (``local_rank == 0`` and ``visible_count == tp``), preserves
+        unqualified ``"cuda"`` so vLLM uses all visible GPUs.
       - When ``LOCAL_RANK`` is set and ``(local_rank + 1) * tp <= visible_count``, returns
         the rank-local GPU slice ``"cuda:<start>,...,<end-1>"``.
-      - When ``LOCAL_RANK`` is unset, or when each worker already has a scheduler-isolated
-        ``tp``-GPU slice (``visible_count == tp`` and ``local_rank >= 1``), preserves
-        unqualified ``"cuda"`` so vLLM uses all visible GPUs.
-      - Raises ``ValueError`` when ``tp > visible_count`` or the rank-local slice is out of
-        range of the visible CUDA devices.
+      - Raises ``ValueError`` when ``tp > visible_count`` or ``(local_rank + 1) * tp > visible_count``
+        (including ``local_rank >= 1`` with ``visible_count == tp``, which cannot safely
+        distinguish scheduler-isolated workers from a shared-mask ``torchrun`` launch).
     """
     device_str = str(device)
     if device_str.strip().lower() != "cuda":
@@ -172,13 +187,14 @@ def resolve_local_rank_cuda_device(
 
     start = local_rank * effective_tp
     end = start + effective_tp
+    if local_rank == 0 and visible_count == effective_tp:
+        return device_str
     if visible_count is None or end <= visible_count:
         return "cuda:" + ",".join(str(i) for i in range(start, end))
-    if visible_count == effective_tp and local_rank >= 1:
-        return device_str
     raise ValueError(
-        f"LOCAL_RANK={local_rank} with tensor_parallel_size={effective_tp} requires CUDA device(s) "
-        f"{start}..{end - 1}, which is out of range for {visible_count} visible CUDA device(s)."
+        f"LOCAL_RANK={local_rank} with tensor_parallel_size={effective_tp} requires at least {end} "
+        f"visible CUDA device(s) (CUDA device(s) {start}..{end - 1} out of range for {visible_count} visible). "
+        "On scheduler-isolated layouts, pass an explicit device or run with LOCAL_RANK=0."
     )
 
 
@@ -1335,12 +1351,18 @@ def init_backend(
         if cfg:
             raise ValueError(f"Unknown pipeline arg(s) for backend {backend!r}: {', '.join(sorted(cfg))}")
 
+        embedding_world_size = _env_embedding_world_size()
+        effective_device = resolve_local_rank_cuda_device(
+            device,
+            embedding_world_size=embedding_world_size,
+        )
+
         retriever.init(
             dataset_name=dataset_name,
             corpus_ids=corpus_ids,
             corpus=corpus,
             model_id=model_id,
-            device=device,
+            device=effective_device,
             top_k=top_k,
             batch_size=batch_size,
             corpus_batch_size=corpus_batch_size,
@@ -1420,12 +1442,18 @@ def init_backend(
         if cfg:
             raise ValueError(f"Unknown pipeline arg(s) for backend {backend!r}: {', '.join(sorted(cfg))}")
 
+        embedding_world_size = _env_embedding_world_size()
+        effective_device = resolve_local_rank_cuda_device(
+            device,
+            embedding_world_size=embedding_world_size,
+        )
+
         retriever.init(
             dataset_name=str(dataset_name),
             corpus_ids=corpus_ids,
             corpus=corpus,
             model_id=str(model_id),
-            device=device,
+            device=effective_device,
             top_k=top_k,
             corpus_batch_size=corpus_batch_size,
             max_scoring_batch_size=max_scoring_batch_size,

@@ -191,9 +191,20 @@ def test_resolve_local_rank_cuda_device_for_sharded_vllm_tp_gt_1(monkeypatch):
         == "cuda"
     )
 
-    # Scheduler-isolated worker node (2 visible GPUs for tp=2, LOCAL_RANK=1) preserves "cuda".
+    # Shared-mask torchrun launch (2 visible GPUs for tp=2, LOCAL_RANK=1) fails loudly
+    # rather than silently placing two local workers on the same GPUs.
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setenv("LOCAL_RANK", "1")
+    with pytest.raises(ValueError, match="requires at least 4 visible CUDA device"):
+        resolve_local_rank_cuda_device(
+            "cuda",
+            embedding_world_size=2,
+            backend_adapter="vllm",
+            tensor_parallel_size=2,
+        )
+
+    # Scheduler-isolated single local worker (2 visible GPUs for tp=2, LOCAL_RANK=0) preserves "cuda".
+    monkeypatch.setenv("LOCAL_RANK", "0")
     assert (
         resolve_local_rank_cuda_device(
             "cuda",
@@ -246,8 +257,30 @@ def test_init_backend_resolves_sharded_device_after_reading_vllm_kwargs(monkeypa
     )
     assert fake_vllm.init_kwargs["device"] == "cuda:2,3"
 
-    # Isolated 2-GPU worker preserves unqualified "cuda".
+    # Shared-mask 2-GPU launch with tp=2 and LOCAL_RANK=1 fails loudly.
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    fake_vllm_overlap = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_vllm_overlap)
+    with pytest.raises(ValueError, match="requires at least 4 visible CUDA device"):
+        backends_mod.init_backend(
+            "qwen3-embedding-0.6b",
+            dataset_name="bright/biology",
+            corpus_ids=["doc-1"],
+            corpus=[{"image": None, "markdown": "body"}],
+            overrides={
+                "backend_adapter": "vllm",
+                "vllm_kwargs": {"tensor_parallel_size": 2},
+                "embedding_rank": 1,
+                "embedding_world_size": 2,
+            },
+            device="cuda",
+        )
+    assert fake_vllm_overlap.init_kwargs is None
+
+    # Scheduler-isolated single local worker (2 visible GPUs for tp=2, LOCAL_RANK=0,
+    # global embedding_rank=1/2) preserves unqualified "cuda".
+    monkeypatch.setenv("LOCAL_RANK", "0")
     fake_vllm_isolated = _FakeRetriever()
     monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_vllm_isolated)
     backends_mod.init_backend(
@@ -267,6 +300,7 @@ def test_init_backend_resolves_sharded_device_after_reading_vllm_kwargs(monkeypa
 
     # HF adapter resolves to single local GPU "cuda:1".
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setenv("LOCAL_RANK", "1")
     fake_hf = _FakeRetriever()
     monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_hf)
     backends_mod.init_backend(
@@ -282,3 +316,63 @@ def test_init_backend_resolves_sharded_device_after_reading_vllm_kwargs(monkeypa
         device="cuda",
     )
     assert fake_hf.init_kwargs["device"] == "cuda:1"
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "llama-nemoretriever-colembed-3b-v1",
+        "nemotron-colembed-vl-8b-v2",
+    ],
+)
+def test_init_backend_resolves_colembed_local_rank_cuda_device(monkeypatch, backend):
+    from retrieval_bench.pipelines import backends as backends_mod
+
+    class _FakeRetriever:
+        def __init__(self) -> None:
+            self.init_kwargs = None
+
+        def init(self, **kwargs):
+            self.init_kwargs = kwargs
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+
+    # Default unqualified "cuda" resolves to rank-local "cuda:1".
+    fake_default = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_default)
+    backends_mod.init_backend(
+        backend,
+        dataset_name="bright/biology",
+        corpus_ids=["doc-1"],
+        corpus=[{"image": None, "markdown": "body"}],
+        device="cuda",
+    )
+    assert fake_default.init_kwargs["device"] == "cuda:1"
+
+    # Explicit device override ("cuda:0") is preserved unchanged.
+    fake_explicit = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_explicit)
+    backends_mod.init_backend(
+        backend,
+        dataset_name="bright/biology",
+        corpus_ids=["doc-1"],
+        corpus=[{"image": None, "markdown": "body"}],
+        device="cuda:0",
+    )
+    assert fake_explicit.init_kwargs["device"] == "cuda:0"
+
+    # Single-rank launch (WORLD_SIZE unset) preserves unqualified "cuda".
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    fake_single = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda _b, *_a, **_k: fake_single)
+    backends_mod.init_backend(
+        backend,
+        dataset_name="bright/biology",
+        corpus_ids=["doc-1"],
+        corpus=[{"image": None, "markdown": "body"}],
+        device="cuda",
+    )
+    assert fake_single.init_kwargs["device"] == "cuda"
