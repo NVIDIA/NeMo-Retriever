@@ -6,15 +6,20 @@ package nrl.benchmark;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Base64;
-import org.apache.spark.sql.api.java.UDF1;
+import org.apache.spark.sql.api.java.UDF2;
 import scala.collection.Seq;
 
 /** Match NRL's big-endian float32 base64 representation without Python UDFs. */
-public final class VectorBase64 implements UDF1<Seq<Object>, String> {
+public final class VectorBase64 implements UDF2<Seq<Object>, Integer, String> {
     @Override
-    public String call(Seq<Object> values) {
-        if (values == null || values.length() != 768) {
-            throw new IllegalArgumentException("Expected a non-null 768-dimensional embedding");
+    public String call(Seq<Object> values, Integer expectedDimensions) {
+        if (expectedDimensions == null || expectedDimensions <= 0) {
+            throw new IllegalArgumentException("Expected dimensions must be positive");
+        }
+        if (values == null || values.length() != expectedDimensions) {
+            throw new IllegalArgumentException(
+                "Expected a non-null " + expectedDimensions + "-dimensional embedding"
+            );
         }
         ByteBuffer bytes = ByteBuffer.allocate(values.length() * 4).order(ByteOrder.BIG_ENDIAN);
         scala.collection.Iterator<Object> iterator = values.iterator();

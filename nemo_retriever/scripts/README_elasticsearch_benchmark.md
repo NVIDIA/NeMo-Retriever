@@ -78,6 +78,36 @@ python nemo_retriever/scripts/benchmark_elasticsearch_writers.py \
 
 Each index name and output directory must be new. The script rejects an existing index or output directory. It preserves a partial index after an ingestion failure. To rerun, use new names or remove only the failed benchmark artifacts after confirming that you no longer need them.
 
+The script accepts multiple `--input` paths and scans directories recursively.
+The dataset preflight records the selected files in `result.json`.
+Use `--vector-column` to select the input vector field and `--vector-dim` to
+set its required fixed-size list width. The defaults are `embedding` and `768`;
+set both explicitly when your staged data uses another schema. These options
+select and validate existing vectors; they do not regenerate embeddings.
+
+For the Hadoop writer, the following settings control client-side retries and
+request sizing:
+
+| Option | Default | Scope |
+| --- | --- | --- |
+| `--spark-task-max-failures` | `8` | Maximum Spark task attempts before stage failure. |
+| `--hadoop-http-timeout` | `30m` | Connector HTTP request timeout. |
+| `--hadoop-http-retries` | `20` | Connector HTTP retries across nodes. |
+| `--hadoop-write-retries` | `20` | Connector bulk-write retries. |
+| `--hadoop-retry-wait` | `30s` | Wait between connector bulk-write retries. |
+| `--hadoop-batch-bytes` | `25mb` | Maximum connector bulk-request size. |
+
+Keep IDs deterministic when Spark tasks or bulk requests retry. Retries can
+replace the same logical document more than once. The final validation compares
+live document and vector-field counts, then checks sampled vectors and source
+metadata. Deleted-document or segment statistics can include replaced versions
+and do not establish the live searchable count.
+
+`--max-overwritten-rows` defaults to `0`. Increase it only when the input is
+expected to contain repeated IDs, and retain that allowance with the results.
+The benchmark does not persist source checkpoints or resume its partial index;
+retry controls are not a resumable-ingestion guarantee.
+
 The settings above allocate substantial CPU and memory resources. Confirm that the node can provide those resources alongside all Elasticsearch nodes. `--workers` controls Python bulk concurrency in the HTTP run and the maximum coalesced Spark partition count in the Hadoop run. Identical values do not guarantee identical active request concurrency.
 
 For a smoke test, point `--input` at the same single Parquet file in both runs. The script accepts a file or a directory; it does not implement a row-limit flag.

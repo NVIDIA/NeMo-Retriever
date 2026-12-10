@@ -247,6 +247,17 @@ class _StreamingVdbActor:
         spooled_batches = 0
         spooled_bytes = 0
         queue_wait_seconds = 0.0
+        pending_spool = []
+
+        def acknowledge_spool_batch() -> None:
+            # Called only after the backend has drained this batch successfully.
+            if not pending_spool:
+                return
+            source, batch = pending_spool.pop(0)
+            source.close()
+            os.unlink(batch.path)
+            if spool_ack_queue is not None:
+                spool_ack_queue.put(batch.bytes)
 
         def queued_batches() -> Iterator[Any]:
             nonlocal batches, rows, spooled_batches, spooled_bytes, queue_wait_seconds
@@ -263,25 +274,33 @@ class _StreamingVdbActor:
                     rows += batch.rows
                     spooled_batches += 1
                     spooled_bytes += batch.bytes
+                    if spool_ack_queue is None:
+                        raise ValueError("Spooled batches require a backend acknowledgment queue.")
                     source = pa.memory_map(batch.path, "r")
-                    try:
-                        yield pa.ipc.open_file(source).read_all()
-                    finally:
-                        source.close()
-                        try:
-                            os.unlink(batch.path)
-                        finally:
-                            if spool_ack_queue is not None:
-                                spool_ack_queue.put(batch.bytes)
+                    pending_spool.append((source, batch))
+                    yield pa.ipc.open_file(source).read_all()
                     continue
                 rows += int(getattr(batch, "num_rows", len(batch)))
                 yield batch
 
         started = time.perf_counter()
-        if self._prepared:
-            self._operator._stream_ingest_prepared(queued_batches())
-        else:
-            self._operator._stream_ingest(queued_batches())
+        try:
+            if self._prepared:
+                if spool_ack_queue is not None:
+                    self._operator._stream_ingest_prepared(
+                        queued_batches(), on_batch_committed=acknowledge_spool_batch
+                    )
+                else:
+                    self._operator._stream_ingest_prepared(queued_batches())
+            else:
+                if spool_ack_queue is not None:
+                    raise ValueError("Disk spooling requires prepared ingestion.")
+                self._operator._stream_ingest(queued_batches())
+        finally:
+            # Failed batches stay on disk for explicit replay. Closing an input
+            # iterator is not proof of a successful external write.
+            for source, _batch in pending_spool:
+                source.close()
         result = {
             "actor_pid": os.getpid(),
             "batches": batches,

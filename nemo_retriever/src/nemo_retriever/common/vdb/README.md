@@ -90,18 +90,28 @@ Dataset production and the serialized storage actor:
 | `stream_ingest_spool_directory` | `None` | Parent directory for a unique run directory that holds prepared Arrow IPC batches. |
 | `stream_ingest_spool_max_bytes` | `None` | Maximum bytes across outstanding spool files before the producer waits. |
 
-Disk-backed spooling requires `stream_ingest_prepare_concurrency`. The producer
-writes each prepared Arrow batch to the run directory and queues a lightweight
-descriptor. The sink reads the file and removes it after handing the corresponding
-actions to the backend stream. Set `stream_ingest_spool_max_bytes` according to
-available disk capacity. Spooling absorbs temporary sink stalls, but it does not
-increase the throughput of the serialized VDB mutation and is not a durable
-replay log. Use deterministic document IDs and backend resume semantics when
-exact recovery is required. A failed or interrupted run can leave its unique run
-subdirectory for inspection or manual cleanup.
+Disk-backed spooling requires `stream_ingest_prepare_concurrency` and an
+explicit prepared-batch acknowledgment capability. The Elasticsearch backend
+supports it with `input_format="embedding_parquet"` and
+`delete_index_on_failure=False`. Backends without acknowledgment support reject
+the spool path before consuming files; LanceDB does not support this path.
 
-For example, configure a terminal LanceDB sink with parallel preparation and a
-bounded disk spool as follows:
+The producer writes prepared Arrow files and queues lightweight descriptors.
+Elasticsearch drains each batch's bulk writes before calling the acknowledgment
+callback. The sink then closes and deletes that file and releases its byte
+allowance. A failed batch's file remains available for inspection or explicit
+replay. The index must remain intact after a later failure because acknowledged
+spool files have already been removed.
+
+Set the spool byte limit according to available disk capacity. Spooling absorbs
+temporary sink stalls but does not increase serialized mutation throughput.
+It is not an automatic replay log or an exactly-once guarantee. A failed batch
+can have partial writes; use deterministic IDs and compatible backend retry
+settings. Final refresh can fail after earlier batches succeed. Retain the run
+subdirectory for investigation before manually cleaning up failed input.
+
+For a terminal graph whose Elasticsearch sink uses the prepared-input settings
+above, configure parallel preparation and a bounded spool as follows:
 
 ```python
 executor = RayDataExecutor(
@@ -115,13 +125,19 @@ executor = RayDataExecutor(
 )
 ```
 
-The FineWeb Parquet workload in `scripts/ingest_fineweb_parquet.py` uses the
-example buffering values by default. Its spool flags are
-`--stream-spool-directory` and `--stream-spool-max-gib`; its in-memory buffer
-flags are `--stream-prefetch-batches` and `--stream-queue-size`. The workload's
-80% GPU utilization guarantee applies only during steady-state embedding.
-Startup, final queue draining, and LanceDB index construction do not run the
-embedder and are outside that utilization guarantee.
+The FineWeb Parquet workload in `scripts/ingest_fineweb_parquet.py` defaults to
+`--stream-prefetch-batches=8` and `--stream-queue-size=65536`, but leaves disk
+spooling disabled: `--stream-spool-directory` defaults to `None`. Its
+`--stream-spool-max-gib` default is `8192`; the script passes that byte limit
+only when a spool directory is supplied. The current LanceDB sink does not
+support acknowledged spooling, so leave these spool controls unset for its
+normal ingestion path. Use an acknowledgment-capable prepared backend, such as
+the Elasticsearch graph described above, when opting into a disk spool.
+
+GPU utilization depends on the model, input lengths, batching, and sink
+throughput. Measure steady-state embedding separately from startup, final queue
+draining, and LanceDB index construction. Buffering does not guarantee a
+utilization level.
 
 ### FineWeb embedding Parquet staging
 

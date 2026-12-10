@@ -201,7 +201,7 @@ class IngestVdbOperator(AbstractOperator):
         records = _iter_client_vdb_records(_iter_batch_rows((batch,)))
         return self._vdb.prepare_stream_ingest_batch(records)
 
-    def _stream_ingest_prepared(self, batches: Iterable[Any]) -> None:
+    def _stream_ingest_prepared(self, batches: Iterable[Any], *, on_batch_committed=None) -> None:
         """Forward canonical Arrow batches to the backend without row conversion."""
 
         if not self._supports_prepared_stream_ingest():
@@ -216,7 +216,16 @@ class IngestVdbOperator(AbstractOperator):
                 yield batch
 
         started = time.perf_counter()
-        self._vdb.stream_ingest_prepared_batches(counted_batches())
+        if on_batch_committed is None:
+            self._vdb.stream_ingest_prepared_batches(counted_batches())
+        else:
+            if not getattr(self._vdb, "supports_prepared_batch_ack", False):
+                raise UnsupportedVDBOperation(
+                    f"{type(self._vdb).__name__} does not support acknowledged disk spooling"
+                )
+            self._vdb.stream_ingest_prepared_batches(
+                counted_batches(), on_batch_committed=on_batch_committed
+            )
         total_seconds = time.perf_counter() - started
         self._stream_ingest_timings = {
             "total_seconds": total_seconds,

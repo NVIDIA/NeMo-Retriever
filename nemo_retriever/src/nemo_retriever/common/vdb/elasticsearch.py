@@ -142,6 +142,7 @@ class Elasticsearch(VDB):
         if self.input_format not in {"nrl", "embedding_parquet"}:
             raise ValueError("input_format must be 'nrl' or 'embedding_parquet'")
         self.supports_prepared_stream_ingest = self.input_format == "embedding_parquet"
+        self.supports_prepared_batch_ack = self.supports_prepared_stream_ingest
         self._client = client
         self._bulk_helper = bulk_helper
         self._client_kwargs = {
@@ -445,13 +446,20 @@ class Elasticsearch(VDB):
                         action["_id"] = doc_id
                     yield action
 
-    def stream_ingest_prepared_batches(self, batches: Iterable[Any]) -> None:
+    def stream_ingest_prepared_batches(self, batches: Iterable[Any], *, on_batch_committed=None) -> None:
         """Stream staged embedding Parquet batches into one replacement index."""
         if not self.supports_prepared_stream_ingest:
             raise UnsupportedVDBOperation("Elasticsearch prepared streaming is unavailable for this configuration.")
+        if on_batch_committed is not None and self.delete_index_on_failure:
+            raise ValueError("Acknowledged disk spooling requires delete_index_on_failure=False.")
         self.create_index()
         try:
-            self._streaming_bulk(self._prepared_actions(batches))
+            if on_batch_committed is None:
+                self._streaming_bulk(self._prepared_actions(batches))
+            else:
+                for batch in batches:
+                    self._streaming_bulk(self._prepared_actions((batch,)))
+                    on_batch_committed()
             if self.refresh_on_finish:
                 self.client.indices.refresh(index=self.index_name)
         except BaseException:

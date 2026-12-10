@@ -8,8 +8,8 @@ Use this documentation to learn how [NeMo Retriever Library](overview.md) stores
 - [Keep the embedding model aligned](#lancedb-embedding-model-compatibility)
 - [LanceDB Overview](#why-lancedb)
 - [Upload to LanceDB](#upload-to-lancedb)
-- [Elasticsearch with NVIDIA cuVS](#elasticsearch-cuvs)
     - [Direct LanceDB ingest and retrieval](#direct-lancedb-ingest-and-retrieval)
+- [Elasticsearch with NVIDIA cuVS](#elasticsearch-cuvs)
 - [Semantic retrieval](#semantic-retrieval)
 - [Metadata and filtering](#metadata-and-filtering)
 - [LanceDB deployment characteristics](#lancedb-deployment-characteristics)
@@ -180,6 +180,37 @@ Query ingested tables with `LanceDB.retrieval()` (precomputed vectors) or with [
 
 To use a custom operator, pass a `VDB` instance as `vdb` to `IngestVdbOperator` (refer to [Build a Custom Vector Database Operator](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/examples/building_vdb_operator.ipynb)).
 
+## Elasticsearch with NVIDIA cuVS { #elasticsearch-cuvs }
+
+The experimental Elasticsearch backend in this checkout is available through
+`vdb_op="elasticsearch"` in the SDK and graph-operator path. Install its optional
+client dependency with `pip install "nemo-retriever[elasticsearch]"`. The root
+`retriever ingest` and `retriever query` commands remain LanceDB-first; they do
+not expose a general Elasticsearch configuration surface.
+
+The backend stores dense vectors and supports precomputed-vector retrieval.
+Set the vector width to the actual embedding length and keep the same embedding
+model and prompts at ingestion and query time. Collection and document lifecycle
+methods are not implemented by this experimental backend.
+
+By default, index creation requires Elasticsearch to report GPU vector indexing
+through its xpack usage API. Use a compatible Elasticsearch build, license,
+CUDA libraries, and NVIDIA cuVS runtime. GPU availability in a container alone
+does not establish that indexing used a GPU. cuVS accelerates supported HNSW
+construction in Elasticsearch; search over those indexes runs on the CPU.
+
+The workload scripts can ingest staged embedding Parquet without rerunning the
+embedder. The Python bulk writer and Spark Elasticsearch-Hadoop writer both
+use Elasticsearch's HTTP bulk protocol. Refer to the checkout's
+`nemo_retriever/scripts/README_elasticsearch_benchmark.md` for the experimental
+comparison workflow and validation boundaries. Those scripts are not a released
+Retriever CLI workflow.
+
+Preserve partial indexes explicitly when retrying an interrupted ingestion.
+Reuse deterministic document IDs with a compatible mapping and append/upsert
+configuration. This avoids duplicate logical documents but does not provide
+persisted source checkpoints or exactly-once processing by itself.
+
 ## Semantic retrieval { #semantic-retrieval }
 
 Semantic retrieval uses dense embeddings to find content that is similar in meaning to a query. In NeMo Retriever Library, the default vector path is LanceDB. Use these resources together with the sections on this page:
@@ -303,28 +334,42 @@ sink:
 | `stream_ingest_spool_directory` | `None` | Stores prepared Arrow IPC batches in a unique run subdirectory before the serialized VDB sink consumes them. |
 | `stream_ingest_spool_max_bytes` | `None` | Bounds the total bytes in outstanding spool files. The producer waits when the bound is reached. |
 
-Disk-backed spooling requires `stream_ingest_prepare_concurrency`. The executor
-queues lightweight file descriptors instead of the prepared Arrow contents.
-The sink deletes each spool file after it hands the corresponding actions to the
-backend stream. Use a spool path on storage with enough free capacity for the
-configured byte bound. The spool is a bounded performance buffer, not a durable
-replay log: a backend failure can occur after a consumed spool file is removed.
-Use deterministic document IDs and a resumable backend configuration when exact
-recovery is required. A failed or interrupted run can leave its unique run
-subdirectory for inspection or manual cleanup.
+Disk-backed spooling requires `stream_ingest_prepare_concurrency` and a
+prepared-ingestion backend that explicitly supports per-batch acknowledgments.
+The Elasticsearch backend supports this path with
+`input_format="embedding_parquet"` and `delete_index_on_failure=False`.
+Backends without this acknowledgment capability reject spooling before consuming
+its files. LanceDB does not support this acknowledged spool path.
+
+The executor queues lightweight file descriptors instead of prepared Arrow
+contents. Elasticsearch drains the bulk write for each prepared batch before
+acknowledging it. Only then does the sink close and delete that batch's spool
+file and release its byte allowance. A failed batch retains its spool file for
+inspection or explicit replay. Preserving the index on failure also prevents a
+later error from deleting writes whose spool files were already acknowledged.
+
+Use a spool path with enough free capacity for the configured byte bound.
+This spool is a bounded performance buffer, not an automatic durable replay log
+or an exactly-once ingestion mechanism. A failed batch can have partial writes;
+reuse deterministic IDs and a compatible append/upsert configuration when
+replaying it. Refresh or finalization can still fail after individual batches
+succeed. A failed or interrupted run can leave its unique run subdirectory for
+inspection or manual cleanup.
 
 The spool decouples embedding from short sink stalls and preserves more
 continuous GPU work. It does not make the serialized sink faster. Size the
 prefetch and queue settings for the workload, and set
-`stream_ingest_spool_max_bytes` to prevent unbounded disk use. The workload's
-80% GPU utilization guarantee applies only to the steady-state embedding phase.
-Startup, final queue draining, and LanceDB index construction do not perform
-embedding and are outside that utilization guarantee.
+`stream_ingest_spool_max_bytes` to prevent unbounded disk use. GPU utilization
+depends on the model, input lengths, batch settings, and downstream throughput.
+Measure steady-state embedding separately from startup, final queue draining,
+and LanceDB index construction; buffering does not guarantee a utilization level.
 
-Workload-specific scripts can select larger values than the general executor
-defaults. Override them with `--stream-prefetch-batches`,
-`--stream-queue-size`, `--stream-spool-directory`, and
-`--stream-spool-max-gib`.
+Workload-specific scripts can select larger in-memory buffers than the general
+executor defaults. The FineWeb workload exposes `--stream-prefetch-batches`
+and `--stream-queue-size`, but leaves disk spooling disabled by default.
+Its `--stream-spool-directory` defaults to `None`, and its byte limit applies
+only when a directory is supplied. Leave spool controls unset for the current
+LanceDB sink, which does not implement acknowledged spooling.
 
 #### Stage FineWeb embeddings in Parquet
 

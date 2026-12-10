@@ -315,3 +315,27 @@ def test_prepared_append_uses_deterministic_ids() -> None:
 
 def test_factory_resolves_elasticsearch_backend() -> None:
     assert get_vdb_op_cls("elasticsearch") is Elasticsearch
+
+
+def test_prepared_ack_waits_for_bulk_and_preserves_failed_batch(monkeypatch):
+    backend = Elasticsearch(client=_FakeClient(), vector_dim=2,
+                            input_format='embedding_parquet', delete_index_on_failure=False)
+    completed = []
+    monkeypatch.setattr(backend, 'create_index', lambda: None)
+    monkeypatch.setattr(backend, '_prepared_actions', lambda batches: iter(batches))
+    def bulk(actions):
+        value = next(actions)
+        if value == 'bad':
+            raise RuntimeError('write failed')
+        completed.append(value)
+    monkeypatch.setattr(backend, '_streaming_bulk', bulk)
+    with pytest.raises(RuntimeError, match='write failed'):
+        backend.stream_ingest_prepared_batches(['good', 'bad'], on_batch_committed=lambda: completed.append('ack'))
+    assert completed == ['good', 'ack']
+
+
+def test_prepared_ack_rejects_destructive_failure_policy():
+    backend = Elasticsearch(client=_FakeClient(), vector_dim=2,
+                            input_format='embedding_parquet', delete_index_on_failure=True)
+    with pytest.raises(ValueError, match='delete_index_on_failure=False'):
+        backend.stream_ingest_prepared_batches([], on_batch_committed=lambda: None)
