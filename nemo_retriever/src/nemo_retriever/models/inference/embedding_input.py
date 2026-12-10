@@ -341,14 +341,21 @@ def prepare_embedding_inputs(
         split_parent_positions.add(first_output_position)
         split_child_positions.update(range(first_output_position, first_output_position + len(child_updates)))
 
-    # Repeat source rows before changing child content so unrelated columns keep
-    # their exact values and extension dtypes (including nullable and categorical).
-    prepared = frame.iloc[source_positions].copy().reset_index(drop=True)
-    for column, replacements in updates.items():
-        values = prepared[column].tolist() if column in prepared else [None] * len(prepared)
-        for position, value in replacements.items():
-            values[position] = value
-        dtype = prepared[column].dtype if column in prepared else object
+    # Build updated columns without first repeating their original values. A very
+    # large source document may expand into thousands of children; materializing
+    # the original multi-megabyte string once per child wastes tens of GiB and can
+    # crash Arrow-backed pandas arrays before those values are replaced.
+    prepared = pd.DataFrame(index=pd.RangeIndex(len(source_positions)))
+    for column in dict.fromkeys([*frame.columns, *updates]):
+        replacements = updates.get(column)
+        if not replacements:
+            prepared[column] = frame[column].iloc[source_positions].reset_index(drop=True)
+            continue
+        values = [
+            replacements[position] if position in replacements else frame[column].iloc[source_position]
+            for position, source_position in enumerate(source_positions)
+        ]
+        dtype = frame[column].dtype if column in frame else object
         if column == "metadata":
             dtype = object
         elif isinstance(dtype, pd.CategoricalDtype):

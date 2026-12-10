@@ -2,7 +2,12 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from nemo_retriever.models.inference.embedding_input import EmbeddingInputPolicy
+import pandas as pd
+
+from nemo_retriever.models.inference.embedding_input import (
+    EmbeddingInputPolicy,
+    prepare_embedding_inputs,
+)
 
 
 class _LossyDecodeTokenizer:
@@ -46,3 +51,30 @@ def test_exact_source_fallback_preserves_token_ranges() -> None:
     assert children[-1].end_token == sum(
         len(policy.tokenizer.encode(child.content, add_special_tokens=False)) for child in children
     )
+
+
+def test_prepare_large_arrow_string_does_not_repeat_parent_text_before_replacement() -> None:
+    policy = EmbeddingInputPolicy(
+        tokenizer=_LossyDecodeTokenizer(),
+        max_tokens=1_000,
+        prefix="",
+    )
+    text = "x" * 100_000
+    frame = pd.DataFrame(
+        {
+            "text": pd.Series([text, "short"], dtype="string[pyarrow]"),
+            "_content_type": ["text", "text"],
+            "metadata": [
+                {"content_metadata": {"type": "text", "id": "large"}},
+                {"content_metadata": {"type": "text", "id": "short"}},
+            ],
+        }
+    )
+
+    result = prepare_embedding_inputs(frame, policy=policy)
+
+    large_children = result.frame.iloc[:-1]
+    assert len(large_children) > 100
+    assert "".join(large_children["text"].tolist()) == text
+    assert result.frame.iloc[-1]["text"] == "short"
+    assert max(large_children["text"].str.len()) <= 1_000

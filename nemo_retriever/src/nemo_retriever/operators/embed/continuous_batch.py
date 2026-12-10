@@ -35,6 +35,7 @@ class AsyncVllmEmbeddingEngine:
         max_model_len: int,
         gpu_memory_utilization: float,
         dimensions: int | None,
+        pooling_type: str = "MEAN",
         max_num_seqs: int = 512,
         pooler_use_activation: bool | None = None,
     ) -> None:
@@ -54,7 +55,7 @@ class AsyncVllmEmbeddingEngine:
         del dimensions
         pooler_config = PoolerConfig(
             task="embed",
-            pooling_type="MEAN",
+            pooling_type=pooling_type,
             use_activation=pooler_use_activation,
         )
         engine_args = AsyncEngineArgs(

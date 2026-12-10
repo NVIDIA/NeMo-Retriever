@@ -18,10 +18,12 @@ from nemo_retriever.models.hf_model_registry import HF_MODEL_REVISIONS
 EmbedModelFamily = Literal["text", "vl"]
 
 _MODEL_PROFILES: dict[str, tuple[EmbedModelFamily, str]] = {
+    "gemma3_text": ("text", "Gemma3TextModel"),
     "llama_bidirec": ("text", "LlamaBidirectionalModel"),
     "llama_nemotron_vl": ("vl", "LlamaNemotronVLModel"),
     "mistral3": ("text", "Mistral3Model"),
     "ministral3": ("text", "Ministral3Model"),
+    "qwen3": ("text", "Qwen3ForCausalLM"),
 }
 _DEFAULT_QUERY_PREFIX = "query: "
 _DEFAULT_DOCUMENT_PREFIX = "passage: "
@@ -41,6 +43,7 @@ class EmbedModelSpec:
     output_dimension: int
     query_prefix: str
     document_prefix: str
+    pooling_type: str = "MEAN"
     quantization: str | None = None
     requires_vllm: bool = False
     max_input_tokens: int | None = None
@@ -190,10 +193,16 @@ def _spec_from_config(
         )
 
     pooling = str(config.get("pooling") or "").strip().lower()
-    if pooling != "avg":
+    # SentenceTransformers checkpoints such as EmbeddingGemma declare their
+    # pooling in modules.json rather than the backbone config. vLLM reads that
+    # file and applies its learned Dense projector modules as part of the
+    # pooling adapter.
+    supported_pooling = pooling == "avg" or (model_type in {"gemma3_text", "qwen3"} and not pooling)
+    if not supported_pooling:
         raise ValueError(
             f"Embedding model {model_id!r} uses unsupported pooling {pooling!r}; "
-            "dense Nemotron embedding profiles require 'avg'."
+            "dense Nemotron profiles require 'avg'; SentenceTransformers Gemma and Qwen3 embedding "
+            "checkpoints declare pooling outside the backbone config."
         )
 
     quantization_config = config.get("quantization_config")
@@ -210,6 +219,8 @@ def _spec_from_config(
     max_input_tokens = sentence_config.get("max_seq_length") if isinstance(sentence_config, dict) else None
     if max_input_tokens is None and family == "vl":
         max_input_tokens = config.get("p_max_length")
+    if max_input_tokens is None and model_type == "qwen3":
+        max_input_tokens = config.get("max_position_embeddings")
     if max_input_tokens is not None:
         if isinstance(max_input_tokens, bool) or not isinstance(max_input_tokens, int) or max_input_tokens <= 0:
             raise ValueError(
@@ -224,6 +235,7 @@ def _spec_from_config(
         output_dimension=dimension,
         query_prefix=query_prefix,
         document_prefix=document_prefix,
+        pooling_type="LAST" if model_type == "qwen3" else "MEAN",
         max_input_tokens=max_input_tokens,
         query_prefix_declared=query_prefix_declared,
         document_prefix_declared=document_prefix_declared,
@@ -250,7 +262,7 @@ def resolve_embed_model_spec(
     """
     local_config = _local_config_path(model_id)
     if local_config is not None:
-        if revision is not None:
+        if revision:
             raise ValueError("A Hugging Face revision cannot be used with a local embedding model directory.")
         return _spec_from_config(
             model_id,

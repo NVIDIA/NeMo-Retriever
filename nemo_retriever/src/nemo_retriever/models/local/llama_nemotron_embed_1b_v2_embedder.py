@@ -49,6 +49,7 @@ class LlamaNemotronEmbed1BV2Embedder:
     revision: Optional[str] = None
     query_prefix: str = "query: "
     document_prefix: str = "passage: "
+    pooling_type: str = "MEAN"
 
     _llm: Any = field(default=None, init=False, repr=False)
     _vllm_port_lock: Any = field(default=None, init=False, repr=False)
@@ -98,6 +99,7 @@ class LlamaNemotronEmbed1BV2Embedder:
             str(model_id),
             revision=resolve_embed_model_revision(model_id, self.revision),
             dimensions=self.dimensions,
+            pooling_type=self.pooling_type,
             gpu_memory_utilization=self.gpu_memory_utilization,
             enforce_eager=self.enforce_eager,
             max_model_len=max_model_len,
