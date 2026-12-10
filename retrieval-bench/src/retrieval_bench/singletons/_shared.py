@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence, TypeVar
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 try:
     import torch
@@ -30,6 +31,43 @@ def slugify(value: str) -> str:
     """Make a filesystem-friendly string from a model/dataset name."""
     v = (value or "").strip().replace("/", "__")
     return v or "unnamed"
+
+
+def normalize_cuda_device(device: object, *, retriever_name: str) -> str:
+    """Normalize a user-provided device for GPU-only retrievers."""
+    device_eff = str(device or "cuda").strip().lower()
+    if device_eff == "auto":
+        device_eff = "cuda"
+    if not device_eff.startswith("cuda"):
+        raise RuntimeError(f"Invalid device '{device}'. {retriever_name} is GPU-only; use 'cuda'/'cuda:0'.")
+    return device_eff
+
+
+def iter_with_progress(
+    iterable: Iterable[T],
+    *,
+    total: Optional[int] = None,
+    desc: Optional[str] = None,
+    unit: str = "batch",
+) -> Iterable[T]:
+    """
+    Return a tqdm-wrapped iterable when tqdm is available.
+
+    Falls back to the original iterable if tqdm is unavailable.
+    """
+    try:
+        from tqdm.auto import tqdm
+
+        return tqdm(
+            iterable,
+            total=total,
+            desc=desc,
+            unit=unit,
+            dynamic_ncols=True,
+            leave=False,
+        )
+    except Exception:
+        return iterable
 
 
 def try_preload_corpus_to_gpu(corpus_embeddings_cpu: "torch.Tensor", device: str) -> "Optional[torch.Tensor]":

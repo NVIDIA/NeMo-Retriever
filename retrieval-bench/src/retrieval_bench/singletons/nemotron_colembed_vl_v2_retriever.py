@@ -25,10 +25,12 @@ import hashlib
 import logging
 import math
 import os
-import time
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from retrieval_bench.singletons._shared import normalize_cuda_device as _normalize_cuda_device
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +125,8 @@ class _NemotronColEmbedVLV2State:
     def _load_model(self):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available. Nemotron ColEmbed-VL v2 retriever requires an NVIDIA GPU.")
+        device = _normalize_cuda_device(self.device, retriever_name="Nemotron ColEmbed-VL v2 retriever")
+        self.device = device
 
         # Compatibility shim for torch/transformers version skew.
         from retrieval_bench.utils.torch_compat import patch_torch_is_autocast_enabled
@@ -157,17 +161,28 @@ class _NemotronColEmbedVLV2State:
         except Exception:
             model = _from_pretrained(attn_implementation="eager")
 
-        model.to("cuda")
+        model.to(device)
         model.eval()
         return model
 
     def _corpus_cache_path(self, dataset_name: str) -> Path:
+        # Unified layout: <cache_dir>/<model_short>/<ds_slug>/<run_key>/embeddings.pt
+        # The hash and the visible run_key encode the same params (modality is
+        # always 'images' here, plus tiling and batch-size settings).
         dataset_slug = str(dataset_name).replace("/", "__")
         model_slug = self.model_id.split("/")[-1].replace("/", "__")
-        key = f"{dataset_name}::{self.model_id}::images::max_input_tiles={int(self.max_input_tiles)}::use_thumbnail={bool(self.use_thumbnail)}"
+        key = (
+            f"{dataset_name}::{self.model_id}::images::"
+            f"max_input_tiles={int(self.max_input_tiles)}::"
+            f"use_thumbnail={bool(self.use_thumbnail)}::"
+            f"bs{int(self.corpus_batch_size)}"
+        )
         key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
-        filename = f"corpus_image_embeddings__{dataset_slug}__{model_slug}__{key_hash}.pt"
-        return self.cache_dir / filename
+        run_key = (
+            f"images__tiles{int(self.max_input_tiles)}__thumb{int(self.use_thumbnail)}__"
+            f"bs{int(self.corpus_batch_size)}__{key_hash}"
+        )
+        return self.cache_dir / model_slug / dataset_slug / run_key / "embeddings.pt"
 
     def _embed_corpus_batched(self, corpus_images: Sequence[Any]) -> Tuple[torch.Tensor, torch.Tensor]:
         if not corpus_images:
@@ -369,7 +384,7 @@ class NemotronColEmbedVLV2SingletonRetriever:
         corpus_batch_size: int = 32,
         max_scoring_batch_size: int = 3000,
         scoring_chunk_size: int = 1311,
-        cache_dir: str | Path = "cache/nemotron_colembed_vl_v2",
+        cache_dir: str | Path = "cache/embeddings",
         max_input_tiles: int = 8,
         use_thumbnail: bool = True,
     ) -> None:

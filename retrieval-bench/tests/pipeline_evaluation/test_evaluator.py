@@ -5,25 +5,47 @@
 Tests for pipeline evaluation evaluator functions.
 """
 
-from typing import Any, Dict, List, Optional
+import asyncio
+import json
 import uuid
+from typing import Any, Dict, List, Optional
 
 import pytest
 
+from retrieval_bench.nemo_agentic.configs import AgentConfig, LLMConfig
 from retrieval_bench.pipeline_evaluation import BasePipeline
 from retrieval_bench.pipeline_evaluation.evaluator import aggregate_results, evaluate_retrieval
+from retrieval_bench.pipeline_evaluation.tracing import dataset_trace_dir, trace_path, write_trace_file
 
 
 class MockPipeline(BasePipeline):
     """Mock pipeline that returns predefined results."""
 
-    def __init__(self, results: Dict[str, Dict[str, float]], infos: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        results: Dict[str, Dict[str, float]],
+        infos: Optional[Dict[str, Any]] = None,
+        model_id: Optional[str] = None,
+    ):
         self.results = results
         self.infos = infos
+        self.search_calls = 0
         # Make trace run names unique per test instance to avoid cross-test cache reuse.
-        self.model_id = f"mock-{uuid.uuid4().hex}"
+        self.model_id = model_id or f"mock-{uuid.uuid4().hex}"
+
+    def index(
+        self,
+        corpus_ids: List[str],
+        corpus_images: List[Any],
+        corpus_texts: List[str],
+        dataset_name: Optional[str] = None,
+    ) -> None:
+        # Accept the dataset_name kwarg the local evaluator passes through;
+        # mock has no real index to build.
+        return None
 
     def search(self, query_ids: List[str], queries: List[str]):
+        self.search_calls += 1
         if self.infos is not None:
             return self.results, self.infos
         return self.results
@@ -188,6 +210,152 @@ class TestEvaluateRetrieval:
         assert results["_infos"]["pipeline_infos"]["cost"] == 0.50
         assert results["_infos"]["pipeline_infos"]["num_gpus"] == 2
 
+    def test_token_usage_aggregated_from_per_query_trace(self, simple_qrels, perfect_results, sample_inputs):
+        """Detailed per-agent LLM usage is aggregated into pipeline infos."""
+        infos = {
+            "per_query_trace": {
+                "q1": {
+                    "token_usage": {
+                        "main_agent": {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 2,
+                            "total_tokens": 12,
+                            "prompt_tokens_details": {"cached_tokens": 3},
+                        }
+                    },
+                    "reranker_token_usage": {
+                        "prompt_tokens": 11,
+                        "completion_tokens": 1,
+                        "total_tokens": 12,
+                        "pairs_scored": 3,
+                        "truncated_pairs": 0,
+                    },
+                },
+                "q2": {
+                    "token_usage": {
+                        "main_agent": {
+                            "prompt_tokens": 7,
+                            "completion_tokens": 1,
+                            "total_tokens": 8,
+                            "prompt_tokens_details": {"cached_tokens": 4},
+                        },
+                        "top5_agent": {
+                            "prompt_tokens": 5,
+                            "completion_tokens": 0,
+                            "total_tokens": 5,
+                        },
+                    },
+                    "reranker_token_usage": {
+                        "prompt_tokens": 13,
+                        "completion_tokens": 2,
+                        "total_tokens": 15,
+                        "pairs_scored": 4,
+                        "truncated_pairs": 1,
+                    },
+                },
+            }
+        }
+        pipeline = MockPipeline(perfect_results, infos=infos)
+
+        results = evaluate_retrieval(
+            pipeline,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+        )
+
+        pipeline_infos = results["_infos"]["pipeline_infos"]
+        usage_breakdown = pipeline_infos["token_usage"]
+        assert usage_breakdown["main_agent"]["prompt_tokens"] == 17
+        assert usage_breakdown["main_agent"]["completion_tokens"] == 3
+        assert usage_breakdown["main_agent"]["total_tokens"] == 20
+        assert usage_breakdown["main_agent"]["prompt_tokens_details"]["cached_tokens"] == 7
+        assert usage_breakdown["top5_agent"]["prompt_tokens"] == 5
+        reranker_usage = pipeline_infos["reranker_total_token_usage"]
+        assert reranker_usage["prompt_tokens"] == 24
+        assert reranker_usage["completion_tokens"] == 3
+        assert reranker_usage["total_tokens"] == 27
+        assert reranker_usage["pairs_scored"] == 7
+        assert reranker_usage["truncated_pairs"] == 1
+        assert "llm_total_prompt_tokens" not in pipeline_infos
+        assert "per_query_trace" not in pipeline_infos
+
+    def test_token_usage_not_aggregated_when_trace_usage_missing(self, simple_qrels, perfect_results, sample_inputs):
+        """Mixed current/old LLM traces are marked incomplete instead of partially aggregated."""
+        infos = {
+            "per_query_trace": {
+                "q1": {
+                    "trajectory_steps": 2,
+                    "token_usage": {
+                        "main_agent": {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 2,
+                            "total_tokens": 12,
+                        }
+                    },
+                },
+                "q2": {
+                    "trajectory_steps": 1,
+                },
+            }
+        }
+        pipeline = MockPipeline(perfect_results, infos=infos)
+
+        results = evaluate_retrieval(
+            pipeline,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+        )
+
+        pipeline_infos = results["_infos"]["pipeline_infos"]
+        assert "token_usage" not in pipeline_infos
+        assert pipeline_infos["token_usage_incomplete"] is True
+        assert pipeline_infos["token_usage_expected_query_count"] == 2
+        assert pipeline_infos["token_usage_present_query_count"] == 1
+        assert pipeline_infos["token_usage_missing_query_ids"] == ["q2"]
+        assert "not aggregated" in pipeline_infos["token_usage_warning"]
+
+    def test_aggregates_keyword_search_calls_separately(self, tmp_path, simple_qrels, perfect_results, sample_inputs):
+        """BM25 primary traces keep keyword_search separate from retrieve."""
+        infos = {
+            "per_query_trace": {
+                "q1": {
+                    "retrieval_calls": 0,
+                    "keyword_search_calls": 2,
+                    "num_retrieval_and_keyword_search_calls": 2,
+                },
+                "q2": {
+                    "retrieval_calls": 0,
+                    "keyword_search_calls": 1,
+                    "num_retrieval_and_keyword_search_calls": 1,
+                },
+            }
+        }
+        pipeline = MockPipeline(perfect_results, infos=infos)
+
+        results = evaluate_retrieval(
+            pipeline,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            dataset_name="bright/biology",
+        )
+
+        pipeline_infos = results["_infos"]["pipeline_infos"]
+        assert pipeline_infos["avg_retrieval_calls"] == 0.0
+        assert pipeline_infos["avg_keyword_search_calls"] == 1.5
+
     def test_missing_query_results_are_reported(self, simple_qrels, sample_inputs):
         """Test that missing query results are reported in timing metadata."""
         # Pipeline only returns results for q1, not q2
@@ -213,6 +381,15 @@ class TestEvaluateRetrieval:
         """Test that invalid pipeline return type raises ValueError."""
 
         class InvalidReturnPipeline(BasePipeline):
+            def index(
+                self,
+                corpus_ids: List[str],
+                corpus_images: List[Any],
+                corpus_texts: List[str],
+                dataset_name: Optional[str] = None,
+            ) -> None:
+                return None
+
             def search(self, query_ids: List[str], queries: List[str]):
                 return "not_a_dict"
 
@@ -248,6 +425,392 @@ class TestEvaluateRetrieval:
         # Perfect NDCG should be 1.0
         assert abs(results["q1"]["ndcg_cut_10"] - 1.0) < 1e-7
         assert abs(results["q2"]["ndcg_cut_10"] - 1.0) < 1e-7
+
+    def test_matching_trace_config_reuses_cached_run(
+        self,
+        tmp_path,
+        simple_qrels,
+        perfect_results,
+        sample_inputs,
+    ):
+        """A same-name trace is reused only when its config hash matches."""
+        first = MockPipeline(perfect_results, model_id="fixed-model")
+        first.top_k = 10
+
+        evaluate_retrieval(
+            first,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+        )
+
+        second = MockPipeline({"q1": {"doc3": 0.1}, "q2": {"doc1": 0.1}}, model_id="fixed-model")
+        second.top_k = 10
+        results = evaluate_retrieval(
+            second,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+        )
+
+        assert second.search_calls == 0
+        assert results["_timing"]["num_queries_loaded_from_trace"] == 2
+        assert results["_timing"]["num_queries_executed"] == 0
+        assert results["_timing"]["num_queries_rejected_from_trace_config"] == 0
+        assert abs(results["q1"]["ndcg_cut_10"] - 1.0) < 1e-7
+
+    def test_changed_dense_candidate_top_k_rejects_trace_config(
+        self,
+        tmp_path,
+        simple_qrels,
+        perfect_results,
+        sample_inputs,
+    ):
+        """Changing dense-style top_k rejects same-name cached traces."""
+        first = MockPipeline(perfect_results, model_id="fixed-model")
+        first.top_k = 10
+
+        evaluate_retrieval(
+            first,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+        )
+
+        changed = MockPipeline(
+            {"q1": {"doc2": 0.95, "doc1": 0.90}, "q2": {"doc3": 0.95, "doc2": 0.90}},
+            model_id="fixed-model",
+        )
+        changed.top_k = 20
+        results = evaluate_retrieval(
+            changed,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+        )
+
+        assert changed.search_calls == 1
+        assert results["_timing"]["num_queries_loaded_from_trace"] == 0
+        assert results["_timing"]["num_queries_executed"] == 2
+        assert results["_timing"]["num_queries_rejected_from_trace_config"] == 2
+        assert results["_timing"]["trace_config_rejection_reasons"] == {"trace_output_config_hash_mismatch": 2}
+
+    def test_changed_excluded_ids_rejects_affected_query_trace(
+        self,
+        tmp_path,
+        simple_qrels,
+        perfect_results,
+        sample_inputs,
+    ):
+        """Changing per-query excluded doc IDs rejects only affected cached traces."""
+        first = MockPipeline(perfect_results, model_id="fixed-model")
+        first.top_k = 10
+
+        evaluate_retrieval(
+            first,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+            excluded_ids_by_query={"q1": ["doc3", "N/A"], "q2": ["N/A"]},
+        )
+
+        changed = MockPipeline(
+            {"q1": {"doc1": 0.95, "doc2": 0.90}},
+            model_id="fixed-model",
+        )
+        changed.top_k = 10
+        results = evaluate_retrieval(
+            changed,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+            excluded_ids_by_query={"q1": ["doc2"], "q2": ["N/A"]},
+        )
+
+        assert changed.search_calls == 1
+        assert results["_timing"]["num_queries_loaded_from_trace"] == 1
+        assert results["_timing"]["num_queries_executed"] == 1
+        assert results["_timing"]["num_queries_rejected_from_trace_config"] == 1
+        assert results["_timing"]["trace_config_rejection_reasons"] == {"trace_output_config_hash_mismatch": 1}
+
+    def test_legacy_trace_without_config_is_rejected_and_overwritten(
+        self,
+        tmp_path,
+        simple_qrels,
+        perfect_results,
+        sample_inputs,
+    ):
+        """Legacy traces with run/timing but no config hash are not reused."""
+        dataset_dir = dataset_trace_dir("bright/biology")
+        p = trace_path(str(tmp_path), "fixed-run", dataset_dir, "q1")
+        write_trace_file(
+            p,
+            {
+                "query_id": "q1",
+                "dataset": "bright/biology",
+                "dataset_dir": dataset_dir,
+                "split": "test",
+                "language": None,
+                "trace_run_name": "fixed-run",
+                "pipeline_class": "MockPipeline",
+                "model_id": "fixed-model",
+                "retrieval_time_milliseconds": 1.0,
+                "run": {"doc3": 1.0},
+            },
+        )
+
+        pipeline = MockPipeline({"q1": {"doc1": 0.95, "doc2": 0.90}}, model_id="fixed-model")
+        pipeline.top_k = 10
+        results = evaluate_retrieval(
+            pipeline,
+            ["q1"],
+            ["Query 1"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            {"q1": simple_qrels["q1"]},
+            traces_dir=str(tmp_path),
+            trace_run_name="fixed-run",
+            dataset_name="bright/biology",
+        )
+
+        assert pipeline.search_calls == 1
+        assert results["_timing"]["num_queries_rejected_from_trace_config"] == 1
+        assert results["_timing"]["trace_config_rejection_reasons"] == {"missing_trace_output_config_hash": 1}
+        with open(p, "r") as f:
+            trace_obj = json.load(f)
+        assert trace_obj["run"] == {"doc1": 0.95, "doc2": 0.90}
+        assert isinstance(trace_obj.get("trace_output_config_hash"), str)
+
+    def test_changed_agentic_llm_config_rejects_trace_config(
+        self,
+        tmp_path,
+        simple_qrels,
+        perfect_results,
+        sample_inputs,
+    ):
+        """Agentic-specific LLM and target-top-k config participates in validation."""
+        first = MockPipeline(perfect_results, model_id="fixed-model")
+        first.retriever_top_k = 500
+        first._agent_config = AgentConfig(target_top_k=10, max_steps=20)
+        first._llm_config = LLMConfig(model="llm-a", reasoning_effort="high")
+        first.llm_model = "llm-a"
+
+        evaluate_retrieval(
+            first,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="agentic-run",
+            dataset_name="bright/biology",
+        )
+
+        changed = MockPipeline(perfect_results, model_id="fixed-model")
+        changed.retriever_top_k = 500
+        changed._agent_config = AgentConfig(target_top_k=20, max_steps=20)
+        changed._llm_config = LLMConfig(model="llm-b", reasoning_effort="high")
+        changed.llm_model = "llm-b"
+        results = evaluate_retrieval(
+            changed,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="agentic-run",
+            dataset_name="bright/biology",
+        )
+
+        assert changed.search_calls == 1
+        assert results["_timing"]["num_queries_loaded_from_trace"] == 0
+        assert results["_timing"]["num_queries_executed"] == 2
+        assert results["_timing"]["num_queries_rejected_from_trace_config"] == 2
+
+    def test_changed_agentic_passage_max_tokens_rejects_trace_config(
+        self,
+        tmp_path,
+        simple_qrels,
+        perfect_results,
+        sample_inputs,
+    ):
+        """Agentic passage token cap participates in trace validation."""
+        first = MockPipeline(perfect_results, model_id="fixed-model")
+        first.retriever_top_k = 500
+        first._agent_config = AgentConfig(target_top_k=10, max_steps=20)
+        first._llm_config = LLMConfig(model="llm-a", reasoning_effort="high")
+        first.llm_model = "llm-a"
+        first._max_passage_tokens = 4096
+
+        evaluate_retrieval(
+            first,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="agentic-run",
+            dataset_name="bright/biology",
+        )
+
+        changed = MockPipeline(perfect_results, model_id="fixed-model")
+        changed.retriever_top_k = 500
+        changed._agent_config = AgentConfig(target_top_k=10, max_steps=20)
+        changed._llm_config = LLMConfig(model="llm-a", reasoning_effort="high")
+        changed.llm_model = "llm-a"
+        changed._max_passage_tokens = 2048
+        results = evaluate_retrieval(
+            changed,
+            sample_inputs["query_ids"],
+            sample_inputs["queries"],
+            sample_inputs["corpus_ids"],
+            sample_inputs["corpus_images"],
+            sample_inputs["corpus_texts"],
+            simple_qrels,
+            traces_dir=str(tmp_path),
+            trace_run_name="agentic-run",
+            dataset_name="bright/biology",
+        )
+
+        assert changed.search_calls == 1
+        assert results["_timing"]["num_queries_loaded_from_trace"] == 0
+        assert results["_timing"]["num_queries_executed"] == 2
+        assert results["_timing"]["num_queries_rejected_from_trace_config"] == 2
+
+    def test_agentic_incremental_trace_writer_forwards_config_hash(self, monkeypatch, tmp_path):
+        """Agentic per-query traces written during search include evaluator cache keys."""
+        from retrieval_bench.pipelines import agentic as agentic_mod
+
+        captured: List[Dict[str, Any]] = []
+
+        class FakeAgent:
+            def __init__(self, *args, **kwargs) -> None:
+                self.llm = kwargs["llm"]
+
+            async def run_for_input(self, **kwargs) -> Dict[str, Any]:
+                self.llm._per_query_usage_breakdown["q1"] = {
+                    "main_agent": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 1,
+                        "total_tokens": 4,
+                        "prompt_tokens_details": {"cached_tokens": 2},
+                    }
+                }
+                return {
+                    "agent_trajectories": [
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "final_results",
+                                        "arguments": json.dumps({"doc_ids": ["doc1"]}),
+                                    }
+                                }
+                            ],
+                        }
+                    ],
+                    "retrieval_log": [],
+                    "token_usage": self.llm._per_query_usage_breakdown["q1"],
+                }
+
+        def fake_write_query_trace(**kwargs):
+            captured.append(kwargs)
+            return tmp_path / "trace.json"
+
+        monkeypatch.setattr(agentic_mod, "Agent", FakeAgent)
+        monkeypatch.setattr(agentic_mod, "write_query_trace", fake_write_query_trace)
+
+        pipeline = agentic_mod.AgenticRetrievalPipeline.__new__(agentic_mod.AgenticRetrievalPipeline)
+        pipeline.backend = "qwen3-embedding-0.6b"
+        pipeline._agent_config = AgentConfig(target_top_k=1, max_steps=2)
+        pipeline._llm_config = LLMConfig(model="llm-a", reasoning_effort="high")
+        pipeline._active_retriever = object()
+        pipeline._dataset_name = "bright/biology"
+        pipeline.num_concurrent = 1
+        pipeline.verbose_log_pardir = None
+        pipeline._max_passage_tokens = None
+        pipeline._reranker = None
+        pipeline._reranker_init_info = None
+        pipeline.rerank_depth = 100
+        pipeline._reranker_formatter = None
+        pipeline._keyword_retriever = None
+
+        trace_cfg = {"query_id": "q1", "pipeline": {"model_id": "fixed-model"}}
+        tracing_context = {
+            "traces_dir": str(tmp_path),
+            "trace_run_name": "agentic-run",
+            "dataset": "bright/biology",
+            "dataset_dir": "biology",
+            "split": "test",
+            "language": "english",
+            "query_ids_selector": "sample:n=1,seed=7",
+            "pipeline_class": "AgenticRetrievalPipeline",
+            "model_id": "fixed-model",
+            "trace_output_config_by_query": {"q1": trace_cfg},
+            "trace_output_config_hash_by_query": {"q1": "hash-q1"},
+        }
+        fake_llm = type("FakeLLM", (), {"_per_query_usage_breakdown": {}})()
+
+        results, _per_query_trace, _per_query_ms = asyncio.run(
+            pipeline._run_all_queries(
+                query_ids=["q1"],
+                queries=["Query 1"],
+                llm=fake_llm,
+                excluded_ids_by_query={},
+                tracing_context=tracing_context,
+            )
+        )
+
+        assert results == {"q1": {"doc1": 1.0}}
+        assert len(captured) == 1
+        assert captured[0]["trace_output_config"] == trace_cfg
+        assert captured[0]["trace_output_config_hash"] == "hash-q1"
+        assert captured[0]["pipeline_trace"]["token_usage"]["main_agent"]["prompt_tokens"] == 3
+        assert captured[0]["pipeline_trace"]["token_usage"]["main_agent"]["prompt_tokens_details"]["cached_tokens"] == 2
 
 
 class TestAggregateResults:
