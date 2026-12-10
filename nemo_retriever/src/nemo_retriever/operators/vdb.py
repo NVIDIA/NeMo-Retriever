@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+import time
 from typing import Any
 
 import nvtx
@@ -51,11 +52,18 @@ def _construct_vdb(
     return vdb if vdb is not None else get_vdb_op_cls(str(vdb_op))(**dict(vdb_kwargs or {}))
 
 
-def _iter_batch_rows(batches: Iterable[pd.DataFrame]) -> Iterator[dict[str, Any]]:
-    """Yield graph rows from the executor's retained pandas batches."""
+def _iter_batch_rows(batches: Iterable[Any]) -> Iterator[dict[str, Any]]:
+    """Yield graph rows from pandas or native Arrow executor batches."""
 
     for batch in batches:
-        yield from batch.to_dict(orient="records")
+        if isinstance(batch, pd.DataFrame):
+            yield from batch.to_dict(orient="records")
+            continue
+
+        if isinstance(batch, (pa.Table, pa.RecordBatch)):
+            yield from batch.to_pylist()
+            continue
+        raise TypeError(f"Streaming VDB batches must be pandas or Arrow, got {type(batch).__name__}")
 
 
 def _iter_batch_rows_with_vectors(
@@ -162,6 +170,54 @@ class IngestVdbOperator(AbstractOperator):
 
         return bool(getattr(self._vdb, "supports_stream_ingest", False))
 
+    def _supports_prepared_stream_ingest(self) -> bool:
+        """Return whether this sink can ingest pre-canonicalized Arrow batches."""
+
+        return bool(self._sidecar_spec is None and getattr(self._vdb, "supports_prepared_stream_ingest", False))
+
+    def _prepare_stream_batch(self, batch: Any) -> Any:
+        """Canonicalize one executor batch without mutating the backend."""
+
+        if not self._supports_prepared_stream_ingest():
+            raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not support prepared Arrow streaming")
+        if getattr(self._vdb, "input_format", "nrl") == "embedding_parquet":
+            prepare_staged = getattr(self._vdb, "prepare_embedding_parquet_batch", None)
+            if not callable(prepare_staged):
+                raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not support embedding Parquet input")
+            return prepare_staged(batch)
+        records = _iter_client_vdb_records(_iter_batch_rows((batch,)))
+        return self._vdb.prepare_stream_ingest_batch(records)
+
+    def _stream_ingest_prepared(self, batches: Iterable[Any], *, on_batch_committed=None) -> None:
+        """Forward canonical Arrow batches to the backend without row conversion."""
+
+        if not self._supports_prepared_stream_ingest():
+            raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not support prepared Arrow streaming")
+
+        converted_records = 0
+
+        def counted_batches() -> Iterator[Any]:
+            nonlocal converted_records
+            for batch in batches:
+                converted_records += int(getattr(batch, "num_rows", len(batch)))
+                yield batch
+
+        started = time.perf_counter()
+        if on_batch_committed is None:
+            self._vdb.stream_ingest_prepared_batches(counted_batches())
+        else:
+            if not getattr(self._vdb, "supports_prepared_batch_ack", False):
+                raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not support acknowledged disk spooling")
+            self._vdb.stream_ingest_prepared_batches(counted_batches(), on_batch_committed=on_batch_committed)
+        total_seconds = time.perf_counter() - started
+        self._stream_ingest_timings = {
+            "total_seconds": total_seconds,
+            "conversion_seconds": 0.0,
+            "backend_seconds_excluding_conversion": total_seconds,
+            "converted_records": converted_records,
+            "prepared_arrow": True,
+        }
+
     @nvtx.annotate("nrl.batch::pipeline.terminal_stream", color="blue")
     def _stream_ingest(self, batches: Iterable[pd.DataFrame]) -> int:
         """Write one backend stream and return the number of canonical records submitted."""
@@ -169,10 +225,24 @@ class IngestVdbOperator(AbstractOperator):
         if not self._supports_stream_ingest():
             raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not implement stream_ingest()")
 
-        records: Iterable[dict[str, Any]] = _iter_client_vdb_records(
-            _iter_batch_rows(batches),
-            embedding_column=self._embedding_column,
-        )
+        conversion_seconds = 0.0
+        converted_records = 0
+        raw_records = iter(_iter_client_vdb_records(_iter_batch_rows(batches), embedding_column=self._embedding_column))
+
+        def timed_records() -> Iterator[dict[str, Any]]:
+            nonlocal conversion_seconds, converted_records
+            while True:
+                started = time.perf_counter()
+                try:
+                    record = next(raw_records)
+                except StopIteration:
+                    conversion_seconds += time.perf_counter() - started
+                    return
+                conversion_seconds += time.perf_counter() - started
+                converted_records += 1
+                yield record
+
+        records: Iterable[dict[str, Any]] = timed_records()
         if self._sidecar_spec is not None and self._sidecar_lookup is not None:
             undecorated_records = records
 
@@ -198,7 +268,15 @@ class IngestVdbOperator(AbstractOperator):
                 yield record
             exhausted = True
 
+        started = time.perf_counter()
         self._vdb.stream_ingest(required_records())
+        total_seconds = time.perf_counter() - started
+        self._stream_ingest_timings = {
+            "total_seconds": total_seconds,
+            "conversion_seconds": conversion_seconds,
+            "backend_seconds_excluding_conversion": max(0.0, total_seconds - conversion_seconds),
+            "converted_records": converted_records,
+        }
         if not exhausted:
             raise RuntimeError(
                 f"{type(self._vdb).__name__}.stream_ingest() returned before consuming the record stream"

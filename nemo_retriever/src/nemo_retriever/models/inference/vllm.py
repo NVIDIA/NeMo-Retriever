@@ -178,6 +178,7 @@ def create_vllm_llm(
     *,
     revision: Optional[str] = None,
     dimensions: Optional[int] = None,
+    pooling_type: str = "MEAN",
     tensor_parallel_size: int = 1,
     trust_remote_code: bool = True,
     max_model_len: Optional[int] = None,
@@ -245,10 +246,10 @@ def create_vllm_llm(
         from vllm.config.pooler import PoolerConfig
 
         try:
-            pooler_config = PoolerConfig(seq_pooling_type="MEAN", dimensions=dimensions)
+            pooler_config = PoolerConfig(seq_pooling_type=pooling_type, dimensions=dimensions)
         except TypeError:
             try:
-                pooler_config = PoolerConfig(pooling_type="MEAN", dimensions=dimensions)
+                pooler_config = PoolerConfig(pooling_type=pooling_type, dimensions=dimensions)
             except (TypeError, ValueError):
                 pooler_config = PoolerConfig()
     except ImportError:

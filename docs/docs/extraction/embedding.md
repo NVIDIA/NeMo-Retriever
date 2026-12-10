@@ -99,6 +99,32 @@ ingestor = (
 results = ingestor.ingest()
 ```
 
+## Explicit local embedding checkpoints { #local-embedding-checkpoints }
+
+Use `nemo_retriever.models.create_local_embedder()` with a local checkpoint
+path when you need an explicit model instead of the default logical model ID.
+The directory must contain `config.json`. Do not supply a Hugging Face revision
+with a local directory. Retain the checkpoint and its tokenizer and prompt
+configuration with your index configuration so query and passage inference use
+the same embedding space.
+
+The resolver checks the checkpoint architecture, output width, pooling, and
+available input-limit metadata. It accepts compatible dense Nemotron profiles
+and the `gemma3_text` and `qwen3` text profiles. Selecting a profile does not
+establish that every checkpoint with that backbone is a compatible embedder.
+Use an embedding checkpoint with its required Sentence Transformers metadata
+and validate its returned vectors before indexing a corpus.
+
+The vLLM path selects mean pooling for the compatible Nemotron and Gemma
+profiles and last-token pooling for Qwen3 profiles. A request for the native
+checkpoint width does not force a dimension override in vLLM. This preserves
+the checkpoint's native pooling and projection path. A smaller requested width
+is a separate dimension override; verify that the checkpoint supports it.
+
+These choices do not change the default model. Check the actual output width,
+normalization, passage/query prompts, and retrieval quality before changing the
+model or precision used by an existing index.
+
 ## Text inputs that exceed the model limit { #text-input-overflow }
 
 For text inputs, including `text_image` inputs without an image, NeMo Retriever
@@ -176,7 +202,10 @@ embedding-specific children:
 
 The returned `DataFrame` can therefore contain more rows than the embedding
 stage received. Existing fields such as `chunk_index` and the physical page
-number keep their original meaning.
+number keep their original meaning. When one large text creates many children,
+the preparation path constructs each child content directly instead of repeating
+the complete parent string before replacement. Unchanged columns retain their
+source values and supported pandas dtypes.
 
 Dense LanceDB and collection writes preserve valid split children, including
 whitespace-only children, and store the complete `embedding_split` mapping in

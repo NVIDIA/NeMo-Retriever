@@ -226,6 +226,38 @@ class EmbeddingInputPolicy:
             )
         return best
 
+    def _largest_fitting_character_end(self, text: str, start: int) -> int:
+        """Find a source-text boundary whose formatted input fits exactly."""
+        low = start + 1
+        high = len(text)
+        best = start
+        while low <= high:
+            candidate = (low + high) // 2
+            if self._fits(text[start:candidate]):
+                best = candidate
+                low = candidate + 1
+            else:
+                high = candidate - 1
+        if best == start:
+            raise ValueError(
+                "Embedding input cannot fit one source character after applying the model prefix and special tokens"
+            )
+        return best
+
+    def _split_exact_source(self, text: str) -> tuple[EmbeddingSplitChild, ...]:
+        """Split exact source slices when tokenizer decode is not reversible."""
+        children: list[EmbeddingSplitChild] = []
+        character_start = 0
+        token_start = 0
+        while character_start < len(text):
+            character_end = self._largest_fitting_character_end(text, character_start)
+            chunk = text[character_start:character_end]
+            token_end = token_start + len(self.tokenizer.encode(chunk, add_special_tokens=False))
+            children.append(EmbeddingSplitChild(content=chunk, start_token=token_start, end_token=token_end))
+            character_start = character_end
+            token_start = token_end
+        return tuple(children)
+
     def _split(self, text: str) -> tuple[EmbeddingSplitChild, ...]:
         token_ids = self.tokenizer.encode(text, add_special_tokens=False)
         children: list[EmbeddingSplitChild] = []
@@ -240,17 +272,11 @@ class EmbeddingInputPolicy:
                     break
                 end -= 1
             else:
-                raise ValueError(
-                    "Embedding input cannot be split without changing its token sequence; "
-                    "use the exact reversible tokenizer for this embedding model."
-                )
+                return self._split_exact_source(text)
             children.append(EmbeddingSplitChild(content=chunk, start_token=start, end_token=end))
             start = end
         if "".join(child.content for child in children) != text:
-            raise ValueError(
-                "Embedding input cannot be split without changing its source text; "
-                "use the exact reversible tokenizer for this embedding model."
-            )
+            return self._split_exact_source(text)
         return tuple(children)
 
     def plan(self, texts: Sequence[str]) -> tuple[EmbeddingSplitPlan, ...]:
@@ -369,14 +395,25 @@ def prepare_embedding_inputs(
         split_parent_positions.add(first_output_position)
         split_child_positions.update(range(first_output_position, first_output_position + len(child_updates)))
 
-    # Repeat source rows before changing child content so unrelated columns keep
-    # their exact values and extension dtypes (including nullable and categorical).
-    prepared = frame.iloc[source_positions].copy().reset_index(drop=True)
-    for column, replacements in updates.items():
-        values = prepared[column].tolist() if column in prepared else [None] * len(prepared)
-        for position, value in replacements.items():
-            values[position] = value
-        dtype = prepared[column].dtype if column in prepared else object
+    # Build updated columns without first repeating their original values. A very
+    # large source document may expand into thousands of children; materializing
+    # the original multi-megabyte string once per child wastes tens of GiB and can
+    # crash Arrow-backed pandas arrays before those values are replaced.
+    prepared = pd.DataFrame(index=pd.RangeIndex(len(source_positions)))
+    for column in dict.fromkeys([*frame.columns, *updates]):
+        replacements = updates.get(column)
+        if not replacements:
+            prepared[column] = frame[column].iloc[source_positions].reset_index(drop=True)
+            continue
+        values = [
+            (
+                replacements[position]
+                if position in replacements
+                else (frame[column].iloc[source_position] if column in frame else None)
+            )
+            for position, source_position in enumerate(source_positions)
+        ]
+        dtype = frame[column].dtype if column in frame else object
         if column == "metadata":
             dtype = object
         elif isinstance(dtype, pd.CategoricalDtype):

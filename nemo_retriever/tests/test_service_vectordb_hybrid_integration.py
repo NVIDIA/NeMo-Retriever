@@ -108,6 +108,9 @@ def test_quoted_query_supports_fts_index_without_positions() -> None:
         def vector(self, _vector):
             return self
 
+        def distance_type(self, _metric):
+            return self
+
         def text(self, value: str):
             self.text_value = value
             attempted_texts.append(value)

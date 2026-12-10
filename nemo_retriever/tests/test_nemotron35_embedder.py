@@ -66,7 +66,7 @@ def test_resolve_mistral3_metadata(quantized):
         {"prompts": {"query": "query: ", "document": "passage: "}},
         {"max_seq_length": 32768},
     )
-    assert spec.family == "vl" and spec.model_type == "mistral3"
+    assert spec.family == "text" and spec.model_type == "mistral3"
     assert spec.output_dimension == 2048 and spec.max_input_tokens == 32768
     assert spec.requires_vllm == quantized
     validate_embed_model_backend(spec, "vllm")
@@ -78,7 +78,7 @@ def test_resolve_mistral3_metadata(quantized):
 def test_reject_causal_text_encoder():
     checkpoint_config = config()
     checkpoint_config["text_config"]["is_causal"] = True
-    with pytest.raises(ValueError, match="bidirectional"):
+    with pytest.raises(ValueError, match="is_causal=false"):
         _spec_from_config("model", None, checkpoint_config)
 
 
