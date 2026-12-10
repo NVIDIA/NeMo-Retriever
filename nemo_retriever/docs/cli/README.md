@@ -62,7 +62,7 @@ On this development branch, omitting `--embed-model-name` selects Nemotron 3.5 E
 
 For local GPU embedding, `retriever ingest batch` automatically selects BF16 because Ray cluster GPU counts do not establish worker GPU architectures. Explicit Nemotron 3.5 precision checkpoint IDs remain unchanged. Select Nemotron 3.5 NVFP4 explicitly only when every eligible worker supports it; the driver's GPU alone does not establish that compatibility.
 
-The Nemotron 3.5 integration remains experimental while checkpoint access is private. Its model-specific vLLM adapter preserves bidirectional text attention without patching vendor model classes. Validate retrieval quality before production use.
+The Nemotron 3.5 integration remains experimental. Its model-specific vLLM adapter preserves bidirectional text attention without patching vendor model classes. Validate retrieval quality before production use.
 
 The default modality remains text. Nemotron 3.5 also supports image and combined text-and-image embeddings when you select the matching modality. Do not add query or document prefixes yourself; the library applies the checkpoint's retrieval chat template.
 
