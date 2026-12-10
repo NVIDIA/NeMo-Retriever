@@ -423,23 +423,31 @@ schemas still use the driver write path.
 graph, including the global VDB stage. In-process and service execution do not
 select streaming ingest and retain their existing VDB dispatch.
 
-For a terminal, side-effect-only streaming sink, construct `RayDataExecutor`
-with `retain_stream_ingest_output=False`. This prevents the driver from retaining
-every embedded batch after it sends the batch to the bounded VDB queue. The
-default remains `True` for compatibility, and pipelines with stages after the
-VDB sink always retain the batches required by those stages.
+When an eligible backend does not select worker-native writes, ordinary
+streaming ingestion uses the existing operator synchronously on the driver.
+With the default `stream_ingest_prepare_concurrency=None`, it consumes Ray
+batches lazily without a dedicated storage actor. Worker-native LanceDB writes
+retain the path described above.
+
+Set a positive `stream_ingest_prepare_concurrency` to opt an eligible
+non-worker-native sink into parallel Arrow preparation and a bounded queue
+feeding a storage actor. This path requires a terminal sink,
+`retain_stream_ingest_output=False`, and prepared-streaming backend support.
+Use `ingest(return_results=False)` when you need only input and submitted-record
+counts rather than full result rows. The retention constructor setting is an
+additional requirement of the prepared-actor path, not its default selector.
 
 #### Configure Ray streaming buffers
 
-`RayDataExecutor` provides the following settings for an eligible streaming VDB
-sink:
+`RayDataExecutor` provides these settings for prefetch and the explicit
+prepared-actor path:
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `stream_ingest_prefetch_batches` | `1` | Sets the number of Ray Dataset batches that the local iterator prefetches. |
-| `stream_ingest_queue_size` | `4` | Sets the maximum number of batches or spool descriptors waiting for the storage actor. |
-| `stream_ingest_prepare_concurrency` | `None` | Enables parallel conversion to prepared Arrow batches with the specified number of workers. |
-| `stream_ingest_spool_directory` | `None` | Stores prepared Arrow IPC batches in a unique run subdirectory before the serialized VDB sink consumes them. |
+| `stream_ingest_queue_size` | `4` | Sets the maximum batches or spool descriptors queued for the opt-in prepared sink actor. |
+| `stream_ingest_prepare_concurrency` | `None` | Opts an eligible non-worker-native backend into prepared Arrow workers and the storage actor. |
+| `stream_ingest_spool_directory` | `None` | Stores prepared Arrow IPC batches in a unique run subdirectory before the storage actor consumes them. |
 | `stream_ingest_spool_max_bytes` | `None` | Bounds the total bytes in outstanding spool files. The producer waits when the bound is reached. |
 
 Disk-backed spooling requires `stream_ingest_prepare_concurrency` and a

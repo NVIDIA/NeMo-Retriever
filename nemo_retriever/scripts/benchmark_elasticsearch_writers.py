@@ -29,8 +29,13 @@ def normalize_batch(table, *, vector_dim, vector_column):
     ids = pc.cast(table["id"], pa.string())
     if ids.null_count or vector.null_count:
         raise ValueError("IDs and vectors must be non-null")
-    fields = {"id": ids, "document_id": ids, "source_id": ids,
-              "text": pc.fill_null(pc.cast(table["text"], pa.string()), ""), "vector": vector}
+    fields = {
+        "id": ids,
+        "document_id": ids,
+        "source_id": ids,
+        "text": pc.fill_null(pc.cast(table["text"], pa.string()), ""),
+        "vector": vector,
+    }
     for name in ("url", "file_path", "dump"):
         fields[name] = pc.fill_null(pc.cast(table[name], pa.string()), "")
     return pa.table(fields)
@@ -140,13 +145,26 @@ def main():
     client = Client(args.urls, request_timeout=600, max_retries=3, retry_on_timeout=True)
     if client.indices.exists(index=args.index_name):
         raise ValueError("Benchmark index must be new; existing indexes are never overwritten")
-    sink_kwargs = dict(url=args.urls, index_name=args.index_name, vector_dim=args.vector_dim,
-                       index_type="int8_hnsw", metric="cosine", hnsw_m=64,
-                       hnsw_ef_construction=2000, number_of_shards=8, number_of_replicas=0,
-                       input_format="embedding_parquet", batch_size=args.batch_size,
-                       bulk_workers=args.workers, bulk_queue_size=args.workers,
-                       refresh_interval="-1", request_timeout=600, encode_vectors_base64=True,
-                       delete_index_on_failure=False, overwrite=False)
+    sink_kwargs = dict(
+        url=args.urls,
+        index_name=args.index_name,
+        vector_dim=args.vector_dim,
+        index_type="int8_hnsw",
+        metric="cosine",
+        hnsw_m=64,
+        hnsw_ef_construction=2000,
+        number_of_shards=8,
+        number_of_replicas=0,
+        input_format="embedding_parquet",
+        batch_size=args.batch_size,
+        bulk_workers=args.workers,
+        bulk_queue_size=args.workers,
+        refresh_interval="-1",
+        request_timeout=600,
+        encode_vectors_base64=True,
+        delete_index_on_failure=False,
+        overwrite=False,
+    )
     backend = Elasticsearch(**sink_kwargs)
     with phase("dataset_preflight"):
         files = []
@@ -166,7 +184,8 @@ def main():
         raw_sample = pa.Table.from_batches([next(pq.ParquetFile(files[0]).iter_batches(batch_size=8))])
         sample = normalize_batch(
             raw_sample,
-            vector_dim=args.vector_dim, vector_column=args.vector_column,
+            vector_dim=args.vector_dim,
+            vector_column=args.vector_column,
         )
         result["expected_rows"] = expected_rows
         result["input_files"] = [str(p) for p in files]
@@ -175,17 +194,24 @@ def main():
         (args.output_dir / "mapping.json").write_text(json.dumps(backend._index_definition(), indent=2))
 
     stop = threading.Event()
+
     def monitor():
         import psutil
+
         psutil.cpu_percent(interval=None)
         with (args.output_dir / "resources.jsonl").open("w") as output:
             while not stop.is_set():
                 entry = {"elapsed_seconds": time.perf_counter() - started}
                 try:
                     entry["nodes"] = client.nodes.stats(metric=["indices", "jvm", "os", "process", "thread_pool"]).body
-                    entry["gpu"] = subprocess.check_output([
-                        "nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,power.draw",
-                        "--format=csv,noheader,nounits"], text=True).strip()
+                    entry["gpu"] = subprocess.check_output(
+                        [
+                            "nvidia-smi",
+                            "--query-gpu=index,utilization.gpu,memory.used,power.draw",
+                            "--format=csv,noheader,nounits",
+                        ],
+                        text=True,
+                    ).strip()
                     memory = psutil.virtual_memory()
                     disk = psutil.disk_usage("/raid")
                     entry["host"] = {
@@ -203,6 +229,7 @@ def main():
                 output.write(json.dumps(entry) + "\n")
                 output.flush()
                 stop.wait(10)
+
     thread = threading.Thread(target=monitor, daemon=True)
     thread.start()
     spark = None
@@ -212,29 +239,44 @@ def main():
             with phase("runtime_startup"):
                 import ray as ray_module
                 from nemo_retriever.common.ray_runtime import build_local_ray_runtime_env
-                ray_module.init(num_cpus=args.cpus, num_gpus=0,
-                                object_store_memory=args.ray_object_store_gib << 30,
-                                _temp_dir=str(args.output_dir / "ray"), log_to_driver=True,
-                                runtime_env=build_local_ray_runtime_env())
+
+                ray_module.init(
+                    num_cpus=args.cpus,
+                    num_gpus=0,
+                    object_store_memory=args.ray_object_store_gib << 30,
+                    _temp_dir=str(args.output_dir / "ray"),
+                    log_to_driver=True,
+                    runtime_env=build_local_ray_runtime_env(),
+                )
                 ray = ray_module
                 from nemo_retriever.graph.executor import RayDataExecutor
                 from nemo_retriever.graph.pipeline_graph import Graph
                 from nemo_retriever.operators.vdb import IngestVdbOperator
+
                 context = ray_module.data.DataContext.get_current()
                 context.target_max_block_size = 128 << 20
                 context.parquet_chunker_target_chunk_size = 128 << 20
                 context.override_object_store_memory_limit_fraction = 1.0
                 dataset = ray_module.data.read_parquet(
-                    [str(p) for p in files], columns=["id", "text", "url", "file_path", "dump", args.vector_column],
-                    concurrency=args.read_workers, override_num_blocks=max(len(files) * 8, args.cpus * 4),
-                ).map_batches(normalize_batch, fn_kwargs={"vector_dim": args.vector_dim, "vector_column": args.vector_column},
-                              batch_format="pyarrow", concurrency=args.prepare_workers,
-                              batch_size=4096, num_cpus=1)
+                    [str(p) for p in files],
+                    columns=["id", "text", "url", "file_path", "dump", args.vector_column],
+                    concurrency=args.read_workers,
+                    override_num_blocks=max(len(files) * 8, args.cpus * 4),
+                ).map_batches(
+                    normalize_batch,
+                    fn_kwargs={"vector_dim": args.vector_dim, "vector_column": args.vector_column},
+                    batch_format="pyarrow",
+                    concurrency=args.prepare_workers,
+                    batch_size=4096,
+                    num_cpus=1,
+                )
                 sink = IngestVdbOperator(vdb_op="elasticsearch", vdb_kwargs=sink_kwargs)
                 executor = RayDataExecutor(
-                    Graph() >> sink, retain_stream_ingest_output=False,
+                    Graph() >> sink,
+                    retain_stream_ingest_output=False,
                     stream_ingest_prepare_concurrency=args.prepare_workers,
-                    stream_ingest_prefetch_batches=8, stream_ingest_queue_size=64,
+                    stream_ingest_prefetch_batches=8,
+                    stream_ingest_queue_size=64,
                     source_cpu_reservation=1,
                 )
             with phase("read_prepare_write_and_cuvs_build"):
@@ -246,20 +288,23 @@ def main():
                 os.environ["PYSPARK_SUBMIT_ARGS"] = f"--driver-memory {args.spark_memory_gib}g pyspark-shell"
                 os.environ["SPARK_LOCAL_DIRS"] = str(args.output_dir / "spark-tmp")
                 from pyspark.sql import SparkSession, functions as f, types as t
+
                 events = args.output_dir / "spark-events"
                 events.mkdir()
                 # local[K,F] is important here: plain local[K] gives each task one
                 # attempt, so a transient all-nodes timeout aborts the entire load.
-                spark = (SparkSession.builder.master(f"local[{args.cpus},{args.spark_task_max_failures}]")
-                         .appName("NRL Elasticsearch Hadoop benchmark")
-                         .config("spark.jars", args.jars)
-                         .config("spark.task.maxFailures", str(args.spark_task_max_failures))
-                         .config("spark.eventLog.enabled", "true")
-                         .config("spark.eventLog.dir", str(events))
-                         .config("spark.sql.files.maxPartitionBytes", 64 << 20)
-                         .config("spark.sql.shuffle.partitions", args.workers)
-                         .config("spark.sql.adaptive.enabled", "false")
-                         .getOrCreate())
+                spark = (
+                    SparkSession.builder.master(f"local[{args.cpus},{args.spark_task_max_failures}]")
+                    .appName("NRL Elasticsearch Hadoop benchmark")
+                    .config("spark.jars", args.jars)
+                    .config("spark.task.maxFailures", str(args.spark_task_max_failures))
+                    .config("spark.eventLog.enabled", "true")
+                    .config("spark.eventLog.dir", str(events))
+                    .config("spark.sql.files.maxPartitionBytes", 64 << 20)
+                    .config("spark.sql.shuffle.partitions", args.workers)
+                    .config("spark.sql.adaptive.enabled", "false")
+                    .getOrCreate()
+                )
                 spark.udf.registerJavaFunction("nrl_vector_b64", "nrl.benchmark.VectorBase64", t.StringType())
                 raw = spark.read.option("recursiveFileLookup", "true").parquet(*args.input)
                 docid = f.col("id").cast("string")
@@ -269,7 +314,8 @@ def main():
                 source += [f.coalesce(f.col(name), f.lit("")).alias(name) for name in ("url", "file_path", "dump")]
                 source.append(f.when(f.length(f.col("url")) > 0, f.col("url")).alias("source_name"))
                 rows = raw.select(
-                    docid.alias("id"), f.coalesce(f.col("text"), f.lit("")).alias("text"),
+                    docid.alias("id"),
+                    f.coalesce(f.col("text"), f.lit("")).alias("text"),
                     f.struct(
                         docid.alias("id"),
                         f.lit("text").alias("type"),
@@ -282,18 +328,24 @@ def main():
                 rows = rows.coalesce(args.workers)
                 backend.create_index()
             with phase("read_prepare_write_and_cuvs_build"):
-                (rows.write.format("org.elasticsearch.spark.sql")
-                 .option("es.nodes", ",".join(url.removeprefix("http://") for url in args.urls))
-                 .option("es.resource", args.index_name).option("es.mapping.id", "id")
-                 .option("es.index.auto.create", "false").option("es.write.operation", "index")
-                 .option("es.batch.size.entries", args.batch_size)
-                 .option("es.batch.size.bytes", args.hadoop_batch_bytes)
-                 .option("es.batch.write.refresh", "false")
-                 .option("es.batch.write.retry.count", args.hadoop_write_retries)
-                 .option("es.batch.write.retry.wait", args.hadoop_retry_wait)
-                 .option("es.http.timeout", args.hadoop_http_timeout)
-                 .option("es.http.retries", args.hadoop_http_retries)
-                 .option("es.spark.dataframe.write.null", "false").mode("append").save())
+                (
+                    rows.write.format("org.elasticsearch.spark.sql")
+                    .option("es.nodes", ",".join(url.removeprefix("http://") for url in args.urls))
+                    .option("es.resource", args.index_name)
+                    .option("es.mapping.id", "id")
+                    .option("es.index.auto.create", "false")
+                    .option("es.write.operation", "index")
+                    .option("es.batch.size.entries", args.batch_size)
+                    .option("es.batch.size.bytes", args.hadoop_batch_bytes)
+                    .option("es.batch.write.refresh", "false")
+                    .option("es.batch.write.retry.count", args.hadoop_write_retries)
+                    .option("es.batch.write.retry.wait", args.hadoop_retry_wait)
+                    .option("es.http.timeout", args.hadoop_http_timeout)
+                    .option("es.http.retries", args.hadoop_http_retries)
+                    .option("es.spark.dataframe.write.null", "false")
+                    .mode("append")
+                    .save()
+                )
                 client.indices.refresh(index=args.index_name)
         with phase("refresh_and_validation"):
             client.indices.refresh(index=args.index_name)
@@ -314,8 +366,13 @@ def main():
                 if doc["_source"]["text"] != original["text"]:
                     raise RuntimeError("Indexed text differs from input")
             import numpy as np
-            hits = client.search(index=args.index_name, query={"ids": {"values": sample_ids}},
-                                 source={"exclude_vectors": False}, size=len(sample_ids))["hits"]["hits"]
+
+            hits = client.search(
+                index=args.index_name,
+                query={"ids": {"values": sample_ids}},
+                source={"exclude_vectors": False},
+                size=len(sample_ids),
+            )["hits"]["hits"]
             actual_sources = {doc["_id"]: doc["_source"] for doc in hits}
             prepared = backend.prepare_embedding_parquet_batch(sample)
             for action, original in zip(backend._prepared_actions([prepared]), raw_sample.to_pylist()):
@@ -372,8 +429,16 @@ def main():
         if ray is not None:
             ray.shutdown()
         (args.output_dir / "result.json").write_text(json.dumps(result, indent=2, default=str) + "\n")
-        print(json.dumps({"status": result["status"], "total_seconds": result["total_seconds"],
-                          "phases_seconds": result["phases_seconds"]}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "status": result["status"],
+                    "total_seconds": result["total_seconds"],
+                    "phases_seconds": result["phases_seconds"],
+                }
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

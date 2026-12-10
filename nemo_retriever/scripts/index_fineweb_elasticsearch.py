@@ -164,7 +164,7 @@ def main() -> None:
 
     phase_started = time.perf_counter()
     print(f"PHASE_START name=ray_startup timestamp={_utc_now()}", flush=True)
-    ray = ensure_local_ray_runtime(
+    ensure_local_ray_runtime(
         None,
         log_to_driver=True,
         object_store_memory=args.ray_object_store_memory_gib << 30,

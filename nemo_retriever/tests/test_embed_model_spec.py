@@ -437,12 +437,20 @@ def test_revision_only_resolution_avoids_config_download_for_registered_model(mo
 
 
 def test_qwen3_checkpoint_keeps_native_width_and_last_token_pooling(tmp_path):
-    _write_config(tmp_path, {'model_type': 'qwen3', 'architectures': ['Qwen3ForCausalLM'],
-                             'hidden_size': 4096, 'max_position_embeddings': 32768})
+    _write_config(
+        tmp_path,
+        {
+            "model_type": "qwen3",
+            "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 4096,
+            "max_position_embeddings": 32768,
+        },
+    )
     spec = resolve_embed_model_spec(str(tmp_path))
     assert spec.output_dimension == 4096
-    assert spec.pooling_type == 'LAST'
+    assert spec.pooling_type == "LAST"
     assert spec.requires_vllm is True
-    with pytest.raises(ValueError, match='vllm'):
+    with pytest.raises(ValueError, match="vllm"):
         from nemo_retriever.models.embed_model_spec import validate_embed_model_backend
-        validate_embed_model_backend(spec, 'hf')
+
+        validate_embed_model_backend(spec, "hf")

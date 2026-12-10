@@ -233,7 +233,7 @@ class EmbeddingInputPolicy:
         best = start
         while low <= high:
             candidate = (low + high) // 2
-            if self._formatted_token_count(text[start:candidate]) <= self.max_tokens:
+            if self._fits(text[start:candidate]):
                 best = candidate
                 low = candidate + 1
             else:
@@ -406,7 +406,11 @@ def prepare_embedding_inputs(
             prepared[column] = frame[column].iloc[source_positions].reset_index(drop=True)
             continue
         values = [
-            replacements[position] if position in replacements else frame[column].iloc[source_position]
+            (
+                replacements[position]
+                if position in replacements
+                else (frame[column].iloc[source_position] if column in frame else None)
+            )
             for position, source_position in enumerate(source_positions)
         ]
         dtype = frame[column].dtype if column in frame else object

@@ -408,11 +408,13 @@ def test_unicode_splits_preserve_text_tokens_and_neighbors(text: str) -> None:
     pd.testing.assert_frame_equal(result, repeated)
 
 
-def test_policy_fails_closed_when_tokenizer_decode_changes_source_text() -> None:
+def test_policy_preserves_source_slices_when_tokenizer_decode_changes_text() -> None:
     policy = EmbeddingInputPolicy(tokenizer=_NormalizingWhitespaceTokenizer(), max_tokens=4, prefix="passage: ")
 
-    with pytest.raises(ValueError, match="without changing its (token sequence|source text)"):
-        prepare_embedding_inputs(pd.DataFrame({"text": ["one  two three four five"]}), policy=policy)
+    source = "one  two three four five"
+    result = prepare_embedding_inputs(pd.DataFrame({"text": [source]}), policy=policy).frame
+    assert "".join(result["text"]) == source
+    assert all(policy._fits(text) for text in result["text"])
 
 
 def test_policy_batches_admission_and_preserves_non_overlength_rows_exactly() -> None:

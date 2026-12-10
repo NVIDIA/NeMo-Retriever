@@ -60,8 +60,6 @@ def _iter_batch_rows(batches: Iterable[Any]) -> Iterator[dict[str, Any]]:
             yield from batch.to_dict(orient="records")
             continue
 
-        import pyarrow as pa
-
         if isinstance(batch, (pa.Table, pa.RecordBatch)):
             yield from batch.to_pylist()
             continue
@@ -209,12 +207,8 @@ class IngestVdbOperator(AbstractOperator):
             self._vdb.stream_ingest_prepared_batches(counted_batches())
         else:
             if not getattr(self._vdb, "supports_prepared_batch_ack", False):
-                raise UnsupportedVDBOperation(
-                    f"{type(self._vdb).__name__} does not support acknowledged disk spooling"
-                )
-            self._vdb.stream_ingest_prepared_batches(
-                counted_batches(), on_batch_committed=on_batch_committed
-            )
+                raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not support acknowledged disk spooling")
+            self._vdb.stream_ingest_prepared_batches(counted_batches(), on_batch_committed=on_batch_committed)
         total_seconds = time.perf_counter() - started
         self._stream_ingest_timings = {
             "total_seconds": total_seconds,

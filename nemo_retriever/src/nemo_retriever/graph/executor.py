@@ -316,9 +316,7 @@ class _StreamingVdbActor:
         try:
             if self._prepared:
                 if spool_ack_queue is not None:
-                    self._operator._stream_ingest_prepared(
-                        queued_batches(), on_batch_committed=acknowledge_spool_batch
-                    )
+                    self._operator._stream_ingest_prepared(queued_batches(), on_batch_committed=acknowledge_spool_batch)
                 else:
                     self._operator._stream_ingest_prepared(queued_batches())
             else:
@@ -1044,7 +1042,7 @@ class RayDataExecutor(AbstractExecutor):
         sink_operator = sink_node.operator
 
         if sink_operator._supports_worker_write():
-            if self._stream_ingest_spool_directory is not None:
+            if getattr(self, "_stream_ingest_spool_directory", None) is not None:
                 raise ValueError("The worker-native sink does not support acknowledged disk spooling.")
             preserve_pandas_blocks = _requires_stable_pandas_blocks(nodes[:sink_index])
             if return_results:
@@ -1066,6 +1064,17 @@ class RayDataExecutor(AbstractExecutor):
                 )
                 return ray_dataset_to_pandas(downstream)
             return ray_dataset_to_pandas(dataset)
+
+        if getattr(self, "_stream_ingest_prepare_concurrency", None) is None:
+            if getattr(self, "_stream_ingest_spool_directory", None) is not None:
+                raise ValueError("Disk-backed VDB spooling requires stream_ingest_prepare_concurrency.")
+            return self._ingest_driver_stream(
+                dataset,
+                sink_operator,
+                return_results=return_results,
+                has_downstream_nodes=has_downstream_nodes,
+                validate_batch=validate_batch,
+            )
 
         import ray
         from ray.util.queue import Queue
@@ -1181,6 +1190,62 @@ class RayDataExecutor(AbstractExecutor):
             if spool_ack_queue is not None:
                 spool_ack_queue.shutdown(force=True)
             ray.kill(sink_actor, no_restart=True)
+
+        if not return_results:
+            return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])
+
+        if has_downstream_nodes:
+            import ray.data as rd
+
+            if terminal_frames:
+                continuation_input = rd.from_pandas(terminal_frames)
+            else:
+                schema = dataset.schema()
+                names = getattr(schema, "names", None)
+                continuation_input = rd.from_pandas(pd.DataFrame(columns=list(names) if names is not None else None))
+            downstream = self._build_dataset(
+                continuation_input,
+                segment="after_stream_ingest",
+                input_preserves_pandas_output=True,
+            )
+            return ray_dataset_to_pandas(downstream)
+
+        if terminal_frames:
+            with nvtx.annotate("nrl.batch::result.concat", color="blue"):
+                return pd.concat(terminal_frames, ignore_index=True)
+        schema = dataset.schema()
+        names = getattr(schema, "names", None)
+        return pd.DataFrame(columns=list(names) if names is not None else None)
+
+    def _ingest_driver_stream(self, dataset, sink_operator, *, return_results, has_downstream_nodes, validate_batch):
+        """Preserve synchronous sink identity and validation for ordinary streaming."""
+        terminal_frames: list[pd.DataFrame] = []
+        input_rows = 0
+        batch_iterator = iter(
+            dataset.iter_batches(
+                batch_format=None,
+                batch_size=None,
+                prefetch_batches=getattr(self, "_stream_ingest_prefetch_batches", _STREAM_INGEST_PREFETCH_BATCHES),
+            )
+        )
+
+        def input_batches() -> Iterator[pd.DataFrame]:
+            nonlocal input_rows
+            for block in batch_iterator:
+                frame = arrow_table_to_pandas(block)
+                if validate_batch is not None:
+                    validate_batch(frame)
+                input_rows += len(frame)
+                if return_results:
+                    terminal_frames.append(frame)
+                yield frame
+
+        try:
+            submitted_records = sink_operator._stream_ingest(input_batches())
+        finally:
+            close = getattr(batch_iterator, "close", None)
+            if callable(close):
+                close()
 
         if not return_results:
             return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])

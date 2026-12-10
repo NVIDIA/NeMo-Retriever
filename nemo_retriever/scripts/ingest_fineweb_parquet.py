@@ -72,7 +72,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stream-batch-mib", type=int, default=256)
     parser.add_argument("--stream-prefetch-batches", type=int, default=8)
     parser.add_argument("--stream-queue-size", type=int, default=65536)
-    parser.add_argument("--stream-spool-directory", default=None, help="Reserved for backends with acknowledged spool support.")
+    parser.add_argument(
+        "--stream-spool-directory", default=None, help="Reserved for backends with acknowledged spool support."
+    )
     parser.add_argument("--stream-spool-max-gib", type=int, default=8192)
     parser.add_argument("--operation-id", default=DEFAULT_OPERATION_ID)
     parser.add_argument("--no-durable-operation", action="store_true")
@@ -160,9 +162,7 @@ def main() -> None:
     per_engine_gpu_memory_utilization = args.gpu_memory_utilization / args.engines_per_gpu
     from nemo_retriever.models.embed_model_spec import resolve_embed_model_spec
 
-    checkpoint = resolve_embed_model_spec(
-        args.model, revision=args.model_revision, hf_cache_dir=args.hf_cache_dir
-    )
+    checkpoint = resolve_embed_model_spec(args.model, revision=args.model_revision, hf_cache_dir=args.hf_cache_dir)
     configuration = {
         "input": str(input_path),
         "columns": columns,

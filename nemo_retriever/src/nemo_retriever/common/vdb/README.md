@@ -65,37 +65,42 @@ to `VDB.stream_ingest(records)`.
 ### Ray batch pipelines (`RayDataExecutor`)
 
 Graph ingestion with `run_mode=batch` uses **`RayDataExecutor`**
-(`nemo_retriever/graph/executor.py`). `RayDataExecutor.ingest()` selects the
-streaming path when the graph has one eligible `IngestVdbOperator` whose backend
-sets `supports_stream_ingest = True`.
+(`nemo_retriever/graph/executor.py`). An eligible worker-native backend uses its
+existing worker-write path first. Otherwise, an eligible `IngestVdbOperator`
+whose backend sets `supports_stream_ingest = True` uses streaming ingestion.
 
-On that path, the executor owns Ray batch iteration, prefetch, iterator cleanup,
-optional retention of the historical pandas result, and downstream ordering.
-It sends
-native Arrow blocks through a bounded queue to a dedicated storage actor. That
-actor owns `IngestVdbOperator`, converts graph rows into canonical records, and
-drives the backend stream while upstream operators continue producing blocks.
-Embedding and storage therefore remain separate graph operators and separate
-Ray actors. The executor does not import LanceDB, and only canonical records
-cross the `VDB.stream_ingest()` interface.
+With the default `stream_ingest_prepare_concurrency=None`, the existing operator
+consumes Ray batches lazily and drives the backend stream synchronously on the
+driver. The executor owns prefetch, iterator cleanup, validation, and downstream
+ordering. This ordinary path does not create a dedicated storage actor.
 
-Backends with `supports_stream_ingest = False` retain the historical
+For a non-worker-native sink, setting a positive
+`stream_ingest_prepare_concurrency` explicitly selects parallel preparation
+and a bounded queue feeding a dedicated storage actor. This path requires a
+terminal sink, `retain_stream_ingest_output=False`, and prepared Arrow streaming
+support from the backend. The actor drives the backend while upstream workers
+prepare more batches. The executor does not import LanceDB. Canonical records
+cross the `VDB.stream_ingest()` interface; prepared Arrow batches use the
+separate prepared-ingestion capability.
+
+Backends without streaming or worker-write support retain the historical
 global-batch path. `IngestVdbOperator.REQUIRES_GLOBAL_BATCH` causes the complete
 dataset to be repartitioned to one block before `VDB.run(records)` executes.
 
-For terminal, side-effect-only sinks, pass
-`retain_stream_ingest_output=False` to `RayDataExecutor` so the driver does not
-retain every streamed batch. The default is `True`, and downstream stages still
-retain the input required to continue the graph.
+Use `ingest(return_results=False)` for a terminal write when only the input and
+submitted-record counts are needed. Full result mode retains rows needed for
+the returned result or downstream stages. The explicit prepared-actor path
+additionally requires `retain_stream_ingest_output=False`; that constructor
+setting does not select the ordinary streaming or worker-native path.
 
-Use the following `RayDataExecutor` arguments to tune buffering between Ray
-Dataset production and the serialized storage actor:
+Use the following `RayDataExecutor` arguments to tune prefetch or the explicit
+prepared-actor path:
 
 | Argument | Default | Purpose |
 | --- | --- | --- |
 | `stream_ingest_prefetch_batches` | `1` | Number of batches prefetched by the local Ray Dataset iterator. |
-| `stream_ingest_queue_size` | `4` | Maximum number of batches or spool descriptors waiting for the sink actor. |
-| `stream_ingest_prepare_concurrency` | `None` | Number of parallel workers that convert graph rows to prepared Arrow batches. |
+| `stream_ingest_queue_size` | `4` | Maximum batches or spool descriptors queued for the opt-in prepared sink actor. |
+| `stream_ingest_prepare_concurrency` | `None` | Opt into prepared Arrow workers and the sink actor for an eligible non-worker-native backend. |
 | `stream_ingest_spool_directory` | `None` | Parent directory for a unique run directory that holds prepared Arrow IPC batches. |
 | `stream_ingest_spool_max_bytes` | `None` | Maximum bytes across outstanding spool files before the producer waits. |
 
