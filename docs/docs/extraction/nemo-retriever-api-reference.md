@@ -1048,6 +1048,49 @@ if __name__ == "__main__":
 - Search loads a second copy of a local embedding model in the calling process, because queries and documents use different input types. The first search waits for the query model to load, unless `warm_up()` loaded it. An `inprocess` ingestor loads a local write model on every write, so use a hosted embedding endpoint for frequent writes.
 - A local embedding model starts a worker process on the first search, so a script must create and use the store under `if __name__ == "__main__":`.
 
+#### Serve agent memory over MCP { #agent-memory-mcp }
+
+`nemo_retriever.memory_mcp` serves one `MemoryStore` to an agent as Model Context Protocol (MCP) tools. It is separate from the MCP server of the retriever service and does not need the service to be running.
+
+The following command starts the server with the `http` transport.
+
+```bash
+python -m nemo_retriever.memory_mcp --transport http --port 8000
+```
+
+The command accepts the following options.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--vdb` | `lancedb` | VDB backend name. |
+| `--vdb-kwargs` | `{"uri": "~/.nemo_retriever/memory-db", "overwrite": false}` | JSON arguments for the VDB backend. |
+| `--scope` | `default` | Owner of the collections. |
+| `--files-root` | None | Directory that `ingest_file` can read from. When not set, it reads any file that the server process can read. |
+| `--transport` | `stdio` | `stdio`, or `http` for a server at `http://<host>:<port>/mcp`. |
+| `--host` | `127.0.0.1` | Bind address for `http`. |
+| `--port` | `8000` | Port for `http`. |
+
+The server provides the following tools.
+
+| Tool | Arguments | Result |
+|------|-----------|--------|
+| `write` | `text`, `collection`, optional `document_id` | `document_id`, `filename`, and `chunk_count` of the stored document. |
+| `ingest_file` | `path`, `collection`, optional `document_id` | Same as `write`. The server reads the absolute `path` from its own file system, under `--files-root` when that is set. |
+| `search` | `query`, `collection`, optional `top_k` | Hits, best first, each with `chunk_id`, `document_id`, `text`, `distance`, `filename`, and `page_number`. |
+| `delete` | `document_id`, `collection` | Whether the document was stored. |
+| `list_documents` | `collection` | The documents in the collection. |
+| `drop_collection` | `collection` | Nothing. |
+
+The following notes apply when you run the server.
+
+- The tools behave as the `MemoryStore` methods do, and an error from a method reaches the agent as a tool error.
+- The server has no authentication and does not check the `Host` or `Origin` header. With the `http` transport, any process or webpage on the machine can call the tools, even on the default loopback address. Set `--files-root`, and expose the server only to clients that you trust. `ingest_file` reads the whole file into memory and has no size limit.
+- The command uses the default `MemoryStore`, which runs the extraction and embedding models locally. On a machine without a GPU, embedding calls NVIDIA's hosted endpoint and needs `NVIDIA_API_KEY` or `NGC_API_KEY`. The server loads the query model before it answers clients, so the first search does not wait for it. With the `http` transport, the port opens after the model loads, and `GET /health` then returns HTTP `200`, so use it as a readiness check. With the `stdio` transport, the server answers the client's first request after the model loads, so set the client's server startup timeout longer than the load time. On a machine without a GPU, startup sends one query to the hosted endpoint. A model that cannot load stops the server with an error.
+- Memory is stored on disk at the `uri` and stays there after the server stops. A server that starts on the same `uri` has every document that was stored before.
+- Only one server can use a local LanceDB directory at a time. It holds a lock file inside the directory, and a second server on the same directory exits with an error. With the `stdio` transport, each agent session starts its own server, so give each session its own `uri`. For sessions that share one memory, start one server with the `http` transport and connect every session to it. The server then loads the models once.
+- To stop the server, send it `SIGINT` or `SIGTERM`. Either one closes the store, which stops the model processes and releases GPU memory. `SIGKILL` leaves them running. With the `stdio` transport, the process exits when its client disconnects, and `SIGINT` closes the store only then.
+- To serve a store that you configure yourself, call `build_memory_mcp(store, files_root=...)` and run the returned FastMCP server.
+
 ### Generation operators { #generation-operators }
 
 Import these classes from `nemo_retriever.operators.generation`. Usage notes and parameter-field tables appear in [One-shot text generation](#one-shot-text-generation).
