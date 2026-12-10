@@ -1006,6 +1006,48 @@ The package exports `nemo_retriever.retriever` as a default `Retriever()` instan
       heading_level: 4
       show_docstring_description: false
 
+### Agent memory { #agent-memory }
+
+`MemoryStore` stores documents that an agent writes, searches, and forgets. Each document belongs to a collection, such as one collection per agent or per trial. Writes run on a `run_mode="inprocess"` ingestor in the calling process.
+
+```python
+from nemo_retriever.common.vdb.lancedb import LanceDB
+from nemo_retriever.memory import MemoryStore
+
+if __name__ == "__main__":
+    memory = MemoryStore(LanceDB(uri="./memory-db", overwrite=False))
+
+    note = memory.write("The deploy window is Tuesday.", collection="agent-1")
+    with open("report.pdf", "rb") as handle:
+        report = memory.ingest("report.pdf", handle.read(), collection="agent-1")
+
+    hits = memory.search("When is the deploy window?", collection="agent-1", top_k=5)
+    memory.delete(note.document_id, collection="agent-1")
+    memory.close()
+```
+
+| Method | Behavior |
+|--------|----------|
+| `write(text, collection=..., document_id=None)` | Stores text as one document and returns its `DocumentInfo`. |
+| `ingest(filename, data, collection=..., document_id=None)` | Extracts, embeds, and stores the bytes of one file. The extension of `filename` selects the extraction. When any part of the file fails to ingest, it stores nothing, keeps a stored document with the same id, and raises `ValueError`. |
+| `search(query, collection=..., top_k=10)` | Returns the closest stored chunks, best first. Each hit includes `document_id`, `text`, and `distance`. |
+| `delete(document_id, collection=...)` | Removes one document. Returns `False` when the document was not stored. Raises `RuntimeError` when the backend did not finish the deletion. |
+| `documents(collection=...)` | Lists the documents in a collection. |
+| `drop(collection)` | Deletes a collection and its documents. Raises `RuntimeError` when the backend did not finish the deletion. |
+| `warm_up()` | Loads the query model, so that the first `search()` does not wait for it. It stores nothing, and raises if the model fails to embed a short query. |
+| `close()` | Releases the model that embeds queries. |
+
+- `document_id` defaults to the SHA-256 of the content, so a second write of the same content keeps one document. A write with the ID of a stored document replaces that document.
+- `write()` and `ingest()` create the collection when it does not exist. `search()`, `delete()`, and `documents()` raise `VDBResourceNotFound` for a collection that does not exist. `drop()` does nothing.
+- Collection names and document IDs start with a letter or digit and contain up to 128 letters, digits, periods, underscores, and hyphens. Other values raise `ValueError` before anything is stored.
+- Writes from several threads run one at a time. Searches embed their queries one at a time.
+- A search after `close()` loads the query model again. Do not call `close()` while a search is running.
+- Pass `scope` to the constructor to separate the collections of different owners in one VDB.
+- Pass `ingestor` to change the extraction or embedding stages. Use `run_mode="inprocess"`, keep UTF-8 text and a text embedding, and configure it without `vdb_upload()`.
+- `MemoryStore` calls only the collection methods of the `VDB` interface, so it works with any backend that implements them.
+- Search loads a second copy of a local embedding model in the calling process, because queries and documents use different input types. The first search waits for the query model to load, unless `warm_up()` loaded it. An `inprocess` ingestor loads a local write model on every write, so use a hosted embedding endpoint for frequent writes.
+- A local embedding model starts a worker process on the first search, so a script must create and use the store under `if __name__ == "__main__":`.
+
 ### Generation operators { #generation-operators }
 
 Import these classes from `nemo_retriever.operators.generation`. Usage notes and parameter-field tables appear in [One-shot text generation](#one-shot-text-generation).
