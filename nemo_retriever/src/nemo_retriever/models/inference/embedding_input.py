@@ -466,7 +466,6 @@ def configure_embedding_input_policy(kwargs: dict[str, Any]) -> EmbeddingInputPo
     max_input_bytes = None
     strip_existing_prefix = True
     if (kwargs.get("embedding_endpoint") or kwargs.get("embed_invoke_url") or "").strip():
-        # Remote defaults must not load the private local N3.5 tokenizer.
         model_name = resolve_embed_model(model_name)
         if model_name in _NEMOTRON_35_EMBED_MODELS:
             # This NIM validates UTF-8 bytes, including the model prefix,

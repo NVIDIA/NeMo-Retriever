@@ -600,7 +600,7 @@ serviceConfig:
       ocrLang: ""
     embed:
       enabled: true
-      modelName: nvidia/nemotron-3-embed-1b
+      modelName: nvidia/nemotron-3.5-embed-1b
       localIngestEmbedBackend: vllm
       gpuMemoryUtilization: 0.45
     asr:

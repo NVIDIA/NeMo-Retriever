@@ -12,8 +12,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from nemo_retriever.models import (
-    NEMOTRON_3_EMBED_MODEL,
     NEMOTRON_35_EMBED_BF16_MODEL,
+    NEMOTRON_35_EMBED_MODEL,
     NEMOTRON_35_EMBED_NVFP4_MODEL,
     resolve_embed_model,
     resolve_local_embed_model,
@@ -97,7 +97,7 @@ def test_local_defaults_preserve_remote_and_explicit_precisions(monkeypatch):
     assert resolve_local_embed_model(None, backend="vllm") == NEMOTRON_35_EMBED_NVFP4_MODEL
     assert resolve_local_embed_model(None, backend="hf") == NEMOTRON_35_EMBED_BF16_MODEL
     assert resolve_local_embed_model(NEMOTRON_35_EMBED_BF16_MODEL, backend="vllm") == NEMOTRON_35_EMBED_BF16_MODEL
-    assert resolve_embed_model(None) == NEMOTRON_3_EMBED_MODEL
+    assert resolve_embed_model(None) == NEMOTRON_35_EMBED_MODEL
     monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
     assert resolve_local_embed_model(None, backend="vllm") == NEMOTRON_35_EMBED_BF16_MODEL
 
@@ -479,13 +479,13 @@ def test_runtime_runs_multimodal_admission_without_text_policy(monkeypatch):
 
 
 @pytest.mark.parametrize("endpoint_key", ["embedding_endpoint", "embed_invoke_url"])
-def test_remote_default_admission_retains_n3_tokenizer(monkeypatch, endpoint_key):
+def test_remote_default_admission_uses_the_hosted_default_model(monkeypatch, endpoint_key):
     from nemo_retriever.models.inference import embedding_input
 
     resolve = MagicMock()
     monkeypatch.setattr(embedding_input, "resolve_embedding_input_policy", resolve)
     embedding_input.configure_embedding_input_policy({endpoint_key: "https://nim.example/v1"})
-    assert resolve.call_args.args[0] == NEMOTRON_3_EMBED_MODEL
+    assert resolve.call_args.args[0] == NEMOTRON_35_EMBED_MODEL
 
 
 def test_vllm_multimodal_disables_implicit_truncation_and_special_tokens(monkeypatch):

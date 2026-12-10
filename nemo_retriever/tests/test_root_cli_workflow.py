@@ -29,7 +29,7 @@ import nemo_retriever.cli.ingest.graph_commands as ingest_cli_graph
 import nemo_retriever.cli.ingest.shared as ingest_cli_shared
 import nemo_retriever.cli.shared as cli_shared
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
-from nemo_retriever.models import NEMOTRON_3_EMBED_BF16_MODEL, NEMOTRON_3_EMBED_MODEL
+from nemo_retriever.models import NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_MODEL
 from nemo_retriever.common.params import (
     ASRParams,
     AudioChunkParams,
@@ -204,10 +204,10 @@ def test_explicit_n3_identity_comes_from_selected_actor(monkeypatch, tmp_path) -
     monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
     result = RUNNER.invoke(
         cli_main.app,
-        ["ingest", "local", str(document), "--embed-model-name", NEMOTRON_3_EMBED_MODEL],
+        ["ingest", "local", str(document), "--embed-model-name", NEMOTRON_35_EMBED_MODEL],
     )
     assert result.exit_code == 0, result.output
-    assert fake_ingestor.embed.call_args.args[0].embed_model_name == NEMOTRON_3_EMBED_BF16_MODEL
+    assert fake_ingestor.embed.call_args.args[0].embed_model_name == NEMOTRON_35_EMBED_BF16_MODEL
     assert fake_ingestor.embed.call_args.args[0].embed_model_revision is None
     vdb_kwargs = fake_ingestor.vdb_upload.call_args.args[0].vdb_kwargs
     assert "embedding_model_name" not in vdb_kwargs
@@ -1248,7 +1248,7 @@ def test_root_ingest_help_defaults_to_local_workflow(monkeypatch: pytest.MonkeyP
     assert "Usage: retriever ingest [OPTIONS] {documents}..." in result.output
     assert "input formats, not commands" in result.output
     assert "CPU-only hosts use NVIDIA's hosted embedding endpoint" in result.output
-    assert NEMOTRON_3_EMBED_MODEL in result.output
+    assert NEMOTRON_35_EMBED_MODEL in result.output
     assert "retriever ingest batch --help" in result.output
     assert "retriever ingest service --help" in result.output
     for option in (

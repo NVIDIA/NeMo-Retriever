@@ -17,7 +17,7 @@ Start with these guides and notebooks:
 For advanced scenarios, use these guides and notebooks:
 
 - [Build a Custom Vector Database Operator](building_vdb_operator.ipynb)
-- [Reindex with a New Embedding Model](reindex_embedding_model.ipynb) — extract once to Parquet, then reindex with EmbeddingGemma 2, Nemotron 3 Embed 1B, and Nemotron 3 Embed 8B and evaluate retrieval
+- [Reindex with a New Embedding Model](reindex_embedding_model.ipynb) extracts once to Parquet, then reindexes with EmbeddingGemma 2, Nemotron 3.5 Embed 1B, and Nemotron 3.5 Embed 8B to evaluate retrieval.
 - [Try Enterprise RAG Blueprint](https://build.nvidia.com/nvidia/multimodal-pdf-data-extraction-for-enterprise-rag)
 - [Multimodal RAG with LangChain](langchain_multimodal_rag.ipynb)
 - [Multimodal RAG with LlamaIndex](llama_index_multimodal_rag.ipynb)

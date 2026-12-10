@@ -30,8 +30,6 @@ HF_MODEL_REVISIONS: dict[str, str] = {
     "nvidia/parakeet-ctc-1.1b": "20e63a0fed6aedba145b74b826dbd41df0941730",
     "nvidia/Nemotron-3.5-Parse": "72ad4d71dd827135ee581502363e14748008900a",
     "nvidia/llama-nemotron-embed-vl-1b-v2": "582e3bf72aee355e3c59ed89de53543c5b0657ee",
-    "nvidia/Nemotron-3-Embed-1B-BF16": "c0c9fea93ea424587517f2c59e20db9f1d6bf615",
-    "nvidia/Nemotron-3-Embed-1B-NVFP4": "f630128278eb245579d3ea022b4f659fbd614318",
     "nvidia/Nemotron-3.5-Embed-1B-BF16": "31c680be8801b56d4376550c678301bbb2d18f31",
     "nvidia/Nemotron-3.5-Embed-1B-NVFP4": "ac586a0326b2f253290c8a3d7a29a54012fe6996",
     "google/embeddinggemma-300m": "57c266a740f537b4dc058e1b0cda161fd15afa75",

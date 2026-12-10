@@ -576,19 +576,14 @@ def test_policy_resolver_caps_runtime_length_at_checkpoint_support(monkeypatch, 
 
 @pytest.mark.parametrize(
     "model_name",
-    [
-        None,
-        "nemotron-3-embed-1b",
-        "nvidia/nemotron-3-embed-1b",
-        "nvidia/Nemotron-3-Embed-1B-BF16",
-    ],
+    [None, "nvidia/nemotron-3.5-embed-1b", "nvidia/Nemotron-3.5-Embed-1B-BF16"],
 )
 @pytest.mark.parametrize("endpoint_key", ["embedding_endpoint", "embed_invoke_url"])
-def test_default_remote_policy_uses_pinned_nemotron3_checkpoint(model_name, endpoint_key) -> None:
+def test_default_remote_policy_uses_pinned_nemotron35_checkpoint(model_name, endpoint_key) -> None:
     from nemo_retriever.models.hf_model_registry import HF_MODEL_REVISIONS
     from nemo_retriever.models.inference import embedding_input
 
-    model_id = "nvidia/Nemotron-3-Embed-1B-BF16"
+    model_id = "nvidia/Nemotron-3.5-Embed-1B-BF16"
     checkpoint = Mock(
         model_id=model_id,
         revision=HF_MODEL_REVISIONS[model_id],

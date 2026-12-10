@@ -106,6 +106,13 @@ _MISSING_FTS_POSITIONS_ERROR: Final[str] = "position is not found but required f
 # optimize() folds them into FTS. These thresholds follow its recommended cadence.
 _SERVICE_OPTIMIZE_WRITE_THRESHOLD: Final[int] = 20
 _SERVICE_OPTIMIZE_ROW_THRESHOLD: Final[int] = 100_000
+# Appends leave an unindexed tail that LanceDB searches exactly. A larger tail is
+# folded into the indexes as a delta, deltas are merged once there are
+# _MAX_INDEX_SEGMENTS of them, and the indexes are retrained when the table doubles.
+_INDEX_TAIL_MIN_ROWS: Final[int] = 1_000
+_INDEX_TAIL_FRACTION: Final[float] = 0.1
+_MAX_INDEX_SEGMENTS: Final[int] = 4
+_RETRAIN_GROWTH: Final[int] = 2
 
 
 def _filesystem_lancedb_path(uri: str) -> Path | None:
@@ -2508,8 +2515,45 @@ class LanceDB(VDB):
                 self._writes_since_optimize += 1
                 self._optimize_service_table_if_due(table)
 
+    def _update_indexes(self, table: Any) -> bool:
+        """Fold appended rows into the existing indexes; return False when they must be built from scratch."""
+        columns = [("text",)] if self.sparse else [("vector",), ("text",)] if self.hybrid else [("vector",)]
+        indexes = {tuple(index.columns): index for index in table.list_indices()}
+        if any(column not in indexes for column in columns):
+            return False
+        names = {column: index.name for column, index in indexes.items()}
+        if not self.sparse:
+            vector = table.index_stats(names[("vector",)])
+            if (vector.index_type, vector.distance_type) != (self.index_type.upper(), self.metric.lower()):
+                return False
+        if self.sparse or self.hybrid:
+            language = (getattr(indexes[("text",)], "index_details", None) or {}).get("language", "")
+            if language.lower() != self.fts_language.lower():
+                return False
+        dataset = table.to_lance()
+        # Merges leave the trained segment alone, so it stays the largest one and records the training size.
+        # A segment over an empty table has no stats, so it counts as 0 rows and forces a full build.
+        segments = dataset.stats.index_stats(names[columns[0]])["indices"]
+        trained_rows = max(
+            (
+                int(segment.get("num_docs", 0))
+                if self.sparse
+                else sum(int(part["size"]) for part in segment.get("partitions", []))
+            )
+            for segment in segments
+        )
+        rows = int(table.count_rows())
+        if rows >= _RETRAIN_GROWTH * trained_rows:
+            return False
+        unindexed = max(int(table.index_stats(names[column]).num_unindexed_rows) for column in columns)
+        if unindexed > max(_INDEX_TAIL_MIN_ROWS, _INDEX_TAIL_FRACTION * (rows - unindexed)):
+            merge = len(segments) - 1 if len(segments) >= _MAX_INDEX_SEGMENTS else 0
+            dataset.optimize.optimize_indices(num_indices_to_merge=merge)
+            table.checkout_latest()
+        return True
+
     def _maintain_indexes(self, records, table) -> None:
-        """Rebuild table indexes so they cover the rows committed by this call.
+        """Bring table indexes up to date with the rows committed by this call.
 
         Returns once an index build that started after this caller's rows were
         committed has finished. Callers that arrive while such a build is
@@ -2531,20 +2575,21 @@ class LanceDB(VDB):
                     building_generation = self._index_requested_generation
 
                 # Index the newest committed version, not the snapshot this
-                # caller happened to open, so one rebuild can cover the rows
+                # caller happened to open, so one update can cover the rows
                 # of every writer it has coalesced.
                 self._checkout_latest(table)
-                self.write_to_index(
-                    records,
-                    table=table,
-                    index_type=self.index_type,
-                    metric=self.metric,
-                    num_partitions=self.num_partitions,
-                    num_sub_vectors=self.num_sub_vectors,
-                    hybrid=self.hybrid,
-                    sparse=self.sparse,
-                    fts_language=self.fts_language,
-                )
+                if not self._update_indexes(table):
+                    self.write_to_index(
+                        records,
+                        table=table,
+                        index_type=self.index_type,
+                        metric=self.metric,
+                        num_partitions=self.num_partitions,
+                        num_sub_vectors=self.num_sub_vectors,
+                        hybrid=self.hybrid,
+                        sparse=self.sparse,
+                        fts_language=self.fts_language,
+                    )
 
                 with self._index_generation_lock:
                     self._index_completed_generation = max(

@@ -67,6 +67,12 @@ queries that table.
 
 By default, `.vdb_upload()` creates new or overwritten tables as hybrid tables, with a full-text search index on `text` next to the vector index. When it appends, it keeps the existing table's mode. To create a dense-only table, set `"hybrid": False` in `vdb_kwargs`.
 
+`.vdb_upload()` indexes a new or overwritten table in full. When it appends to an existing table, it updates the existing indexes instead of rebuilding them:
+
+- Searches scan rows that are not indexed yet, so they return new rows right away.
+- After the unindexed rows exceed both 1,000 rows and 10% of the indexed rows, upload adds them to the existing indexes without retraining.
+- Upload rebuilds the indexes after the table doubles in rows since the last full build, or when you change the index type, metric, or full-text search language.
+
 `.embed()` writes each vector to `EmbedParams.output_column` (default `embedding`) as a list of `float32` values. Its corresponding error column (default `embedding_error`) is null on success or when there is no embeddable content. It contains a one-line message only when embedding fails.
 
 By default, upload reads vectors from `embedding`; when `.embed()` uses a custom `EmbedParams.output_column`, upload reads from that column. If you omit `.embed()`, a custom stage must write its vectors to `embedding`. In that case, set `embedding_model_name` in `vdb_kwargs` so that `Retriever` can verify query compatibility. Dense upload fails closed if any searchable row in a nonempty batch is missing an embedding. This includes a mixed batch where other rows have embeddings: the library raises `VdbUploadError`, a `ValueError` subclass, without committing the embedded subset. An extraction that produces no content completes without uploading records. For automatic handling of overlength text before upload, refer to [Text inputs that exceed the model limit](embedding.md#text-input-overflow).
@@ -75,7 +81,7 @@ By default, upload reads vectors from `embedding`; when `.embed()` uses a custom
 
 Dense and hybrid retrieval require query and stored vectors from the same embedding model. New LanceDB tables record the canonical model in `nemo_retriever.embedding_model_name`. In the Python API, `.embed().vdb_upload()` resolves the concrete local checkpoint and immutable revision after selecting the embedding backend. The embedding actor and LanceDB writer share that identity, including when you omit the model override. Explicit `embedding_model_name` settings in `vdb_kwargs` remain authoritative. Remote and CPU embedding defaults remain unchanged. A local `Retriever` uses the recorded model and revision automatically and rejects an explicit query model that differs from it. Dense and hybrid queries also reject legacy or third-party tables that do not contain this metadata because compatibility cannot be verified. Local sparse retrieval is exempt because it does not create a dense query vector.
 
-The local checkpoint default on this development branch is Nemotron 3.5 Embed 1B. Remote and Helm embedding defaults remain Nemotron 3 Embed 1B. A default change does not migrate an existing table. Before you change the model used by a persistent table:
+The local, remote, and Helm embedding defaults on this development branch are Nemotron 3.5 Embed 1B. Nemotron 3 Embed 1B is no longer a registered model, so rebuild and re-ingest a table that records it. A default change does not migrate an existing table. Before you change the model used by a persistent table:
 
 1. Back up the LanceDB directory or persistent volume and retain the original corpus and ingest configuration.
 2. To keep the existing embedding space, query a tagged table with its recorded model. For a service deployment, explicitly set `serviceConfig.vectordb.embedModel` to the model used to create the table before startup.
@@ -371,8 +377,8 @@ when the table can't be read. Files that stay but that no version references are
 run one at a time.
 
 Sparse (full-text only) tables and sidecar metadata use the same worker writes.
-The sidecar file is read once on the driver, and its lookup is sent to the
-write actors.
+The driver reads the sidecar file and sends its lookup to the write actors, so
+the actors do not read the file.
 
 `ingest(return_results=True)` uses the same worker writes. Ray computes the
 pipeline output once, the workers write it, and the driver then returns the same

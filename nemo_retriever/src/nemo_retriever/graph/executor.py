@@ -631,6 +631,7 @@ class RayDataExecutor(AbstractExecutor):
         if not math.isfinite(source_cpu_reservation) or source_cpu_reservation < 0:
             raise ValueError("source_cpu_reservation must be a finite, non-negative CPU value.")
         self._preflight_cluster_resources: ClusterResources | None = None
+        self._stream_sink_node: Node | None = None
         self._ray_address = ray_address
         self._source_cpu_reservation = source_cpu_reservation
         # ``preflight_executors`` records the source reservation it budgeted.
@@ -852,13 +853,15 @@ class RayDataExecutor(AbstractExecutor):
         if sink_index is None:
             return ray_dataset_to_pandas(self.build_dataset(data))
 
-        sink_operator = nodes[sink_index].operator
         has_downstream_nodes = sink_index + 1 < len(nodes)
 
         dataset = self._build_dataset(
             data,
             segment="before_stream_ingest",
         )
+        # The sink of the same resolved graph as the dataset's stages, so it records the model that embeds.
+        sink_node = self._stream_sink_node
+        sink_operator = sink_node.operator
 
         if sink_operator._supports_worker_write():
             preserve_pandas_blocks = _requires_stable_pandas_blocks(nodes[:sink_index])
@@ -867,7 +870,7 @@ class RayDataExecutor(AbstractExecutor):
                 dataset = dataset.materialize()
             summary = self._worker_write_ingest(
                 dataset,
-                nodes[sink_index],
+                sink_node,
                 validate_batch=validate_batch,
                 preserve_pandas_blocks=preserve_pandas_blocks,
             )
@@ -1003,6 +1006,7 @@ class RayDataExecutor(AbstractExecutor):
         sink_index = self._stream_ingest_index(all_nodes)
         if sink_index is not None and segment == "before_stream_ingest":
             nodes = all_nodes[:sink_index]
+            self._stream_sink_node = all_nodes[sink_index]
         elif sink_index is not None and segment == "after_stream_ingest":
             nodes = all_nodes[sink_index + 1 :]
         else:

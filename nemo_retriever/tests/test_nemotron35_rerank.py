@@ -271,17 +271,15 @@ def test_vllm_cuda_error_precedes_download(monkeypatch: pytest.MonkeyPatch) -> N
 def test_vllm_trained_head_is_mapped_and_required() -> None:
     from nemo_retriever.models.local.nemotron35_rerank_vllm import (
         NRLNemotron35RerankModel,
-        TransformersMultiModalForSequenceClassification,
+        TransformersMultiModalEmbeddingModel,
     )
 
     parser = object.__new__(NRLNemotron35RerankModel)
     tensor = torch.ones((1, 2))
-    with patch.object(
-        TransformersMultiModalForSequenceClassification, "load_weights", return_value={"classifier.weight"}
-    ) as load:
+    with patch.object(TransformersMultiModalEmbeddingModel, "load_weights", return_value={"classifier.weight"}) as load:
         assert parser.load_weights([("language_model.score.weight", tensor)]) == {"classifier.weight"}
         assert list(load.call_args.args[0])[0][0] == "classifier.weight"
-    with patch.object(TransformersMultiModalForSequenceClassification, "load_weights", return_value=set()):
+    with patch.object(TransformersMultiModalEmbeddingModel, "load_weights", return_value=set()):
         with pytest.raises(RuntimeError, match="trained classification head"):
             parser.load_weights([])
 

@@ -1187,7 +1187,7 @@ def test_lancedb_sink_records_the_embed_stage_model(tmp_path: Path) -> None:
         stage_order=("embed",),
     )
 
-    assert _vdb_sink(graph).embedding_model_name == "nvidia/nemotron-3-embed-1b"
+    assert _vdb_sink(graph).embedding_model_name == "nvidia/nemotron-3.5-embed-1b"
 
 
 def test_directory_inputs_expand_to_supported_files(tmp_path: Path) -> None:
