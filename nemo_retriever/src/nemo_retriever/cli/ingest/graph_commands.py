@@ -233,6 +233,7 @@ def _graph_ingest_command(
     ocr_lang: opts.OcrLangOption = None,
     table_structure_invoke_url: opts.TableStructureInvokeUrlOption = None,
     table_output_format: opts.TableOutputFormatOption = None,
+    html_extractor: opts.HtmlExtractorOption = None,
     embed_invoke_url: opts.EmbedInvokeUrlOption = None,
     embed_model_name: opts.EmbedModelNameOption = None,
     embed_model_provider_prefix: opts.EmbedModelProviderPrefixOption = None,

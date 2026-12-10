@@ -754,6 +754,40 @@ def test_root_ingest_text_chunk_uses_dedicated_text_params(
     assert chunk_params.overlap_tokens == 64
 
 
+@pytest.mark.parametrize("chunk_args", [[], ["--text-chunk", "--text-chunk-max-tokens", "512"]])
+def test_root_ingest_passes_html_extractor_option(monkeypatch, tmp_path, chunk_args: list[str]) -> None:
+    fake_ingestor = _make_fake_ingestor()
+    document = tmp_path / "page.html"
+    document.write_text("<p>chunk me</p>", encoding="utf-8")
+
+    monkeypatch.setattr(ingest_execution, "create_ingestor", lambda **_kwargs: fake_ingestor)
+
+    result = RUNNER.invoke(
+        cli_main.app,
+        ["ingest", "local", str(document), "--html-extractor", "example_pkg.extract:make_extractor", *chunk_args],
+    )
+
+    assert result.exit_code == 0, result.output
+    html_params = fake_ingestor.extract.call_args.kwargs["html_params"]
+    assert isinstance(html_params, HtmlChunkParams)
+    assert html_params.extractor == "example_pkg.extract:make_extractor"
+    if chunk_args:
+        assert html_params.max_tokens == 512
+
+
+def test_root_ingest_rejects_malformed_html_extractor(monkeypatch, tmp_path) -> None:
+    fake_ingestor = _make_fake_ingestor()
+    document = tmp_path / "page.html"
+    document.write_text("<p>chunk me</p>", encoding="utf-8")
+
+    monkeypatch.setattr(ingest_execution, "create_ingestor", lambda **_kwargs: fake_ingestor)
+
+    result = RUNNER.invoke(cli_main.app, ["ingest", "local", str(document), "--html-extractor", "not a reference"])
+
+    assert result.exit_code != 0
+    fake_ingestor.extract.assert_not_called()
+
+
 def test_root_ingest_passes_ocr_lang_option(monkeypatch, tmp_path) -> None:
     fake_ingestor = _make_fake_ingestor()
     document = tmp_path / "english-ocr.pdf"

@@ -138,6 +138,7 @@ class IngestExtractOptions:
     table_structure_invoke_url: str | None = None
     table_output_format: TableOutputFormatValue | None = None
     extract_api_key: str | None = None
+    html_extractor: str | None = None
     batch: IngestExtractBatchOptions = field(default_factory=IngestExtractBatchOptions)
 
 
@@ -723,8 +724,9 @@ def resolve_ingest_plan(request: IngestPlanRequest) -> ResolvedIngestPlan:
         if "txt" in families
         else None
     )
+    html_extractor_kwargs = {"extractor": extract.html_extractor} if extract.html_extractor is not None else {}
     html_params = (
-        (HtmlChunkParams(**text_chunk_kwargs) if text_chunk_enabled else HtmlChunkParams())
+        HtmlChunkParams(**(text_chunk_kwargs if text_chunk_enabled else {}), **html_extractor_kwargs)
         if "html" in families
         else None
     )

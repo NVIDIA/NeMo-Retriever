@@ -189,3 +189,171 @@ def test_html_to_markdown_fallback_ignores_noncontent_blocks(monkeypatch):
     assert "body" in markdown
     assert "ignored" not in markdown
     assert "hidden" not in markdown
+
+
+def test_html_actor_custom_extractor_preserves_bytes_and_schema(monkeypatch):
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    monkeypatch.setattr(
+        "nemo_retriever.common.modality.html.convert._get_txt_tokenizer",
+        lambda model_id, cache_dir=None: _MockTokenizer(),
+    )
+    payload = b"<p>caf\xe9</p>"
+    source = "https://example.test/page.html"
+
+    def extract(raw):
+        assert raw == payload
+        return "custom extracted text"
+
+    result = HtmlSplitActor(extractor=extract)(pd.DataFrame([{"bytes": payload, "path": source}]))
+    row = result.iloc[0]
+    assert row["text"] == row["content"] == "custom extracted text"
+    assert row["path"] == source
+    assert row["page_number"] == 1
+    assert row["metadata"]["source_path"] == source
+    assert row["metadata"]["chunk_index"] == 0
+
+
+def test_html_actor_can_surface_an_extraction_failure(monkeypatch):
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    monkeypatch.setattr(
+        "nemo_retriever.common.modality.html.convert._get_txt_tokenizer",
+        lambda model_id, cache_dir=None: _MockTokenizer(),
+    )
+    payloads = pd.DataFrame(
+        [
+            {"bytes": b"failure", "path": "https://example.test/failed.html"},
+            {"bytes": b"", "path": "https://example.test/empty.html"},
+            {"bytes": b"valid", "path": "https://example.test/valid.html"},
+        ]
+    )
+
+    def extract(raw):
+        if raw == b"failure":
+            raise ValueError("extractor failed")
+        return raw.decode()
+
+    result = HtmlSplitActor(extractor=extract)(payloads)
+    assert result["text"].tolist() == ["valid"]
+    with pytest.raises(ValueError, match="extractor failed"):
+        HtmlSplitActor(extractor=extract, raise_on_error=True)(payloads)
+
+
+_FACTORY_MODULE = """
+CALLS = []
+
+
+def make_extractor():
+    CALLS.append(1)
+    return lambda raw: "factory:" + raw.decode()
+
+
+def not_a_factory_result():
+    return "text"
+
+
+VALUE = 3
+"""
+
+
+@pytest.fixture
+def factory_module(tmp_path: Path, monkeypatch):
+    from nemo_retriever.common.modality.html.convert import load_html_extractor
+
+    module_name = f"html_extractor_factory_{tmp_path.name.replace('-', '_')}"
+    (tmp_path / f"{module_name}.py").write_text(_FACTORY_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    load_html_extractor.cache_clear()
+    monkeypatch.setattr(
+        "nemo_retriever.common.modality.html.convert._get_txt_tokenizer",
+        lambda model_id, cache_dir=None: _MockTokenizer(),
+    )
+    yield module_name
+    load_html_extractor.cache_clear()
+
+
+def test_html_chunk_params_extractor_reference_is_validated():
+    from nemo_retriever.common.params import HtmlChunkParams
+
+    assert HtmlChunkParams().extractor is None
+    assert HtmlChunkParams(extractor=" pkg.mod:make ").extractor == "pkg.mod:make"
+    for bad in ("pkg.mod", "pkg.mod:", ":make", "pkg mod:make", "pkg.mod:make()"):
+        with pytest.raises(ValueError):
+            HtmlChunkParams(extractor=bad)
+
+
+def test_html_chunk_params_extractor_round_trips_through_model_dump():
+    from nemo_retriever.common.params import HtmlChunkParams
+
+    params = HtmlChunkParams(max_tokens=256, extractor="pkg.mod:make")
+    assert HtmlChunkParams.model_validate(params.model_dump()) == params
+
+
+def test_html_actor_builds_configured_extractor_once_per_process(factory_module):
+    import importlib
+
+    from nemo_retriever.common.params import HtmlChunkParams
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    params = HtmlChunkParams(extractor=f"{factory_module}:make_extractor")
+    batch = pd.DataFrame([{"bytes": b"<p>x</p>", "path": "https://example.test/a.html"}])
+
+    first = HtmlSplitActor(params=params)(batch)
+    second = HtmlSplitActor(params=params)(batch)
+
+    assert first["text"].tolist() == second["text"].tolist() == ["factory:<p>x</p>"]
+    assert importlib.import_module(factory_module).CALLS == [1]
+
+
+def test_html_actor_explicit_extractor_overrides_configured_factory(factory_module):
+    from nemo_retriever.common.params import HtmlChunkParams
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    params = HtmlChunkParams(extractor=f"{factory_module}:make_extractor")
+    batch = pd.DataFrame([{"bytes": b"raw", "path": "https://example.test/a.html"}])
+
+    result = HtmlSplitActor(params=params, extractor=lambda raw: "explicit")(batch)
+
+    assert result["text"].tolist() == ["explicit"]
+
+
+@pytest.mark.parametrize(
+    ("attribute", "error", "match"),
+    [
+        ("missing_factory", ValueError, "does not resolve"),
+        ("VALUE", TypeError, "is not callable"),
+        ("not_a_factory_result", TypeError, "returned a non-callable"),
+    ],
+)
+def test_html_actor_rejects_unusable_extractor_factories(factory_module, attribute, error, match):
+    from nemo_retriever.common.params import HtmlChunkParams
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    batch = pd.DataFrame([{"bytes": b"raw", "path": "https://example.test/a.html"}])
+    with pytest.raises(error, match=match):
+        HtmlSplitActor(params=HtmlChunkParams(extractor=f"{factory_module}:{attribute}"))(batch)
+
+
+def test_html_actor_rejects_unimportable_extractor_module():
+    from nemo_retriever.common.params import HtmlChunkParams
+    from nemo_retriever.operators.extract.html.ray_data import HtmlSplitActor
+
+    batch = pd.DataFrame([{"bytes": b"raw", "path": "https://example.test/a.html"}])
+    with pytest.raises(ValueError, match="Cannot import HTML extractor module"):
+        HtmlSplitActor(params=HtmlChunkParams(extractor="no_such_html_extractor_pkg.mod:make"))(batch)
+
+
+def test_split_config_chunk_override_keeps_configured_html_extractor():
+    from nemo_retriever.common.params import HtmlChunkParams, TextChunkParams
+    from nemo_retriever.operators.graph_ops.multi_type_extract_operator import MultiTypeExtractCPUActor
+
+    operator = MultiTypeExtractCPUActor(
+        html_params=HtmlChunkParams(extractor="pkg.mod:make"),
+        split_config={"html": TextChunkParams(max_tokens=128)},
+    )
+
+    effective = operator._effective_chunk_params("html")
+    assert isinstance(effective, HtmlChunkParams)
+    assert effective.max_tokens == 128
+    assert effective.extractor == "pkg.mod:make"

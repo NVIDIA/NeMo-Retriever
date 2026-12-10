@@ -44,6 +44,15 @@ When you need to compose pipelines stage-by-stage, reuse operators across workfl
 
 The graph package provides `AbstractOperator`, executors (`InprocessExecutor`, `RayDataExecutor`), and operator chaining with `>>`. Built-in ingestion operators live under `nemo_retriever.operators`; you can add your own operators or UDF stages anywhere in the chain.
 
+By default, NeMo Retriever Library converts HTML to text with MarkItDown. To use your own HTML extractor, write a factory function that takes no arguments and returns a callable. The callable receives the original HTML bytes and returns text, which NeMo Retriever Library chunks with the configured `HtmlChunkParams` settings. An extractor that returns empty text produces no chunks for that document.
+
+Select the factory by its import reference, in the form `package.module:factory`. The factory must be importable in every worker process. Each process calls the factory once and reuses the returned extractor, so configure models, endpoints, and credentials inside the factory, for example from environment variables. Use either of the following methods:
+
+- On the command line, pass `--html-extractor package.module:factory` to `retriever ingest`.
+- In Python, pass `html_params=HtmlChunkParams(extractor="package.module:factory")` to `.extract()`.
+
+To customize HTML extraction in a Python graph, you can also construct `HtmlSplitActor` from `nemo_retriever.operators.extract.html.ray_data` with an `extractor` callable. An explicit callable takes precedence over `HtmlChunkParams.extractor`. The operator skips rows that encounter conversion errors by default. Set `raise_on_error=True` to propagate those errors to the caller.
+
 For the full guide—including custom operator classes, executors, and graph shape constraints—refer to the [NeMo Retriever graph README](https://github.com/NVIDIA/NeMo-Retriever/tree/26.08.1/nemo_retriever/src/nemo_retriever/graph#nemo-retriever-graph).
 
 ## Custom vector databases { #custom-vector-databases }
