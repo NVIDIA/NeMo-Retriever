@@ -38,23 +38,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from retrieval_bench.singletons._shared import (
+    resolve_cuda_visible_devices_for_vllm as _cuda_visible_devices_for_vllm,
+)
+
 logger = logging.getLogger(__name__)
-
-
-def _cuda_visible_devices_for_vllm(device: str) -> Optional[str]:
-    if not isinstance(device, str) or not device.startswith("cuda:"):
-        return None
-    suffix = device.split(":", 1)[1].strip()
-    if not suffix:
-        return None
-    devices: List[str] = []
-    for raw_part in suffix.replace("+", ",").split(","):
-        part = raw_part.strip()
-        if part.startswith("cuda:"):
-            part = part.split(":", 1)[1].strip()
-        if part:
-            devices.append(part)
-    return ",".join(devices) if devices else None
 
 
 _DEFAULT_INSTRUCTION = "Given a web search query, retrieve relevant passages that answer the query"
@@ -282,8 +270,8 @@ class QwenRerankerVLLMSingleton:
             # authoritative for the vLLM engine process so the reranker can
             # live on GPUs separate from an already-initialized retriever.
             tp = int(llm_kwargs.get("tensor_parallel_size", 1))
-            target_cvd = _cuda_visible_devices_for_vllm(device)
             old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+            target_cvd = _cuda_visible_devices_for_vllm(device, current_visible_devices=old_cvd)
             if target_cvd:
                 target_count = len([part for part in target_cvd.split(",") if part])
                 if target_count < tp:

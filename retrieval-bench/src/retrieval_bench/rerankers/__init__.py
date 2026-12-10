@@ -45,6 +45,8 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Optional, Tuple
 
+from retrieval_bench.utils.redaction import redact_sensitive_data
+
 VALID_RERANKERS = {
     "qwen3-reranker-0.6b",
     "qwen3-reranker-4b",
@@ -292,7 +294,7 @@ def init_reranker(
         init_info["sub_query_max_length"] = sub_query_max_length
         init_info["reasoning_max_length"] = reasoning_max_length
     if qwen_vllm_kwargs:
-        init_info["vllm_kwargs"] = dict(qwen_vllm_kwargs)
+        init_info["vllm_kwargs"] = redact_sensitive_data(dict(qwen_vllm_kwargs))
     return reranker, model_id, init_info
 
 

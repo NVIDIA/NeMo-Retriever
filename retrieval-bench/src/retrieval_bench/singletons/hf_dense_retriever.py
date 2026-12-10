@@ -763,7 +763,7 @@ class _HfDenseState:
         for c_idx in range(num_chunks):
             shard_path = self._shard_path(corpus_name, corpus_ids_hash10=corpus_ids_hash10, chunk_index=c_idx)
             if not shard_path.exists():
-                break
+                continue
             try:
                 t = torch.load(shard_path, map_location="cpu")
                 d_start, d_end = _chunk_doc_range(c_idx)
@@ -1176,18 +1176,22 @@ class _HfDenseState:
             out_scores.append(float(score) * scale)
         return out_indices, out_scores
 
+    def _scoring_device(self) -> str:
+        """Return a single valid PyTorch device for corpus preload and exact scoring."""
+        return str(self.device)
+
     def embed_query(self, query_text: str, *, task_description_override: Optional[str] = None) -> torch.Tensor:
         # None keeps the legacy instruct wrapper; an explicit empty string means raw query.
         if isinstance(self.query_prefix, str):
-            q = str(self.query_prefix) + str(query_text)
+            formatted_query = str(self.query_prefix) + str(query_text)
         else:
             task_description = (
                 self.task_description if task_description_override is None else str(task_description_override)
             )
-            q = _wrap_instruct(task_description, str(query_text))
+            formatted_query = _wrap_instruct(task_description, str(query_text))
 
         with torch.no_grad():
-            batch = self._tokenize([q])
+            batch = self._tokenize([formatted_query])
             pooling_mask = batch["attention_mask"]
             if self.use_sdpa_mask:
                 batch = {**batch, "attention_mask": self._sdpa_attention_mask(pooling_mask)}
@@ -1206,14 +1210,14 @@ class _HfDenseState:
             raise RuntimeError("No corpus embeddings available.")
 
         num_docs = (emb_gpu if emb_gpu is not None else emb_cpu).shape[0]
-        device = str(self.device)
+        device = self._scoring_device()
         scores = torch.empty((num_docs,), dtype=torch.float32, device=device)
 
         chunk = max(1, int(self.max_scoring_batch_size))
         scale = float(self.score_scale)
 
         with torch.no_grad():
-            q_col = query_embedding.unsqueeze(1)  # [dim, 1]
+            q_col = query_embedding.to(device).unsqueeze(1)  # [dim, 1]
 
             for c_start in range(0, num_docs, chunk):
                 c_end = min(c_start + chunk, num_docs)
@@ -1442,7 +1446,9 @@ class HfDenseSingletonRetriever:
             ):
                 should_be_on_gpu = len(corpus_ids_list) <= self._state.max_scoring_batch_size
                 if should_be_on_gpu and self._state.corpus_embeddings_gpu is None:
-                    self._state.corpus_embeddings_gpu = self._state.corpus_embeddings_cpu.to(self._state.device)
+                    self._state.corpus_embeddings_gpu = self._state.corpus_embeddings_cpu.to(
+                        self._state._scoring_device()
+                    )
                 if (not should_be_on_gpu) and self._state.corpus_embeddings_gpu is not None:
                     self._state.corpus_embeddings_gpu = None
                 return
@@ -1471,7 +1477,7 @@ class HfDenseSingletonRetriever:
                 self._state.corpus_embeddings_cpu = emb_cpu
                 self._state.corpus_embeddings_gpu = None
                 if emb_cpu.shape[0] <= self._state.max_scoring_batch_size:
-                    self._state.corpus_embeddings_gpu = emb_cpu.to(self._state.device)
+                    self._state.corpus_embeddings_gpu = emb_cpu.to(self._state._scoring_device())
 
     def retrieve(
         self,

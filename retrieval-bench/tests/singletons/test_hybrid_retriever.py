@@ -49,3 +49,53 @@ def test_hybrid_legacy_arm_fallback_rejects_effective_exclusions():
         )
 
     assert arm.calls == 0
+
+
+def test_hybrid_unload_logs_warning_and_unloads_remaining_arm(caplog):
+    import logging
+
+    from retrieval_bench.singletons.hybrid_retriever import HybridSingletonRetriever
+
+    class _FailingArm:
+        def unload(self) -> None:
+            raise RuntimeError("boom")
+
+    class _RecordingArm:
+        def __init__(self) -> None:
+            self.unloaded = False
+
+        def unload(self) -> None:
+            self.unloaded = True
+
+    rec = _RecordingArm()
+    hybrid = HybridSingletonRetriever()
+    hybrid.init(
+        dataset_name="bright/biology",
+        corpus_ids=[],
+        corpus=[],
+        bm25_arm=_FailingArm(),
+        dense_arm=rec,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        hybrid.unload()
+
+    assert rec.unloaded is True
+    assert "Failed to unload hybrid retriever arm" in caplog.text
+
+
+def test_iter_with_progress_surfaces_unexpected_tqdm_errors(monkeypatch):
+    import sys
+    import types
+
+    from retrieval_bench.singletons._shared import iter_with_progress
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("unexpected tqdm bug")
+
+    fake_tqdm_auto = types.ModuleType("tqdm.auto")
+    fake_tqdm_auto.tqdm = _boom  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tqdm.auto", fake_tqdm_auto)
+
+    with pytest.raises(RuntimeError, match="unexpected tqdm bug"):
+        iter_with_progress([1, 2, 3])

@@ -352,3 +352,48 @@ def test_changing_checkpoint_every_n_batches_invalidates_shards(tmp_path, monkey
     )
     assert emb.shape[0] == 12
     assert second_calls["n"] == 3  # all 3 batches re-embedded
+
+
+def test_resume_preserves_completed_chunks_after_missing_gap(tmp_path, monkeypatch):
+    """In multi-rank runs later chunks can finish before earlier chunks; resume must skip them."""
+    corpus_ids = [f"d{i}" for i in range(12)]
+    texts = [f"text-{i}" for i in range(12)]
+
+    # First, peer rank 1 (of 2) finishes chunk 1 while chunk 0 has not been written yet.
+    rank1 = _make_state(cache_dir=tmp_path)
+    rank1.embedding_rank = 1
+    rank1.embedding_world_size = 2
+    monkeypatch.setattr(rank1, "_embed_one_batch", _fake_batch_embed)
+    with pytest.raises(SystemExit) as exc:
+        rank1._load_or_build_corpus_embeddings(
+            dataset_name="bright/biology",
+            corpus_ids=corpus_ids,
+            corpus_markdown=texts,
+        )
+    assert exc.value.code == 0
+
+    chash = mod._hash_corpus_ids10(corpus_ids)
+    shards_dir = rank1._shards_dir("bright/biology", corpus_ids_hash10=chash)
+    assert not (shards_dir / "c00000000.pt").exists()
+    assert (shards_dir / "c00000001.pt").exists()
+    chunk1_emb = torch.load(shards_dir / "c00000001.pt", map_location="cpu")
+
+    # Now resume on rank 0 / single rank: chunk 1 must be preserved and NOT re-embedded.
+    state = _make_state(cache_dir=tmp_path)
+    embedded_batches = []
+
+    def tracking_embed(chunk: Sequence[str]) -> torch.Tensor:
+        embedded_batches.append(list(chunk))
+        return _fake_batch_embed(chunk)
+
+    monkeypatch.setattr(state, "_embed_one_batch", tracking_embed)
+    emb = state._load_or_build_corpus_embeddings(
+        dataset_name="bright/biology",
+        corpus_ids=corpus_ids,
+        corpus_markdown=texts,
+    )
+
+    assert emb.shape[0] == 12
+    # Only chunk 0's two batches (0..3, 4..7) should be embedded; chunk 1 (8..11) was preserved.
+    assert embedded_batches == [texts[0:4], texts[4:8]]
+    assert torch.equal(emb[8:12], chunk1_emb)

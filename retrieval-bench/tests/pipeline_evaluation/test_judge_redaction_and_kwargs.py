@@ -91,3 +91,59 @@ def test_build_litellm_call_kwargs_raises_value_error_when_credentials_missing(
             temperature=0.1,
             request_kwargs={"base_url": "http://example.invalid/v1"},
         )
+
+
+def test_redact_sensitive_data_covers_hf_token_and_init_info() -> None:
+    from retrieval_bench.pipeline_evaluation.tracing import build_trace_output_config_base
+    from retrieval_bench.pipelines.backends import _local_adapter_init_info
+
+    redacted = _redact_sensitive_data({"hf_token": "hf_secret_123", "nested": {"HF_TOKEN": "hf_upper"}})
+    assert redacted == {"hf_token": "<redacted>", "nested": {"HF_TOKEN": "<redacted>"}}
+
+    adapter_info = _local_adapter_init_info("vllm", {"dtype": "bfloat16", "hf_token": "hf_secret_456"})
+    assert adapter_info["vllm_kwargs"]["dtype"] == "bfloat16"
+    assert adapter_info["vllm_kwargs"]["hf_token"] == "<redacted>"
+
+    class _FakePipeline:
+        model_id = "m"
+        backend = "ministral-embed"
+        top_k = 10
+        _init_info = {"vllm_kwargs": {"hf_token": "hf_raw"}}
+        _reranker_init_info = {"vllm_kwargs": {"hf_token": "hf_rerank_raw"}}
+
+    trace_cfg = build_trace_output_config_base(
+        pipeline=_FakePipeline(),
+        dataset="bright/pony",
+        dataset_dir="bright_pony",
+        split="test",
+        language="english",
+    )
+    assert trace_cfg["pipeline"]["init_info"]["vllm_kwargs"]["hf_token"] == "<redacted>"
+    assert trace_cfg["reranker"]["init_info"]["vllm_kwargs"]["hf_token"] == "<redacted>"
+
+
+def test_process_score_requires_unambiguous_valid_rating() -> None:
+    assert llm_judge._process_score("0") == 0.0
+    assert llm_judge._process_score("2") == 0.5
+    assert llm_judge._process_score("4") == 1.0
+    assert llm_judge._process_score("Rating: 4.") == 1.0
+    assert llm_judge._process_score("**2**\n") == 0.5
+
+    for ambiguous in ("4 out of 10", "2/4", "Rating: 4 (based on 2 facts)", "1", "3", "10", "-2", "2.5", "", None):
+        assert llm_judge._process_score(ambiguous) is None
+
+
+def test_build_judge_config_includes_env_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JUDGE_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://server-a.invalid/v1")
+    cfg_a = llm_judge.build_judge_config(judge_model="m")
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://server-b.invalid/v1")
+    cfg_b = llm_judge.build_judge_config(judge_model="m")
+
+    monkeypatch.setenv("JUDGE_BASE_URL", "http://server-c.invalid/v1")
+    cfg_c = llm_judge.build_judge_config(judge_model="m")
+
+    assert cfg_a["request_kwargs_fingerprint"] != cfg_b["request_kwargs_fingerprint"]
+    assert cfg_b["request_kwargs_fingerprint"] != cfg_c["request_kwargs_fingerprint"]
+    assert "server-c.invalid" not in str(cfg_c)

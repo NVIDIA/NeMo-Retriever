@@ -16,30 +16,35 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Sequence
 
+from retrieval_bench.singletons._shared import (
+    resolve_cuda_visible_devices_for_vllm as _cuda_visible_devices_for_vllm,
+)
 from retrieval_bench.singletons.hf_dense_retriever import (
     HfDenseSingletonRetriever,
     _apply_tanh_int8_quantization,
     _HfDenseState,
     torch,
 )
+from retrieval_bench.utils.redaction import SENSITIVE_OUTPUT_KEYS
 
 logger = logging.getLogger(__name__)
 
 
-def _cuda_visible_devices_for_vllm(device: str) -> Optional[str]:
-    if not isinstance(device, str) or not device.startswith("cuda:"):
-        return None
-    suffix = device.split(":", 1)[1].strip()
+def _single_pytorch_device(device: str) -> str:
+    """Extract a single valid PyTorch device from a vLLM device spec (e.g. 'cuda:0,1' -> 'cuda:0')."""
+    raw = str(device or "cuda").strip()
+    if not raw.startswith("cuda:"):
+        return raw
+    suffix = raw.split(":", 1)[1].strip()
     if not suffix:
-        return None
-    devices: List[str] = []
+        return "cuda"
     for raw_part in suffix.replace("+", ",").split(","):
         part = raw_part.strip()
         if part.startswith("cuda:"):
             part = part.split(":", 1)[1].strip()
         if part:
-            devices.append(part)
-    return ",".join(devices) if devices else None
+            return f"cuda:{part}"
+    return "cuda"
 
 
 def _vllm_pooling_type(pooling: str) -> str:
@@ -71,8 +76,11 @@ def _canonicalize_vllm_kwargs(value: Any) -> Any:
 def _vllm_kwargs_fingerprint(vllm_kwargs: Optional[Dict[str, Any]]) -> str:
     if not vllm_kwargs:
         return ""
+    sanitized = {k: v for k, v in vllm_kwargs.items() if str(k).lower() not in SENSITIVE_OUTPUT_KEYS}
+    if not sanitized:
+        return ""
     payload = json.dumps(
-        _canonicalize_vllm_kwargs(vllm_kwargs),
+        _canonicalize_vllm_kwargs(sanitized),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -86,6 +94,9 @@ class _VllmDenseState(_HfDenseState):
         kwargs["backend_adapter"] = "vllm"
         kwargs["adapter_config_fingerprint"] = _vllm_kwargs_fingerprint(self.vllm_kwargs)
         super().__init__(**kwargs)
+
+    def _scoring_device(self) -> str:
+        return _single_pytorch_device(self.device)
 
     def _load_model_and_tokenizer(self):
         if not torch.cuda.is_available():
@@ -115,8 +126,8 @@ class _VllmDenseState(_HfDenseState):
         llm_kwargs.setdefault("max_num_seqs", max(1, int(self.corpus_batch_size)))
         llm_kwargs.update(self.vllm_kwargs)
 
-        target_cvd = _cuda_visible_devices_for_vllm(self.device)
         old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        target_cvd = _cuda_visible_devices_for_vllm(self.device, current_visible_devices=old_cvd)
         tp = int(llm_kwargs.get("tensor_parallel_size", 1))
 
         if target_cvd:
@@ -206,15 +217,18 @@ class _VllmDenseState(_HfDenseState):
     def embed_query(self, query_text: str, *, task_description_override: Optional[str] = None) -> torch.Tensor:
         # None keeps the legacy instruct wrapper; an explicit empty string means raw query.
         if isinstance(self.query_prefix, str):
-            q = str(self.query_prefix) + str(query_text)
+            formatted_query = str(self.query_prefix) + str(query_text)
         else:
             from retrieval_bench.singletons.hf_dense_retriever import _wrap_instruct
 
             task_description = (
                 self.task_description if task_description_override is None else str(task_description_override)
             )
-            q = _wrap_instruct(task_description, str(query_text))
-        return self._embed_prompts([q])[0].to(self.device)
+            formatted_query = _wrap_instruct(task_description, str(query_text))
+        embedding = self._embed_prompts([formatted_query])[0]
+        if getattr(self, "ann_backend", "none") == "faiss":
+            return embedding
+        return embedding.to(self._scoring_device())
 
 
 class VllmDenseSingletonRetriever(HfDenseSingletonRetriever):

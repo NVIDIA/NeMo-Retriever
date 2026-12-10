@@ -181,3 +181,13 @@ class TestInstructionValidation:
         assert arg_name in msg
         assert "positive integer" in msg
         assert fake_singleton.init_calls == []
+
+
+def test_init_reranker_redacts_hf_token_from_init_info_only(fake_singleton: _RecordingRerankerSingleton) -> None:
+    _, _, info = init_reranker(
+        "qwen3-reranker-4b",
+        overrides={"hf_token": "hf_secret_token", "enforce_eager": True},
+    )
+    assert fake_singleton.init_calls[0]["hf_token"] == "hf_secret_token"
+    assert info["vllm_kwargs"]["hf_token"] == "<redacted>"
+    assert info["vllm_kwargs"]["enforce_eager"] is True

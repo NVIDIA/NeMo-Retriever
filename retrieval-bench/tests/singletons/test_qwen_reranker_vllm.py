@@ -455,3 +455,52 @@ def test_qwen_singleton_refuses_unload_with_active_calls():
     reranker._active_calls = 0
     reranker.unload()
     assert fake_llm.shutdown_called
+
+
+def test_qwen_reranker_maps_explicit_device_through_existing_cuda_visible_devices(monkeypatch):
+    observed_cvd = []
+
+    class FakeTokenizer:
+        def __call__(self, text: str, *, add_special_tokens: bool):  # noqa: ARG002
+            return SimpleNamespace(input_ids=[1 if text == "yes" else 2])
+
+        def encode(self, text: str, add_special_tokens: bool = False):  # noqa: ARG002
+            return list(range(len(text.split())))
+
+    class FakeEngine:
+        def get_tokenizer(self):
+            return FakeTokenizer()
+
+        def shutdown(self):
+            pass
+
+    class FakeAsyncEngineArgs:
+        def __init__(self, **kwargs):  # noqa: ARG002
+            import os
+
+            observed_cvd.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+
+    class FakeAsyncLLMEngine:
+        @classmethod
+        def from_engine_args(cls, engine_args):  # noqa: ARG003
+            return FakeEngine()
+
+    vllm = ModuleType("vllm")
+    vllm.AsyncEngineArgs = FakeAsyncEngineArgs
+    vllm.AsyncLLMEngine = FakeAsyncLLMEngine
+    vllm.SamplingParams = lambda **kwargs: kwargs
+    vllm_inputs = ModuleType("vllm.inputs")
+    vllm_inputs.TokensPrompt = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.inputs", vllm_inputs)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+
+    reranker = QwenRerankerVLLMSingleton()
+    reranker.init(model_id="model", device="cuda:1")
+    try:
+        import os
+
+        assert observed_cvd == ["3"]
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "2,3"
+    finally:
+        reranker.unload()

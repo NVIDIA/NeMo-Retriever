@@ -36,8 +36,15 @@ from retrieval_bench.pipeline_evaluation import (
 )
 from retrieval_bench.pipeline_evaluation.llm_judge import resolve_judge_model
 from retrieval_bench.pipeline_evaluation.tracing import dataset_trace_dir, default_trace_run_name
-from retrieval_bench.pipelines.backends import VALID_BACKEND_ADAPTERS, VALID_BACKENDS, validate_backend_adapter
+from retrieval_bench.pipelines.backends import (
+    VALID_BACKEND_ADAPTERS,
+    VALID_BACKENDS,
+    backend_requires_cuda,
+    resolve_local_rank_cuda_device,
+    validate_backend_adapter,
+)
 from retrieval_bench.rerankers import VALID_RERANKERS
+from retrieval_bench.utils.redaction import redact_sensitive_data as _redact_sensitive_data
 
 logger = logging.getLogger(__name__)
 
@@ -86,21 +93,6 @@ _METRICS = [
     "map_cut_100",
     "recip_rank",
 ]
-
-
-_SENSITIVE_OUTPUT_KEYS = frozenset({"api_key", "headers", "extra_headers", "authorization"})
-
-
-def _redact_sensitive_data(value: Any) -> Any:
-    """Recursively redact sensitive keys from dicts/lists before persisting to JSON."""
-    if isinstance(value, dict):
-        return {
-            k: ("<redacted>" if str(k).lower() in _SENSITIVE_OUTPUT_KEYS else _redact_sensitive_data(v))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_sensitive_data(item) for item in value]
-    return value
 
 
 def _set_qwen_reranker_seed_from_evaluation(
@@ -370,7 +362,8 @@ def _run_evaluation(
     }
     if evaluate_answers:
         output_data["answer_judge_model"] = answer_judge_model_eff
-        output_data["answer_judge_kwargs"] = _redact_sensitive_data(answer_judge_kwargs)
+        output_data["answer_judge_kwargs"] = answer_judge_kwargs
+    output_data = _redact_sensitive_data(output_data)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w") as f:
         json.dump(output_data, f, indent=2)
@@ -1384,19 +1377,34 @@ def cache_corpus(
         print(f"\nError configuring backend adapter: {e}\n")
         raise typer.Exit(code=1)
 
+    effective_retriever_device = retriever_device
+    if backend_requires_cuda(backend, overrides):
+        try:
+            effective_world_size = int(overrides.get("embedding_world_size", os.environ.get("WORLD_SIZE", 1)))
+        except (TypeError, ValueError):
+            effective_world_size = 1
+        try:
+            effective_retriever_device = resolve_local_rank_cuda_device(
+                retriever_device,
+                embedding_world_size=effective_world_size,
+            )
+        except ValueError as e:
+            print(f"\nError resolving retriever device: {e}\n")
+            raise typer.Exit(code=1)
+
     from retrieval_bench.pipelines.dense import DenseRetrievalPipeline
 
     pipeline = DenseRetrievalPipeline(
         backend=backend,
         top_k=100,
-        retriever_device=retriever_device,
+        retriever_device=effective_retriever_device,
         **overrides,
     )
 
     pipeline_args_for_output: Dict[str, Any] = {
         "backend": backend,
         "backend_adapter": backend_adapter_for_output,
-        "retriever_device": retriever_device,
+        "retriever_device": effective_retriever_device,
         "ann_backend": ann_backend_for_output,
         **overrides,
     }

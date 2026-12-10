@@ -17,6 +17,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+from retrieval_bench.utils.redaction import redact_sensitive_data
+
 logger = logging.getLogger(__name__)
 
 TRACE_SCHEMA_VERSION = 2
@@ -180,40 +182,42 @@ def build_trace_output_config_base(
     )
 
     return _canonicalize(
-        {
-            "trace_schema_version": TRACE_SCHEMA_VERSION,
-            "dataset": {
-                "name": dataset,
-                "dataset_dir": dataset_dir,
-                "split": split,
-                "language": language,
-            },
-            "pipeline": {
-                "kind": pipeline_kind(pipeline),
-                "class": pipeline.__class__.__name__,
-                "model_id": getattr(pipeline, "model_id", None),
-                "backend": getattr(pipeline, "backend", None),
-                "retriever_candidate_top_k": retriever_candidate_top_k,
-                "agent_target_top_k": agent_target_top_k,
-                "init_info": init_info,
-            },
-            "reranker": {
-                "backend": getattr(pipeline, "reranker_backend", None),
-                "model_id": getattr(pipeline, "reranker_model_id", None),
-                "depth": getattr(pipeline, "rerank_depth", None),
-                "init_info": reranker_info,
-            },
-            "agent": {
-                "llm_model": getattr(pipeline, "llm_model", None),
-                "num_concurrent": getattr(pipeline, "num_concurrent", None),
-                "config": agent_config,
-                "llm_config": llm_config,
-                "passage_max_tokens": getattr(pipeline, "_max_passage_tokens", None),
-                "keyword_search_enabled": keyword_search_enabled,
-                "keyword_search_model_id": getattr(pipeline, "keyword_search_model_id", None),
-                "keyword_search_init_info": keyword_info,
-            },
-        }
+        redact_sensitive_data(
+            {
+                "trace_schema_version": TRACE_SCHEMA_VERSION,
+                "dataset": {
+                    "name": dataset,
+                    "dataset_dir": dataset_dir,
+                    "split": split,
+                    "language": language,
+                },
+                "pipeline": {
+                    "kind": pipeline_kind(pipeline),
+                    "class": pipeline.__class__.__name__,
+                    "model_id": getattr(pipeline, "model_id", None),
+                    "backend": getattr(pipeline, "backend", None),
+                    "retriever_candidate_top_k": retriever_candidate_top_k,
+                    "agent_target_top_k": agent_target_top_k,
+                    "init_info": init_info,
+                },
+                "reranker": {
+                    "backend": getattr(pipeline, "reranker_backend", None),
+                    "model_id": getattr(pipeline, "reranker_model_id", None),
+                    "depth": getattr(pipeline, "rerank_depth", None),
+                    "init_info": reranker_info,
+                },
+                "agent": {
+                    "llm_model": getattr(pipeline, "llm_model", None),
+                    "num_concurrent": getattr(pipeline, "num_concurrent", None),
+                    "config": agent_config,
+                    "llm_config": llm_config,
+                    "passage_max_tokens": getattr(pipeline, "_max_passage_tokens", None),
+                    "keyword_search_enabled": keyword_search_enabled,
+                    "keyword_search_model_id": getattr(pipeline, "keyword_search_model_id", None),
+                    "keyword_search_init_info": keyword_info,
+                },
+            }
+        )
     )
 
 

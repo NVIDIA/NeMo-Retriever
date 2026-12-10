@@ -76,9 +76,12 @@ crashing if a provider ever adds one (e.g. a future ``kv_hit_rate``).
 from __future__ import annotations
 
 import contextvars
+import logging
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 _MISSING = object()
 """Sentinel distinguishing 'key not yet seen' from 'key seen as None'."""
@@ -328,8 +331,8 @@ def coerce_usage_to_dict(usage: Any) -> Optional[Dict[str, Any]]:
             out = md()
             if isinstance(out, dict):
                 return out
-        except Exception:
-            pass
+        except (TypeError, AttributeError, ValueError):
+            logger.debug("usage.model_dump() failed; falling back to next coercion strategy", exc_info=True)
     # pydantic v1 / namedtuple-ish
     d = getattr(usage, "dict", None)
     if callable(d):
@@ -337,8 +340,8 @@ def coerce_usage_to_dict(usage: Any) -> Optional[Dict[str, Any]]:
             out = d()
             if isinstance(out, dict):
                 return out
-        except Exception:
-            pass
+        except (TypeError, AttributeError, ValueError):
+            logger.debug("usage.dict() failed; falling back to __dict__", exc_info=True)
     # SimpleNamespace / plain object
     raw = getattr(usage, "__dict__", None)
     if isinstance(raw, dict):

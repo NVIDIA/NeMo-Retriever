@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 from typing import Any, Dict, Optional, Tuple
 
 import litellm
@@ -103,12 +104,19 @@ def _prepare_judge_config(
     request_kwargs_keys = sorted(str(key) for key in request_kwargs.keys())
     model = resolve_judge_model(judge_model)
 
+    effective_base_url = (
+        request_kwargs.get("base_url") or os.environ.get("JUDGE_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+    )
+    fingerprint_payload = dict(request_kwargs)
+    if effective_base_url:
+        fingerprint_payload["base_url"] = str(effective_base_url)
+
     judge_config = {
         "judge_model": model,
         "max_retries": max_retries,
         "temperature": temperature,
         "request_kwargs_keys": request_kwargs_keys,
-        "request_kwargs_fingerprint": _json_fingerprint(request_kwargs),
+        "request_kwargs_fingerprint": _json_fingerprint(fingerprint_payload),
     }
     return judge_config, request_kwargs
 
@@ -122,12 +130,16 @@ def build_judge_config(
     return judge_config
 
 
+_SCORE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_VALID_RATINGS = {"0": 0.0, "2": 0.5, "4": 1.0}
+
+
 def _process_score(response: Any) -> Optional[float]:
     text = "" if response is None else str(response)
-    for i in range(5):
-        if str(i) in text:
-            return i / 4
-    return None
+    numbers = _SCORE_NUMBER_RE.findall(text)
+    if len(numbers) != 1:
+        return None
+    return _VALID_RATINGS.get(numbers[0])
 
 
 def _average_scores(score0: Optional[float], score1: Optional[float]) -> float:

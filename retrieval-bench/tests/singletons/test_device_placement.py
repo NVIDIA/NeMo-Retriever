@@ -90,3 +90,24 @@ def test_vl_dense_load_model_moves_to_configured_cuda_device(monkeypatch):
     assert model.to_calls == ["cuda:1"]
     assert state.device == "cuda:1"
     assert model.eval_called
+
+
+def test_resolve_local_rank_cuda_device_for_sharded_workers(monkeypatch):
+    from retrieval_bench.pipelines.backends import resolve_local_rank_cuda_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setenv("LOCAL_RANK", "2")
+
+    # Multi-rank worker using default "cuda" resolves to its local GPU.
+    assert resolve_local_rank_cuda_device("cuda", embedding_world_size=4) == "cuda:2"
+    # Explicit overrides are preserved unchanged.
+    assert resolve_local_rank_cuda_device("cuda:1", embedding_world_size=4) == "cuda:1"
+    assert resolve_local_rank_cuda_device("cpu", embedding_world_size=4) == "cpu"
+    # Single-rank runs keep unqualified "cuda".
+    assert resolve_local_rank_cuda_device("cuda", embedding_world_size=1) == "cuda"
+
+    # Out-of-range LOCAL_RANK is rejected loudly.
+    monkeypatch.setenv("LOCAL_RANK", "4")
+    with pytest.raises(ValueError, match="out of range"):
+        resolve_local_rank_cuda_device("cuda", embedding_world_size=8)

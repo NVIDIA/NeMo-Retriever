@@ -20,6 +20,7 @@ from retrieval_bench.nemo_agentic.context import (
     parse_retriever_context_mode,
     validate_retriever_context_config,
 )
+from retrieval_bench.utils.redaction import redact_sensitive_data
 
 
 def _coerce_context_config(value: Any) -> Optional[RetrieverContextConfig]:
@@ -75,6 +76,39 @@ def _embedding_rank_world_from_cfg(cfg: Dict[str, Any]) -> Tuple[int, int]:
     return rank, world
 
 
+def resolve_local_rank_cuda_device(device: str, *, embedding_world_size: int = 1) -> str:
+    """Resolve unqualified ``"cuda"`` to ``"cuda:<LOCAL_RANK>"`` for multi-rank workers.
+
+    Explicit device overrides (e.g. ``"cuda:0"``, ``"cuda:1"``, ``"cuda:0,1"``, ``"cpu"``)
+    are preserved unchanged. When ``LOCAL_RANK`` is set in a multi-rank run and CUDA is
+    available, validates that the resolved ordinal is within the visible CUDA devices.
+    """
+    device_str = str(device)
+    if device_str.strip().lower() != "cuda":
+        return device_str
+    if int(embedding_world_size) <= 1:
+        return device_str
+    local_rank_raw = os.environ.get("LOCAL_RANK")
+    if local_rank_raw is None or not str(local_rank_raw).strip():
+        return device_str
+    try:
+        local_rank = int(local_rank_raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid LOCAL_RANK={local_rank_raw!r}: expected a non-negative integer.") from exc
+    if local_rank < 0:
+        raise ValueError(f"Invalid LOCAL_RANK={local_rank!r}: expected a non-negative integer.")
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            visible_count = int(torch.cuda.device_count())
+            if visible_count > 0 and local_rank >= visible_count:
+                raise ValueError(f"LOCAL_RANK={local_rank} is out of range for {visible_count} visible CUDA device(s).")
+    except ImportError:
+        pass
+    return f"cuda:{local_rank}"
+
+
 _ANN_BACKEND_NONE = "none"
 _ANN_BACKEND_FAISS = "faiss"
 _SUPPORTED_ANN_BACKENDS = {_ANN_BACKEND_NONE, _ANN_BACKEND_FAISS}
@@ -115,7 +149,7 @@ def _local_adapter_init_info(backend_adapter: str, vllm_kwargs: Dict[str, Any]) 
         return {}
     info: Dict[str, Any] = {"backend_adapter": backend_adapter}
     if backend_adapter == "vllm":
-        info["vllm_kwargs"] = dict(vllm_kwargs)
+        info["vllm_kwargs"] = redact_sensitive_data(dict(vllm_kwargs))
     return info
 
 
@@ -945,6 +979,7 @@ def init_backend(
         checkpoint_every_n_batches = int(cfg.pop("checkpoint_every_n_batches", 32))
         ann_cfg = _pop_ann_cfg(cfg)
         embedding_rank, embedding_world_size = _embedding_rank_world_from_cfg(cfg)
+        effective_device = resolve_local_rank_cuda_device(device, embedding_world_size=embedding_world_size)
         vllm_kwargs = _pop_vllm_kwargs(cfg, backend_adapter=backend_adapter)
 
         if cfg:
@@ -955,7 +990,7 @@ def init_backend(
             corpus_ids=corpus_ids,
             corpus=corpus,
             model_id=model_id,
-            device=device,
+            device=effective_device,
             top_k=top_k,
             max_length=max_length,
             pooling=pooling,
@@ -1004,6 +1039,7 @@ def init_backend(
         embedding_dim_raw = cfg.pop("embedding_dim", None)
         ann_cfg = _pop_ann_cfg(cfg)
         embedding_rank, embedding_world_size = _embedding_rank_world_from_cfg(cfg)
+        effective_device = resolve_local_rank_cuda_device(device, embedding_world_size=embedding_world_size)
         vllm_kwargs = _pop_vllm_kwargs(cfg, backend_adapter=backend_adapter)
         cache_namespace = str(cfg.pop("cache_namespace", "")).strip()
 
@@ -1045,7 +1081,7 @@ def init_backend(
             corpus_ids=corpus_ids,
             corpus=corpus,
             model_id=model_id,
-            device=device,
+            device=effective_device,
             top_k=top_k,
             max_length=max_length,
             pooling=pooling,
@@ -1109,6 +1145,7 @@ def init_backend(
         context_config_raw = cfg.pop("context_config", None)
         ann_cfg = _pop_ann_cfg(cfg)
         embedding_rank, embedding_world_size = _embedding_rank_world_from_cfg(cfg)
+        effective_device = resolve_local_rank_cuda_device(device, embedding_world_size=embedding_world_size)
         vllm_kwargs = _pop_vllm_kwargs(cfg, backend_adapter=backend_adapter)
 
         valid_quantizations = {"none", "tanh_int8"}
@@ -1154,7 +1191,7 @@ def init_backend(
             corpus_ids=corpus_ids,
             corpus=corpus,
             model_id=model_id,
-            device=device,
+            device=effective_device,
             top_k=top_k,
             max_length=max_length,
             pooling=pooling,

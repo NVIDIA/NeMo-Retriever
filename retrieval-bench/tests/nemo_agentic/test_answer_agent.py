@@ -152,3 +152,28 @@ def test_answer_agent_without_log_answer_call_yields_no_answer_artifact():
 
     assert "generation_agent_result" not in out
     assert set(out["rrf_scores"].keys()) == {"doc_a", "doc_b"}
+
+
+def test_answer_lean_prompt_uses_registered_primary_retrieval_tool():
+    from retrieval_bench.nemo_agentic.agent import Agent
+
+    log_answer = tool_helpers.LogAnswer()
+    bm25_agent = Agent(
+        config=AgentConfig(agent_mode="answer", system_prompt="05_answer_lean_v1.j2", end_tool="log_answer"),
+        llm=_MockLLM([]),
+        tool_map={"keyword_search": _MockRetrieveTool(), log_answer.name: log_answer},
+        session_id="test",
+    )
+    bm25_prompt = bm25_agent._system_msg["content"][0]["text"]
+    assert "`keyword_search`" in bm25_prompt
+    assert "`retrieve`" not in bm25_prompt
+
+    dense_agent = Agent(
+        config=AgentConfig(agent_mode="answer", system_prompt="05_answer_lean_v1.j2", end_tool="log_answer"),
+        llm=_MockLLM([]),
+        tool_map={"retrieve": _MockRetrieveTool(), log_answer.name: log_answer},
+        session_id="test",
+    )
+    dense_prompt = dense_agent._system_msg["content"][0]["text"]
+    assert "`retrieve`" in dense_prompt
+    assert "`keyword_search`" not in dense_prompt
