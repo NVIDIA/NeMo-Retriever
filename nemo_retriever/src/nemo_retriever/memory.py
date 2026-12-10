@@ -201,13 +201,10 @@ class MemoryStore:
             raise RuntimeError(f"collection {collection!r} is not deleted yet ({result.status}); drop it again")
 
     def close(self) -> None:
-        """Close the ingestor and release the model that embeds queries."""
-        try:
-            self._ingestor.close()
-        finally:
-            model = getattr(getattr(self._query_embedder, "_resolved_delegate", None), "_model", None)
-            if model is not None:
-                model.unload()
+        """Release the model that embeds queries."""
+        model = getattr(getattr(self._query_embedder, "_resolved_delegate", None), "_model", None)
+        if model is not None:
+            model.unload()
 
     def _exists(self, collection: str, document_id: str) -> bool:
         try:

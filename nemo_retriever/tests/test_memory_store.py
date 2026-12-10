@@ -37,7 +37,6 @@ class WordCountIngestor:
     def __init__(self) -> None:
         self._embed_params = type("Params", (), {"text_column": "text", "output_column": "embedding"})()
         self._run_mode = "inprocess"
-        self.closed = False
         self.failures: list[tuple[str, str]] = []
         self.row_error: dict | None = None
 
@@ -59,9 +58,6 @@ class WordCountIngestor:
             }
         )
         return (rows, self.failures) if return_failures else rows
-
-    def close(self) -> None:
-        self.closed = True
 
 
 def _embed_queries(frame: pd.DataFrame) -> pd.DataFrame:
@@ -273,7 +269,7 @@ def test_error_in_an_ingested_row_stores_nothing_when_the_ingestor_reports_no_fa
     assert [hit["text"] for hit in store.search("banana", collection="trial-1")] == ["apple"]
 
 
-def test_close_stops_the_ingestor(store) -> None:
+def test_close_releases_the_query_model(store) -> None:
     unloaded = []
     model = SimpleNamespace(unload=lambda: unloaded.append(True))
     store._query_embedder = SimpleNamespace(_resolved_delegate=SimpleNamespace(_model=model))
@@ -281,8 +277,6 @@ def test_close_stops_the_ingestor(store) -> None:
     store.close()
 
     assert unloaded == [True]
-
-    assert store._ingestor.closed
 
 
 @pytest.mark.parametrize("document_id", ["", "a/b", "my note", "_x", "x" * 129])

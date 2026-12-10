@@ -1035,13 +1035,13 @@ if __name__ == "__main__":
 | `documents(collection=...)` | Lists the documents in a collection. |
 | `drop(collection)` | Deletes a collection and its documents. Raises `RuntimeError` when the backend did not finish the deletion. |
 | `warm_up()` | Loads the query model, so that the first `search()` does not wait for it. It stores nothing, and raises if the model fails to embed a short query. |
-| `close()` | Closes the ingestor and releases the model that embeds queries. |
+| `close()` | Releases the model that embeds queries. |
 
 - `document_id` defaults to the SHA-256 of the content, so a second write of the same content keeps one document. A write with the ID of a stored document replaces that document.
 - `write()` and `ingest()` create the collection when it does not exist. `search()`, `delete()`, and `documents()` raise `VDBResourceNotFound` for a collection that does not exist. `drop()` does nothing.
 - Collection names and document IDs start with a letter or digit and contain up to 128 letters, digits, periods, underscores, and hyphens. Other values raise `ValueError` before anything is stored.
 - Writes from several threads run one at a time. Searches embed their queries one at a time.
-- A write or search after `close()` loads the models again. Do not call `close()` while a search is running.
+- A search after `close()` loads the query model again. Do not call `close()` while a search is running.
 - Pass `scope` to the constructor to separate the collections of different owners in one VDB.
 - Pass `ingestor` to change the extraction or embedding stages. Use `run_mode="inprocess"`, keep UTF-8 text and a text embedding, and configure it without `vdb_upload()`.
 - `MemoryStore` calls only the collection methods of the `VDB` interface, so it works with any backend that implements them.
