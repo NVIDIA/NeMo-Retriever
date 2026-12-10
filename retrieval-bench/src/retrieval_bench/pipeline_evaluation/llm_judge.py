@@ -375,9 +375,7 @@ def _assemble_answer_output(
     else:
         output["answer_acc"] = answer_acc
         output["status"] = "judged"
-        output["rationale"] = (
-            f"Combined two E2E accuracy judge ratings ({score_1['score']}, {score_2['score']})."
-        )
+        output["rationale"] = f"Combined two E2E accuracy judge ratings ({score_1['score']}, {score_2['score']})."
 
     output.update(
         {
