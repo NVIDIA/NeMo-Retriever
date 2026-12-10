@@ -173,7 +173,7 @@ def test_ray_streams_three_blocks_into_real_lancedb_and_preserves_contract(
         if entry_point == "fluent":
             ingestor = GraphIngestor(run_mode="batch").texts(["source"]).vdb_upload()
             monkeypatch.setattr("nemo_retriever.ingestor.graph_ingestor.build_graph", lambda **_kwargs: graph)
-            monkeypatch.setattr(ingestor, "_inline_text_dataset", lambda _data: dataset)
+            monkeypatch.setattr(ingestor, "_ray_input", lambda: dataset)
             result = ingestor.ingest(**options)
             assert ingestor.get_dataset() is result
         else:

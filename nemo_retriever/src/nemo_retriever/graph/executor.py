@@ -646,6 +646,11 @@ class RayDataExecutor(AbstractExecutor):
         self._auto_concurrency_nodes = auto_concurrency_nodes or set()
         self._resources_preflight_complete = False
 
+    @staticmethod
+    def plan_resources(ray: Any) -> ClusterResources:
+        """Cluster resources that size this executor's stages."""
+        return gather_cluster_resources(ray)
+
     def _has_remote_endpoint(self, node: Node) -> bool:
         """Return whether a node delegates inference to a remote endpoint."""
         if any("invoke_url" in key and bool(value) for key, value in node.operator_kwargs.items()):
@@ -677,6 +682,19 @@ class RayDataExecutor(AbstractExecutor):
             node.name,
         )
         return float(self._default_num_gpus)
+
+    def _node_batch_size(self, node: Node, overrides: Dict[str, Any]) -> int:
+        """Resolve the rows passed to one operator call for a graph node."""
+        if "batch_size" in overrides:
+            return overrides["batch_size"]
+        # vLLM-backed actors handle their own batching efficiently
+        # (continuous batching), so feed them more rows per call.
+        from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor, NemotronParseGPUActor
+        from nemo_retriever.operators.extract.caption.caption import CaptionGPUActor
+
+        if issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor)):
+            return NEMOTRON_PARSE_BATCH_SIZE
+        return self._default_batch_size
 
     def _preflight_resources(
         self,
@@ -970,9 +988,12 @@ class RayDataExecutor(AbstractExecutor):
         ray = ensure_local_ray_runtime(self._ray_address)
         import ray.data as rd
 
+        if isinstance(data, pd.DataFrame):
+            data = rd.from_items(data.to_dict("records"))
         if not isinstance(data, (rd.Dataset, str, list)):
             raise TypeError(
-                f"data must be a path/glob string, list of globs, or ray.data.Dataset, " f"got {type(data).__name__}"
+                "data must be a path/glob string, list of globs, pandas.DataFrame, or ray.data.Dataset, "
+                f"got {type(data).__name__}"
             )
 
         input_paths: Optional[List[str]] = None
@@ -1053,26 +1074,14 @@ class RayDataExecutor(AbstractExecutor):
         for node in nodes:
             overrides = dict(self._node_overrides.get(node.name, {}))
             target_num_rows_per_block = overrides.pop("target_num_rows_per_block", None)
-            explicit_batch_size = "batch_size" in overrides
-            batch_size = overrides.pop("batch_size", self._default_batch_size)
+            batch_size = self._node_batch_size(node, overrides)
+            overrides.pop("batch_size", None)
             batch_format = overrides.pop("batch_format", self._default_batch_format)
             num_cpus = overrides.pop("num_cpus", self._default_num_cpus)
             # Ray 2.49+ requires concurrency to be specified for callable classes.
             # Default to 1 when not explicitly set via node_overrides.
             if "concurrency" not in overrides:
                 overrides["concurrency"] = 1
-
-            # vLLM-backed actors handle their own batching efficiently
-            # (continuous batching), so feed them more rows per map_batches call.
-            from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor, NemotronParseGPUActor
-            from nemo_retriever.operators.extract.caption.caption import CaptionGPUActor
-
-            if (
-                not explicit_batch_size
-                and batch_size == self._default_batch_size
-                and issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor))
-            ):
-                batch_size = NEMOTRON_PARSE_BATCH_SIZE
 
             # Self-join operators (AudioVisualFuser, VideoFrameTextDedup) need
             # the entire dataset in one batch — see the repartition site below

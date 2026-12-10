@@ -797,12 +797,13 @@ Use the following public import paths:
 
 ### Public ingestion factory { #public-ingestion-factory }
 
-`create_ingestor()` returns a concrete ingestion client from `run_mode`. The supported values are `inprocess`, `batch`, and `service`.
+`create_ingestor()` returns a concrete ingestion client from `run_mode`. The supported values are `inprocess`, `batch`, `live`, and `service`.
 
 | `run_mode` | Runtime type | Execution |
 | --- | --- | --- |
 | `inprocess` | `GraphIngestor` | Local in-process graph. This is the default. |
 | `batch` | `GraphIngestor` | Ray Data graph. |
+| `live` | `GraphIngestor` | Ray actors that stay loaded between `ingest()` calls. |
 | `service` | `ServiceIngestor` | Remote Retriever service. |
 
 The function is annotated as returning the shared `Ingestor` interface. At runtime it returns `GraphIngestor` or `ServiceIngestor`. Use the generated class entries below for run-mode-specific methods.
@@ -814,6 +815,7 @@ from nemo_retriever import GraphIngestionError, create_ingestor
 
 graph = create_ingestor(run_mode="inprocess")
 batch = create_ingestor(run_mode="batch")
+live = create_ingestor(run_mode="live")
 service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 ```
 
@@ -824,9 +826,43 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 ### Graph ingest { #graph-ingestor }
 
-`create_ingestor(run_mode="inprocess")` and `create_ingestor(run_mode="batch")` return `GraphIngestor`. Import the class from `nemo_retriever.ingestor.graph_ingestor` when you need the type explicitly. Import `GraphIngestionError` from `nemo_retriever`.
+`create_ingestor(run_mode="inprocess")`, `create_ingestor(run_mode="batch")`, and `create_ingestor(run_mode="live")` return `GraphIngestor`. Import the class from `nemo_retriever.ingestor.graph_ingestor` when you need the type explicitly. Import `GraphIngestionError` from `nemo_retriever`.
 
 `GraphIngestor` methods include `extract_html()`, `extract_audio()`, `extract_video()`, `get_error_rows()`, and `get_dataset()`. `get_error_rows()` filters rows that contain stage error payloads from a pandas DataFrame or Ray Dataset. If you omit `dataset`, it uses the dataset retained from the last `ingest()` call. `get_dataset()` returns that retained dataset.
+
+#### Keep models loaded between ingest calls { #live-run-mode }
+
+`run_mode="live"` runs the same graph, resource plan, and tuning parameters as `run_mode="batch"`. The difference is the lifetime of the workers. Batch mode starts its Ray actors and loads its models for each `ingest()` call, and releases them when the call returns. Live mode starts them on the first `ingest()` call and reuses them for later calls on the same `GraphIngestor`.
+
+Use live mode when a process ingests repeatedly, such as a service that receives many small writes. Use batch mode for a single large ingestion job, or when the process must release GPU memory between calls.
+
+The following example ingests two sets of files on the same workers and then releases them.
+
+```python
+from nemo_retriever import create_ingestor
+
+ingestor = create_ingestor(run_mode="live").extract().embed().vdb_upload(vdb_kwargs={"overwrite": False})
+try:
+    ingestor.files(["/data/first/*.pdf"]).ingest()
+    ingestor.files(["/data/second/*.pdf"]).ingest()
+finally:
+    ingestor.close()
+```
+
+Live mode has the following behavior.
+
+- Workers hold their CPU, GPU, and model memory until you call `close()`.
+- GPU memory that a live process holds can grow over many calls, because PyTorch keeps freed GPU memory cached in each worker for reuse. The growth is largest in OCR workers. Call `close()` to release it.
+- Live mode reuses a stage only while its parameters and the tuning that you set are unchanged. If a later call changes them, live mode restarts that stage.
+- Live mode sizes each stage from the total CPUs and GPUs of the Ray cluster. A stage that live mode sizes automatically keeps the worker count and GPU share that it loaded with, even when a later call plans a different size. If you set a GPU share for any stage, live mode does not keep loaded sizes and restarts a stage whose planned size changes.
+- If a new stage does not fit beside the loaded stages, live mode stops the loaded stages that the call does not use and the stages whose size differs from the plan, and starts them at the planned size. If the stage still does not fit, the call raises `ValueError` before it starts any worker.
+- Live mode starts each stage at its full size and does not grow or shrink it during a call. A `(min, max)` concurrency tuple starts `max` workers.
+- Each `ingest()` call accepts one input type from `files()`, `texts()`, or `buffers()`. A call that mixes input types, or that uses `urls()`, raises `ValueError`. Use batch mode for those inputs.
+- Live mode does not support video graphs that deduplicate frame text or fuse audio with frames. Those calls raise `ValueError`.
+- Calls to `ingest()` on the same `GraphIngestor` run one at a time.
+- If a stage fails during a VDB upload, the rows that were already written remain in the VDB.
+- Result rows are returned in completion order, not input order.
+- The `retriever ingest` commands do not expose live mode.
 
 #### Choose whether to return result rows { #return-ingest-results }
 
@@ -836,7 +872,7 @@ You can pass the setting directly to `.ingest()` or through `params`.
 
 | Pipeline | Default result |
 | --- | --- |
-| Batch graph with a final streaming-capable VDB upload, `error_policy="raise"`, and `return_failures=False`. | A one-row summary DataFrame with `input_rows` and `submitted_records`. |
+| Batch or live graph with a final streaming-capable VDB upload, `error_policy="raise"`, and `return_failures=False`. | A one-row summary DataFrame with `input_rows` and `submitted_records`. |
 | Other graph configurations, including in-process and extraction-only pipelines. | Full result rows in a DataFrame. |
 | Service `.ingest()` and `.ingest_async()`. | Completion metadata and failures in `ServiceIngestResult`, with `.dataframe=None`. |
 
