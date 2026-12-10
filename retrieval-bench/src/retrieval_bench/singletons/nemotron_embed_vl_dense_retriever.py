@@ -25,8 +25,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import time
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -37,6 +37,8 @@ except ImportError as e:  # pragma: no cover
     raise ImportError("Required dependencies not installed for Nemotron-VL dense retriever. Install: torch") from e
 
 from retrieval_bench.singletons._shared import hash_corpus_ids10 as _hash_corpus_ids10
+from retrieval_bench.singletons._shared import iter_with_progress as _iter_with_progress
+from retrieval_bench.singletons._shared import normalize_cuda_device as _normalize_cuda_device
 from retrieval_bench.singletons._shared import slugify as _slugify
 
 
@@ -67,6 +69,7 @@ class _CacheMeta:
     use_thumbnail: bool
     num_docs: int
     corpus_ids_hash10: str
+    corpus_batch_size: int = 1
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -79,6 +82,7 @@ class _CacheMeta:
             "use_thumbnail": bool(self.use_thumbnail),
             "num_docs": int(self.num_docs),
             "corpus_ids_hash10": str(self.corpus_ids_hash10),
+            "corpus_batch_size": int(self.corpus_batch_size),
         }
 
 
@@ -125,6 +129,8 @@ class _NemotronVLDenseState:
     def _load_model(self):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available. Nemotron-VL dense retriever is GPU-only.")
+        device = _normalize_cuda_device(self.device, retriever_name="Nemotron-VL dense retriever")
+        self.device = device
 
         # Compatibility shim for torch/transformers version skew (used elsewhere in repo).
         from retrieval_bench.utils.torch_compat import patch_torch_is_autocast_enabled
@@ -163,7 +169,7 @@ class _NemotronVLDenseState:
                 'Install a compatible flash-attn: pip install "flash-attn>=2.6.3,<2.8" --no-build-isolation'
             ) from e
 
-        model.to("cuda")
+        model.to(device)
         model.eval()
         return model
 
@@ -212,19 +218,25 @@ class _NemotronVLDenseState:
             setattr(self.processor, "max_length", int(p_max_length))
 
     def _index_dir(self, dataset_name: str, *, corpus_ids_hash10: str) -> Path:
+        # Unified layout: <cache_dir>/<model_short>/<ds_slug>/<run_key>/.
+        # The hash key and the human-readable run_key bake in the same
+        # parameters (modality, lengths, tiling, batch size, etc.).
         ds_slug = _slugify(dataset_name)
         model_slug = _slugify(self.model_id.split("/")[-1])
         mod_slug = _slugify(self.doc_modality)
         key = (
             f"{dataset_name}::{self.model_id}::{mod_slug}::"
             f"dlen{self.doc_max_length}::qlen{self.query_max_length}::"
-            f"tiles{self.max_input_tiles}::thumb{int(self.use_thumbnail)}::{corpus_ids_hash10}"
+            f"tiles{self.max_input_tiles}::thumb{int(self.use_thumbnail)}::"
+            f"bs{int(self.corpus_batch_size)}::{corpus_ids_hash10}"
         )
         key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
-        return self.cache_dir / (
-            f"nemotron_vl_dense__{ds_slug}__{model_slug}__{mod_slug}__dlen{self.doc_max_length}__"
-            f"qlen{self.query_max_length}__tiles{self.max_input_tiles}__thumb{int(self.use_thumbnail)}__{key_hash}"
+        run_key = (
+            f"{mod_slug}__dlen{self.doc_max_length}__qlen{self.query_max_length}__"
+            f"tiles{self.max_input_tiles}__thumb{int(self.use_thumbnail)}__"
+            f"bs{int(self.corpus_batch_size)}__{key_hash}"
         )
+        return self.cache_dir / model_slug / ds_slug / run_key
 
     def _meta_path(self, dataset_name: str, *, corpus_ids_hash10: str) -> Path:
         return self._index_dir(dataset_name, corpus_ids_hash10=corpus_ids_hash10) / "meta.json"
@@ -240,6 +252,10 @@ class _NemotronVLDenseState:
             data = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return None
+            # corpus_batch_size is new; default to the current state for legacy
+            # meta.json that doesn't carry it (the rename script back-fills
+            # this field for already-cached embeddings).
+            cbs_raw = data.get("corpus_batch_size", self.corpus_batch_size)
             return _CacheMeta(
                 dataset_name=str(data.get("dataset_name", "")),
                 model_id=str(data.get("model_id", "")),
@@ -250,6 +266,7 @@ class _NemotronVLDenseState:
                 use_thumbnail=bool(data.get("use_thumbnail", False)),
                 num_docs=int(data.get("num_docs", -1)),
                 corpus_ids_hash10=str(data.get("corpus_ids_hash10", "")),
+                corpus_batch_size=int(cbs_raw),
             )
         except Exception:
             return None
@@ -274,6 +291,8 @@ class _NemotronVLDenseState:
                 return False
             if str(meta.corpus_ids_hash10) != str(corpus_ids_hash10):
                 return False
+            if int(meta.corpus_batch_size) != int(self.corpus_batch_size):
+                return False
             return True
         except Exception:
             return False
@@ -285,18 +304,32 @@ class _NemotronVLDenseState:
         tmp.write_text(json.dumps(meta.to_json(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, p)
 
-    def _embed_corpus_batched(self, corpus: Sequence[Dict[str, Any]]) -> torch.Tensor:
+    def _embed_corpus_batched(
+        self,
+        corpus: Sequence[Dict[str, Any]],
+        *,
+        dataset_name: Optional[str] = None,
+    ) -> torch.Tensor:
         bs = max(1, int(self.corpus_batch_size))
         out: List[torch.Tensor] = []
         modality = str(self.doc_modality).strip().lower()
         n_batches = (len(corpus) + bs - 1) // bs
         total_preprocess_s = 0.0
         total_forward_s = 0.0
+        model_short = self.model_id.split("/")[-1]
+        if dataset_name is not None and str(dataset_name).strip() != "":
+            progress_desc = f"Indexing corpus ({dataset_name} | {model_short})"
+        else:
+            progress_desc = f"Indexing corpus ({model_short})"
 
         self._set_processor_max_length_for_call(p_max_length=int(self.doc_max_length))
 
         with torch.no_grad():
-            for i in range(0, len(corpus), bs):
+            for i in _iter_with_progress(
+                range(0, len(corpus), bs),
+                total=n_batches,
+                desc=progress_desc,
+            ):
                 batch = corpus[i : i + bs]
 
                 t0 = time.time()
@@ -367,7 +400,7 @@ class _NemotronVLDenseState:
 
         emb_path.parent.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        emb = self._embed_corpus_batched(corpus)
+        emb = self._embed_corpus_batched(corpus, dataset_name=dataset_name)
         elapsed = time.time() - t0
         print(f"[cache] corpus embedding took {elapsed:.1f}s ({len(corpus)} docs)")
 
@@ -386,6 +419,7 @@ class _NemotronVLDenseState:
                 use_thumbnail=bool(self.use_thumbnail),
                 num_docs=int(len(corpus_ids_list)),
                 corpus_ids_hash10=str(corpus_ids_hash10),
+                corpus_batch_size=int(self.corpus_batch_size),
             ),
             dataset_name=dataset_name,
             corpus_ids_hash10=corpus_ids_hash10,
@@ -489,7 +523,7 @@ class NemotronEmbedVLDenseSingletonRetriever:
         query_max_length: int = 10240,
         corpus_batch_size: int = 32,
         max_scoring_batch_size: int = 4096,
-        cache_dir: str | Path = "cache/nemotron_vl_dense",
+        cache_dir: str | Path = "cache/embeddings",
         max_input_tiles: int = 6,
         use_thumbnail: bool = True,
     ) -> None:
@@ -497,11 +531,7 @@ class NemotronEmbedVLDenseSingletonRetriever:
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA is not available. Nemotron-VL dense retriever is GPU-only.")
 
-            device_eff = str(device or "auto").strip().lower()
-            if device_eff in ("auto",):
-                device_eff = "cuda"
-            if not device_eff.startswith("cuda"):
-                raise RuntimeError(f"Invalid device '{device}'. This retriever is GPU-only; use 'cuda'/'cuda:0'.")
+            device_eff = _normalize_cuda_device(device or "auto", retriever_name="Nemotron-VL dense retriever")
 
             modality_eff = str(doc_modality or "image_text").strip()
             if isinstance(doc_max_length, str) and doc_max_length.strip().lower() == "auto":

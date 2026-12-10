@@ -87,11 +87,11 @@ To reproduce our results on ViDoRe V3 Pipeline LB, follow the [installation inst
 
 ```bash
 export OPENAI_API_KEY="XXX"
-export OPENAI_BASE_URL=https://inference-api.nvidia.com
+export OPENAI_BASE_URL=https://api.example.com/v1
 retrieval-bench evaluate agentic-retrieval \
         --dataset-name vidore/vidore_v3_hr \
         --backend nemotron-colembed-vl-8b-v2 \
-        --llm-model openai/aws/anthropic/claude-opus-4-5 \
+        --llm-model anthropic/claude-opus-4-5 \
         --language english \
         --num-concurrent 1
 ```
@@ -108,12 +108,12 @@ Our pipeline also runs with the official ViDoRe v3 Pipeline evaluation framework
 
 ```bash
 export OPENAI_API_KEY="XXX"
-export OPENAI_BASE_URL=https://inference-api.nvidia.com
+export OPENAI_BASE_URL=https://api.example.com/v1
 vidore-benchmark pipeline evaluate      \
   --dataset-name vidore/vidore_v3_hr \
-  --module-path /lustre/fs11/portfolios/datascience/projects/datascience_nemo_retriever/users/gmoreira/repos/NeMo-Retriever/retrieval-bench/src/retrieval_bench/pipelines/agentic.py \
+  --module-path src/retrieval_bench/pipelines/agentic.py \
    --class-name AgenticRetrievalPipeline \
-   --pipeline-args '{"backend": "nemotron-colembed-vl-8b-v2", "llm_model": "openai/aws/anthropic/claude-opus-4-5", "num_concurrent": 1}' \
+   --pipeline-args '{"backend": "nemotron-colembed-vl-8b-v2", "llm_model": "anthropic/claude-opus-4-5", "num_concurrent": 1}' \
    --language english
 ```
 

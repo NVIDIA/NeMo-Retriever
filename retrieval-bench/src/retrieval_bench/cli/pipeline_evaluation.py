@@ -13,19 +13,48 @@ import importlib.util
 import json
 import logging
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Optional, Set, Tuple
+from typing import Annotated, Any, Iterable, Optional, Set, Tuple
 
 import typer
+from vidore_benchmark.utils.logging_utils import setup_logging
 
+from retrieval_bench.cli import query_selection as _query_selection
 from retrieval_bench.pipeline_evaluation import (
     BasePipeline,
     get_available_datasets,
 )
 from retrieval_bench.pipeline_evaluation.tracing import dataset_trace_dir
-from vidore_benchmark.utils.logging_utils import setup_logging
+from retrieval_bench.usage_utils import deep_merge_usage_breakdown, sum_usage_breakdown
 
 logger = logging.getLogger(__name__)
+
+_LLM_TRACE_MARKER_KEYS = frozenset(
+    {
+        "token_usage",
+        "llm_error",
+        "trajectory_steps",
+        "agent_steps",
+        "llm_turns",
+        "num_agent_steps",
+        "num_retrieval_and_keyword_search_calls",
+        "retrieval_calls",
+        "keyword_search_calls",
+        "num_retrieval_steps",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _LLMTraceSummary:
+    llm_error_count: int
+    usage_breakdown: Optional[dict[str, Any]]
+    avg_trajectory_steps: Optional[float]
+    num_traces: int
+    usage_complete: bool
+    usage_missing_count: int
+
 
 app = typer.Typer(
     help="""
@@ -45,194 +74,97 @@ def main(log_level: Annotated[str, typer.Option("--log", help="Logging level")] 
     logger.info("Logging level set to `%s`", log_level)
 
 
-def _parse_query_ids_selector(selector: str) -> Set[str]:
+_parse_query_ids_selector = _query_selection._parse_query_ids_selector
+_parse_index_selector = _query_selection._parse_index_selector
+_query_ids_are_numeric = _query_selection._query_ids_are_numeric
+_filter_queries_by_ids = _query_selection._filter_queries_by_ids
+_filter_queries_by_positions = _query_selection._filter_queries_by_positions
+
+
+def _extract_aggregated_metric_values(obj: Any, metric: str) -> dict[str, float]:
     """
-    Parse a comma-separated list of integer IDs and inclusive ranges.
-
-    Examples:
-      - "0-99,120,200-210" -> {"0","1",...,"99","120","200",...,"210"}
-      - "5" -> {"5"}
-    """
-    selector = (selector or "").strip()
-    if not selector:
-        raise ValueError("Empty --query-ids selector.")
-
-    ids: Set[str] = set()
-    tokens = [t.strip() for t in selector.split(",") if t.strip()]
-    if not tokens:
-        raise ValueError("Empty --query-ids selector.")
-
-    for tok in tokens:
-        if "-" in tok:
-            parts = [p.strip() for p in tok.split("-", 1)]
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise ValueError(f"Invalid range token '{tok}'. Expected format like '0-10'.")
-            try:
-                start = int(parts[0])
-                end = int(parts[1])
-            except ValueError:
-                raise ValueError(f"Invalid range token '{tok}'. Range bounds must be integers.")
-            if start < 0 or end < 0:
-                raise ValueError(f"Invalid range token '{tok}'. Query IDs must be >= 0.")
-            if start > end:
-                raise ValueError(f"Invalid range token '{tok}'. Range start must be <= end.")
-            for i in range(start, end + 1):
-                ids.add(str(i))
-        else:
-            try:
-                val = int(tok)
-            except ValueError:
-                raise ValueError(f"Invalid id token '{tok}'. Expected an integer or a range like '0-10'.")
-            if val < 0:
-                raise ValueError(f"Invalid id token '{tok}'. Query IDs must be >= 0.")
-            ids.add(str(val))
-
-    return ids
-
-
-def _parse_index_selector(selector: str) -> Set[int]:
-    """
-    Parse a comma-separated list of integer indices and inclusive ranges.
-
-    Examples:
-      - "0-99,120,200-210" -> {0,1,...,99,120,200,...,210}
-      - "5" -> {5}
-    """
-    selector = (selector or "").strip()
-    if not selector:
-        raise ValueError("Empty --query-ids selector.")
-
-    ids: Set[int] = set()
-    tokens = [t.strip() for t in selector.split(",") if t.strip()]
-    if not tokens:
-        raise ValueError("Empty --query-ids selector.")
-
-    for tok in tokens:
-        if "-" in tok:
-            parts = [p.strip() for p in tok.split("-", 1)]
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise ValueError(f"Invalid range token '{tok}'. Expected format like '0-10'.")
-            try:
-                start = int(parts[0])
-                end = int(parts[1])
-            except ValueError:
-                raise ValueError(f"Invalid range token '{tok}'. Range bounds must be integers.")
-            if start < 0 or end < 0:
-                raise ValueError(f"Invalid range token '{tok}'. Indices must be >= 0.")
-            if start > end:
-                raise ValueError(f"Invalid range token '{tok}'. Range start must be <= end.")
-            for i in range(start, end + 1):
-                ids.add(int(i))
-        else:
-            try:
-                val = int(tok)
-            except ValueError:
-                raise ValueError(f"Invalid id token '{tok}'. Expected an integer or a range like '0-10'.")
-            if val < 0:
-                raise ValueError(f"Invalid id token '{tok}'. Indices must be >= 0.")
-            ids.add(int(val))
-
-    return ids
-
-
-def _query_ids_are_numeric(query_ids: list[str]) -> bool:
-    return all(str(qid).isdigit() for qid in query_ids)
-
-
-def _filter_queries_by_ids(
-    query_ids: list[str],
-    queries: list[str],
-    qrels: dict,
-    query_languages: dict,
-    requested_ids: Set[str],
-):
-    """Filter query_ids/queries/qrels/query_languages in sync, preserving original order."""
-    available = set(query_ids)
-    missing = sorted(requested_ids - available, key=lambda x: int(x) if x.isdigit() else x)
-    if missing:
-        raise ValueError(
-            "Some requested query IDs are not available after filtering (e.g. language).\n"
-            f"Missing IDs: {', '.join(missing[:50])}" + (" ..." if len(missing) > 50 else "")
-        )
-
-    filtered_query_ids: list[str] = []
-    filtered_queries: list[str] = []
-    for qid, q in zip(query_ids, queries):
-        if qid in requested_ids:
-            filtered_query_ids.append(qid)
-            filtered_queries.append(q)
-
-    if not filtered_query_ids:
-        raise ValueError("After applying --query-ids, zero queries remain to evaluate.")
-
-    filtered_qrels = {qid: qrels[qid] for qid in filtered_query_ids if qid in qrels}
-    filtered_query_languages = {qid: query_languages.get(qid, "unknown") for qid in filtered_query_ids}
-
-    return filtered_query_ids, filtered_queries, filtered_qrels, filtered_query_languages
-
-
-def _filter_queries_by_positions(
-    query_ids: list[str],
-    queries: list[str],
-    qrels: dict,
-    query_languages: dict,
-    requested_positions: Set[int],
-):
-    """
-    Filter query_ids/queries/qrels/query_languages in sync by *position* (0-based index).
-
-    This is used for datasets whose query IDs are non-numeric (e.g. BRIGHT aops),
-    so we can still use compact numeric selectors like '0-99,120,200-210'.
-    """
-    if not requested_positions:
-        raise ValueError("Empty --query-ids selector.")
-
-    n = len(query_ids)
-    bad = sorted([i for i in requested_positions if i < 0 or i >= n])
-    if bad:
-        raise ValueError(
-            "Some requested query indices are out of range.\n"
-            f"Valid range: 0..{max(0, n-1)}\n"
-            f"Bad indices (first 50): {bad[:50]}" + (" ..." if len(bad) > 50 else "")
-        )
-
-    filtered_query_ids: list[str] = []
-    filtered_queries: list[str] = []
-    for idx, (qid, q) in enumerate(zip(query_ids, queries)):
-        if idx in requested_positions:
-            filtered_query_ids.append(qid)
-            filtered_queries.append(q)
-
-    if not filtered_query_ids:
-        raise ValueError("After applying --query-ids, zero queries remain to evaluate.")
-
-    filtered_qrels = {qid: qrels[qid] for qid in filtered_query_ids if qid in qrels}
-    filtered_query_languages = {qid: query_languages.get(qid, "unknown") for qid in filtered_query_ids}
-    return filtered_query_ids, filtered_queries, filtered_qrels, filtered_query_languages
-
-
-def _extract_aggregated_metric(obj: Any, metric: str) -> Optional[float]:
-    """
-    Extract a metric from a pipeline results JSON object.
+    Extract metric values from a pipeline results JSON object.
 
     Supports both formats:
     - language-split: aggregated_metrics.overall.<metric>
     - flat: aggregated_metrics.<metric>
+    - dual-qrels: aggregated_metrics.by_qrels.<name>.overall.<metric>
     """
     if not isinstance(obj, dict):
-        return None
+        return {}
     aggregated = obj.get("aggregated_metrics", None)
     if not isinstance(aggregated, dict):
-        return None
+        return {}
 
+    values: dict[str, float] = {}
     if "overall" in aggregated and isinstance(aggregated.get("overall"), dict):
         val = aggregated["overall"].get(metric, None)
     else:
         val = aggregated.get(metric, None)
 
     if isinstance(val, (int, float)):
-        return float(val)
+        values["primary"] = float(val)
+
+    by_qrels = aggregated.get("by_qrels", None)
+    if isinstance(by_qrels, dict):
+        for qrels_name, qrels_metrics in by_qrels.items():
+            if not isinstance(qrels_metrics, dict):
+                continue
+            overall = qrels_metrics.get("overall", None)
+            if isinstance(overall, dict):
+                qrels_val = overall.get(metric, None)
+            else:
+                qrels_val = qrels_metrics.get(metric, None)
+            if isinstance(qrels_val, (int, float)):
+                values[str(qrels_name)] = float(qrels_val)
+
+    return values
+
+
+def _format_aggregated_metric_values(values: dict[str, float]) -> str:
+    if not values:
+        return "-"
+    if set(values) == {"primary"}:
+        return f"{values['primary']:.4f}"
+    return " ".join(f"{name}={value:.4f}" for name, value in values.items())
+
+
+def _extract_aggregated_metric(obj: Any, metric: str) -> Optional[float]:
+    values = _extract_aggregated_metric_values(obj, metric)
+    if "primary" in values:
+        return values["primary"]
+    if len(values) == 1:
+        return next(iter(values.values()))
     return None
+
+
+def _extract_aggregated_timing(aggregated: Any) -> dict[str, Any]:
+    if not isinstance(aggregated, dict):
+        return {}
+    timing = aggregated.get("timing", None)
+    if isinstance(timing, dict):
+        return timing
+    return aggregated
+
+
+def _result_dataset_shorts(result_roots: list[Path]) -> list[str]:
+    dataset_shorts: list[str] = []
+    seen: Set[str] = set()
+
+    for dataset_name in get_available_datasets():
+        ds_short = dataset_trace_dir(dataset_name)
+        if ds_short not in seen:
+            dataset_shorts.append(ds_short)
+            seen.add(ds_short)
+
+    for root in result_roots:
+        for path in sorted(root.glob("*.json")):
+            ds_short = path.stem
+            if ds_short not in seen:
+                dataset_shorts.append(ds_short)
+                seen.add(ds_short)
+
+    return dataset_shorts
 
 
 def _extract_pipeline_infos(obj: Any) -> Optional[dict]:
@@ -256,22 +188,37 @@ def _extract_pipeline_infos(obj: Any) -> Optional[dict]:
     return pipeline_infos
 
 
+def _is_nested_token_usage(value: Any) -> bool:
+    """Return True for the agent-keyed nested usage shape written in traces/results."""
+    if not isinstance(value, dict) or not value:
+        return False
+    return all(
+        isinstance(agent_name, str) and bool(agent_name) and isinstance(agent_usage, dict) and bool(agent_usage)
+        for agent_name, agent_usage in value.items()
+    )
+
+
 def _try_extract_llm_summary_from_results(obj: Any) -> Optional[Tuple[int, int, int, int, Optional[float]]]:
     """
     Return (llm_error_count, prompt_tokens, completion_tokens, total_tokens, avg_trajectory_steps)
     if present and valid. Otherwise return None.
+
     """
     pi = _extract_pipeline_infos(obj)
     if not isinstance(pi, dict):
         return None
 
     err_ids = pi.get("llm_error_query_ids", None)
-    pt = pi.get("llm_total_prompt_tokens", None)
-    ct = pi.get("llm_total_completion_tokens", None)
-    tt = pi.get("llm_total_tokens", None)
+    usage_breakdown = pi.get("token_usage", None)
 
     if not isinstance(err_ids, list) or not all(isinstance(x, str) for x in err_ids):
         return None
+    if not _is_nested_token_usage(usage_breakdown):
+        return None
+    usage = sum_usage_breakdown(usage_breakdown)
+    pt = usage.get("prompt_tokens", None)
+    ct = usage.get("completion_tokens", None)
+    tt = usage.get("total_tokens", None)
     if not isinstance(pt, int) or not isinstance(ct, int) or not isinstance(tt, int):
         return None
 
@@ -279,6 +226,10 @@ def _try_extract_llm_summary_from_results(obj: Any) -> Optional[Tuple[int, int, 
     avg_traj_f = float(avg_traj) if isinstance(avg_traj, (int, float)) else None
 
     return (len(err_ids), int(pt), int(ct), int(tt), avg_traj_f)
+
+
+def _looks_like_llm_pipeline_trace(pipeline_trace: dict[str, Any]) -> bool:
+    return any(key in pipeline_trace for key in _LLM_TRACE_MARKER_KEYS)
 
 
 def _extract_wall_time_and_nq(obj: Any) -> Tuple[Optional[float], Optional[int]]:
@@ -311,22 +262,26 @@ def _extract_wall_time_and_nq(obj: Any) -> Tuple[Optional[float], Optional[int]]
 
 def _compute_llm_summary_from_traces(
     traces_dir: str, trace_run_name: str, dataset_short: str
-) -> Optional[Tuple[int, int, int, int, Optional[float], int]]:
+) -> Optional[_LLMTraceSummary]:
     """
-    Return (llm_error_count, prompt_tokens, completion_tokens, total_tokens, avg_trajectory_steps, num_traces)
-    by scanning per-query trace files.
-    Returns None if the trace directory does not exist.
+    Return an LLM usage summary by scanning per-query trace files.
+
+    Each LLM trace must contain the same agent-keyed nested
+    ``token_usage`` shape that the evaluator writes into results. If any
+    trace lacks that shape, usage is marked incomplete instead of reported as a
+    partial aggregate.
+
     """
     trace_root = Path(traces_dir) / trace_run_name / dataset_short
     if not trace_root.exists() or not trace_root.is_dir():
         return None
 
     llm_error_count = 0
-    prompt_tokens = 0
-    completion_tokens = 0
-    total_tokens = 0
+    usage_breakdown_total: dict[str, Any] = {}
     trajectory_steps_vals: list[int] = []
     num_traces = 0
+    llm_trace_count = 0
+    usage_missing_count = 0
 
     for p in sorted(trace_root.glob("*.json")):
         try:
@@ -341,28 +296,45 @@ def _compute_llm_summary_from_traces(
         pipeline_trace = obj.get("pipeline_trace", None)
         if not isinstance(pipeline_trace, dict):
             continue
+        if not _looks_like_llm_pipeline_trace(pipeline_trace):
+            continue
+        llm_trace_count += 1
 
         if isinstance(pipeline_trace.get("llm_error", None), str):
             llm_error_count += 1
 
-        usage = pipeline_trace.get("llm_usage", None)
-        if isinstance(usage, dict):
-            pt = usage.get("prompt_tokens", None)
-            ct = usage.get("completion_tokens", None)
-            tt = usage.get("total_tokens", None)
-            if isinstance(pt, int):
-                prompt_tokens += pt
-            if isinstance(ct, int):
-                completion_tokens += ct
-            if isinstance(tt, int):
-                total_tokens += tt
+        usage_breakdown = pipeline_trace.get("token_usage", None)
+        if _is_nested_token_usage(usage_breakdown):
+            deep_merge_usage_breakdown(usage_breakdown_total, usage_breakdown)
+        else:
+            usage_missing_count += 1
 
         ts = pipeline_trace.get("trajectory_steps", None)
         if isinstance(ts, int):
             trajectory_steps_vals.append(ts)
 
+    if llm_trace_count == 0:
+        return None
+
     avg_traj = (sum(trajectory_steps_vals) / len(trajectory_steps_vals)) if trajectory_steps_vals else None
-    return (llm_error_count, prompt_tokens, completion_tokens, total_tokens, avg_traj, num_traces)
+    if usage_missing_count:
+        return _LLMTraceSummary(
+            llm_error_count=llm_error_count,
+            usage_breakdown=None,
+            avg_trajectory_steps=avg_traj,
+            num_traces=llm_trace_count,
+            usage_complete=False,
+            usage_missing_count=usage_missing_count,
+        )
+
+    return _LLMTraceSummary(
+        llm_error_count=llm_error_count,
+        usage_breakdown=usage_breakdown_total,
+        avg_trajectory_steps=avg_traj,
+        num_traces=llm_trace_count,
+        usage_complete=True,
+        usage_missing_count=0,
+    )
 
 
 def _compute_llm_errors_from_traces(
@@ -411,18 +383,25 @@ def _compute_llm_errors_from_traces(
     return out
 
 
-def _resolve_selected_datasets(*, all_datasets: bool, datasets: Optional[str]) -> tuple[list[str], dict[str, str]]:
+def _resolve_selected_datasets(
+    *, all_datasets: bool, datasets: Optional[str], extra_short_names: Iterable[str] = ()
+) -> tuple[list[str], dict[str, str]]:
     """
-    Resolve dataset selection tokens into canonical full dataset names.
+    Resolve dataset filters after registering canonical and discovered result names.
 
     Returns:
-        (selected_dataset_full_names, short_by_full)
+        (selected_dataset_names, short_by_full), using result-file stems for custom datasets.
     """
     ds_full = get_available_datasets()
     short_by_full = {ds: dataset_trace_dir(ds) for ds in ds_full}
     full_by_short = {v: k for k, v in short_by_full.items()}
 
-    selected = list(ds_full)
+    for ds_short in extra_short_names:
+        if ds_short not in full_by_short:
+            short_by_full[ds_short] = ds_short
+            full_by_short[ds_short] = ds_short
+
+    selected = list(short_by_full)
     if not all_datasets and datasets:
         toks = [t.strip() for t in datasets.split(",") if t.strip()]
         if not toks:
@@ -508,12 +487,12 @@ def list_backends():
     Example:
         retrieval-bench evaluate utils list-backends
     """
-    from retrieval_bench.pipelines.backends import VALID_BACKENDS as _backends
+    from retrieval_bench.pipelines.backends import VALID_BACKENDS
 
     print("\n" + "=" * 70)
     print("Available Dense Retrieval Backends")
     print("=" * 70)
-    for i, b in enumerate(sorted(_backends), 1):
+    for i, b in enumerate(sorted(VALID_BACKENDS), 1):
         print(f"  {i}. {b}")
     print("=" * 70)
     print("\nUsage:")
@@ -546,44 +525,36 @@ def report_results(
     if not root.exists() or not root.is_dir():
         raise typer.BadParameter(f"--results-dir must be an existing directory: {root}")
 
-    datasets = get_available_datasets()
+    dataset_shorts = _result_dataset_shorts([root])
 
-    print("\n" + "=" * 70)
+    metric_col_w = 30
+    rule_width = 28 + 2 + metric_col_w + 2 + 12 + 2 + 8
+    print("\n" + "=" * rule_width)
     print(f"Results report: {root}")
-    print("=" * 70)
-    print(f"{'dataset':28s}  {'ndcg@10':>8s}  {'coverage':>12s}  {'status':>8s}")
-    print("-" * 70)
+    print("=" * rule_width)
+    print(f"{'dataset':28s}  {'ndcg@10':>{metric_col_w}s}  {'coverage':>12s}  {'status':>8s}")
+    print("-" * rule_width)
 
-    for dataset_name in datasets:
-        ds_short = dataset_trace_dir(dataset_name)
+    for ds_short in dataset_shorts:
         path = root / f"{ds_short}.json"
         if not path.exists():
-            print(f"{ds_short:28s}  {'-':>8s}  {'-':>12s}  {'MISSING':>8s}")
+            print(f"{ds_short:28s}  {'-':>{metric_col_w}s}  {'-':>12s}  {'MISSING':>8s}")
             continue
 
         try:
             with open(path, "r") as f:
                 obj = json.load(f)
         except Exception:
-            print(f"{ds_short:28s}  {'-':>8s}  {'-':>12s}  {'ERROR':>8s}")
+            print(f"{ds_short:28s}  {'-':>{metric_col_w}s}  {'-':>12s}  {'ERROR':>8s}")
             continue
 
         aggregated: Any = obj.get("aggregated_metrics", {}) if isinstance(obj, dict) else {}
         if not isinstance(aggregated, dict):
             aggregated = {}
 
-        # Extract NDCG@10 (handle both nested language-split format and flat format).
-        ndcg = None
-        timing: Any = {}
-        if "overall" in aggregated and isinstance(aggregated.get("overall"), dict):
-            ndcg = aggregated["overall"].get("ndcg_cut_10", None)
-            timing = aggregated.get("timing", {}) if isinstance(aggregated.get("timing", {}), dict) else {}
-        else:
-            ndcg = aggregated.get("ndcg_cut_10", None)
-            # In flat mode, timing fields are merged into aggregated_metrics.
-            timing = aggregated
-
-        ndcg_str = f"{float(ndcg):.4f}" if isinstance(ndcg, (int, float)) else "-"
+        # Extract NDCG@10 (handle flat, language-split, and by-qrels formats).
+        ndcg_str = _format_aggregated_metric_values(_extract_aggregated_metric_values(obj, "ndcg_cut_10"))
+        timing = _extract_aggregated_timing(aggregated)
 
         expected = timing.get("expected_num_queries", None) if isinstance(timing, dict) else None
         num = timing.get("num_queries", None) if isinstance(timing, dict) else None
@@ -603,9 +574,9 @@ def report_results(
             coverage = f"{num_i}/{expected_i}"
             status = "FULL" if missing_i == 0 else "PARTIAL"
 
-        print(f"{ds_short:28s}  {ndcg_str:>8s}  {coverage:>12s}  {status:>8s}")
+        print(f"{ds_short:28s}  {ndcg_str:>{metric_col_w}s}  {coverage:>12s}  {status:>8s}")
 
-    print("-" * 70 + "\n")
+    print("-" * rule_width + "\n")
 
 
 @app.command()
@@ -614,7 +585,10 @@ def compare_results(
         list[str],
         typer.Option(
             "--results-dirs",
-            help="One or more pipeline results directories (e.g. results/ColEmbedPipeline__...).",
+            help="One or more pipeline results directories (e.g. results/ColEmbedPipeline__...). "
+            "Accepts the flag repeated (--results-dirs A --results-dirs B), a comma-separated list "
+            '(--results-dirs A,B,C), or a whitespace-separated quoted list (--results-dirs "A B C"). '
+            "These forms can be mixed.",
         ),
     ],
     all_datasets: Annotated[
@@ -652,12 +626,28 @@ def compare_results(
     if not results_dirs:
         raise typer.BadParameter("--results-dirs must include at least one directory.")
 
-    selected, short_by_full = _resolve_selected_datasets(all_datasets=all_datasets, datasets=datasets)
+    # Allow each --results-dirs value to itself be a comma- or whitespace-separated list,
+    # so that all of these work (and can be mixed):
+    #   --results-dirs A --results-dirs B --results-dirs C
+    #   --results-dirs A,B,C
+    #   --results-dirs "A B C"          (e.g. --results-dirs "$(recent_dirs results)")
+    expanded_results_dirs: list[str] = []
+    seen: Set[str] = set()
+    for raw in results_dirs:
+        for tok in raw.replace(",", " ").split():
+            if tok and tok not in seen:
+                seen.add(tok)
+                expanded_results_dirs.append(tok)
+    if not expanded_results_dirs:
+        raise typer.BadParameter("--results-dirs must include at least one directory.")
+    results_dirs = expanded_results_dirs
 
-    # Pipeline labels for columns.
+    # Canonical dataset list, plus split-specific or custom result files already on disk.
     dirs: list[Path] = [Path(d) for d in results_dirs]
     labels: list[str] = [p.name or str(p) for p in dirs]
-
+    selected, short_by_full = _resolve_selected_datasets(
+        all_datasets=all_datasets, datasets=datasets, extra_short_names=_result_dataset_shorts(dirs)
+    )
     # Build matrix: dataset_short -> label -> (status, value)
     rows: list[tuple[str, dict[str, str]]] = []
     coverage_by_label: dict[str, int] = {lab: 0 for lab in labels}
@@ -677,11 +667,11 @@ def compare_results(
                 per_label[lab] = "ERROR"
                 continue
 
-            val = _extract_aggregated_metric(obj, metric)
-            if val is None:
+            metric_values = _extract_aggregated_metric_values(obj, metric)
+            if not metric_values:
                 per_label[lab] = "-"
             else:
-                per_label[lab] = f"{val:.4f}"
+                per_label[lab] = _format_aggregated_metric_values(metric_values)
                 coverage_by_label[lab] += 1
 
         rows.append((ds_short, per_label))
@@ -731,7 +721,7 @@ def compare_results(
 
 
 @app.command()
-def report_llm_usage(
+def report_token_usage(
     results_dir: Annotated[
         str,
         typer.Option(
@@ -790,7 +780,9 @@ def report_llm_usage(
     if not results_root.exists() or not results_root.is_dir():
         raise typer.BadParameter(f"--results-dir must be an existing directory: {results_root}")
 
-    selected, short_by_full = _resolve_selected_datasets(all_datasets=all_datasets, datasets=datasets)
+    selected, short_by_full = _resolve_selected_datasets(
+        all_datasets=all_datasets, datasets=datasets, extra_short_names=_result_dataset_shorts([results_root])
+    )
 
     # Table rows: (dataset_short, nq, err_count, pt, ct, tt, wall_ms_q, avg_traj, source)
     rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
@@ -802,6 +794,7 @@ def report_llm_usage(
     tot_nq = 0
     tot_traj_steps_sum = 0.0
     tot_traj_steps_count = 0
+    incomplete_usage_datasets: list[tuple[str, int]] = []
 
     inferred_trace_run_name = results_root.name
     trace_ctx_by_dataset: dict[str, tuple[str, str]] = {}
@@ -857,7 +850,9 @@ def report_llm_usage(
             traces_dir_eff, trace_run_name_eff = trace_ctx_by_dataset[ds_short]
             trace_summary = _compute_llm_summary_from_traces(traces_dir_eff, trace_run_name_eff, ds_short)
             if trace_summary is not None:
-                err_c, pt, ct, tt, avg_traj, num_traces = trace_summary
+                err_c = trace_summary.llm_error_count
+                avg_traj = trace_summary.avg_trajectory_steps
+                num_traces = trace_summary.num_traces
                 wall_ms, nq = _extract_wall_time_and_nq(obj)
                 nq_eff = nq if nq is not None else num_traces
                 nq_str = str(nq_eff)
@@ -869,11 +864,31 @@ def report_llm_usage(
                 if avg_traj is not None and nq_eff:
                     tot_traj_steps_sum += avg_traj * nq_eff
                     tot_traj_steps_count += nq_eff
-                rows.append((ds_short, nq_str, str(err_c), str(pt), str(ct), str(tt), wms_str, traj_str, "TRACES"))
                 tot_err += err_c
-                tot_pt += pt
-                tot_ct += ct
-                tot_tt += tt
+                if trace_summary.usage_complete:
+                    total_usage = sum_usage_breakdown(trace_summary.usage_breakdown)
+                    pt = int(total_usage.get("prompt_tokens", 0))
+                    ct = int(total_usage.get("completion_tokens", 0))
+                    tt = int(total_usage.get("total_tokens", 0))
+                    rows.append((ds_short, nq_str, str(err_c), str(pt), str(ct), str(tt), wms_str, traj_str, "TRACES"))
+                    tot_pt += pt
+                    tot_ct += ct
+                    tot_tt += tt
+                else:
+                    incomplete_usage_datasets.append((ds_short, trace_summary.usage_missing_count))
+                    rows.append(
+                        (
+                            ds_short,
+                            nq_str,
+                            str(err_c),
+                            "n/a",
+                            "n/a",
+                            "n/a",
+                            wms_str,
+                            traj_str,
+                            "TRACES-INCOMPLETE",
+                        )
+                    )
             else:
                 rows.append((ds_short, "-", "-", "-", "-", "-", "-", "-", "MISSING"))
             continue
@@ -882,16 +897,45 @@ def report_llm_usage(
         trace_ctx_by_dataset[ds_short] = (traces_dir, inferred_trace_run_name)
         trace_summary = _compute_llm_summary_from_traces(traces_dir, inferred_trace_run_name, ds_short)
         if trace_summary is not None:
-            err_c, pt, ct, tt, avg_traj, num_traces = trace_summary
+            err_c = trace_summary.llm_error_count
+            avg_traj = trace_summary.avg_trajectory_steps
+            num_traces = trace_summary.num_traces
             traj_str = f"{avg_traj:.1f}" if avg_traj is not None else "-"
-            rows.append((ds_short, str(num_traces), str(err_c), str(pt), str(ct), str(tt), "-", traj_str, "TRACES"))
             tot_nq += num_traces
             tot_err += err_c
-            tot_pt += pt
-            tot_ct += ct
-            tot_tt += tt
+            if trace_summary.usage_complete:
+                total_usage = sum_usage_breakdown(trace_summary.usage_breakdown)
+                pt = int(total_usage.get("prompt_tokens", 0))
+                ct = int(total_usage.get("completion_tokens", 0))
+                tt = int(total_usage.get("total_tokens", 0))
+                rows.append((ds_short, str(num_traces), str(err_c), str(pt), str(ct), str(tt), "-", traj_str, "TRACES"))
+                tot_pt += pt
+                tot_ct += ct
+                tot_tt += tt
+            else:
+                incomplete_usage_datasets.append((ds_short, trace_summary.usage_missing_count))
+                rows.append(
+                    (
+                        ds_short,
+                        str(num_traces),
+                        str(err_c),
+                        "n/a",
+                        "n/a",
+                        "n/a",
+                        "-",
+                        traj_str,
+                        "TRACES-INCOMPLETE",
+                    )
+                )
         else:
             rows.append((ds_short, "-", "-", "-", "-", "-", "-", "-", "MISSING"))
+
+    # Drop datasets with no data.
+    rows = [r for r in rows if r[-1] != "MISSING"]
+
+    if not rows:
+        print(f"\nNo datasets with results found in {results_root}\n")
+        return
 
     # Pretty print.
     headers = (
@@ -949,6 +993,12 @@ def report_llm_usage(
 
     avg_wall_str = f"{tot_wall_ms / tot_nq:.1f}" if tot_nq > 0 else "-"
     avg_traj_str = f"{tot_traj_steps_sum / tot_traj_steps_count:.1f}" if tot_traj_steps_count > 0 else "-"
+    if incomplete_usage_datasets:
+        total_pt_s = total_ct_s = total_tt_s = "n/a"
+    else:
+        total_pt_s = str(tot_pt)
+        total_ct_s = str(tot_ct)
+        total_tt_s = str(tot_tt)
     print("-" * rule_width)
     print(
         "  ".join(
@@ -956,9 +1006,9 @@ def report_llm_usage(
                 "TOTAL".ljust(col_w[0]),
                 str(tot_nq).rjust(col_w[1]),
                 str(tot_err).rjust(col_w[2]),
-                str(tot_pt).rjust(col_w[3]),
-                str(tot_ct).rjust(col_w[4]),
-                str(tot_tt).rjust(col_w[5]),
+                total_pt_s.rjust(col_w[3]),
+                total_ct_s.rjust(col_w[4]),
+                total_tt_s.rjust(col_w[5]),
                 avg_wall_str.rjust(col_w[6]),
                 avg_traj_str.rjust(col_w[7]),
                 "".ljust(col_w[8]),
@@ -966,6 +1016,12 @@ def report_llm_usage(
         )
     )
     print("=" * rule_width + "\n")
+    if incomplete_usage_datasets:
+        details = ", ".join(f"{ds} ({missing} traces missing usage)" for ds, missing in incomplete_usage_datasets)
+        print(
+            "WARNING: LLM usage token totals are incomplete and were not aggregated for: "
+            f"{details}. Rebuild those traces with current tracing before reporting usage totals.\n"
+        )
 
     if list_errors:
         print("=" * rule_width)
@@ -1078,7 +1134,9 @@ def purge_llm_error_traces(
     if (not dry_run) and (not yes):
         raise typer.BadParameter("Refusing to delete traces without --yes. Re-run with --no-dry-run --yes.")
 
-    selected, short_by_full = _resolve_selected_datasets(all_datasets=all_datasets, datasets=datasets)
+    selected, short_by_full = _resolve_selected_datasets(
+        all_datasets=all_datasets, datasets=datasets, extra_short_names=_result_dataset_shorts([results_root])
+    )
 
     inferred_trace_run_name = results_root.name
     total_marked = 0

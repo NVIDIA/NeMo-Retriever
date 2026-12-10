@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -10,11 +11,22 @@ from uuid import uuid4
 
 from jinja2 import Environment, FileSystemLoader, Template
 
+from ...pipeline_evaluation.tracing import _slugify
+from ...usage_utils import bind_usage_agent
 from .. import llm_handler, utils
 from ..logging_utils import get_logger_with_config
 from . import tool_helpers
 
 logger, _ = get_logger_with_config()
+
+
+def _slug_log_component(value: Optional[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    s = value.strip().replace("/", "__")
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", s)
+    s = re.sub(r"_{3,}", "__", s).strip("_")
+    return s or None
 
 
 async def log_io(io_log_data: dict, llm_instant_log: bool) -> None:
@@ -32,10 +44,12 @@ class SelectionAgent:
         prompt_name: str,
         max_steps: int,
         extended_relevance: bool = False,
+        disable_think: bool = False,
     ) -> None:
         self.llm = llm
         self.max_steps = max_steps
         self.extended_relevance = extended_relevance
+        self.disable_think = bool(disable_think)
 
         if Path(prompt_name).exists():
             self.system_prompt_template = Template(Path(prompt_name).read_text().strip())
@@ -53,8 +67,15 @@ class SelectionAgent:
             "IMPORTANT: YOU SHOULD NEVER ASK FOR HUMAN RESPONSE.\n"
         )
 
-        think_tool = tool_helpers.SelectionThinkTool(extended_relevance=self.extended_relevance)
-        self.tool_map = {think_tool.name: think_tool}
+        # Mirror the gating in ``AgenticRetrievalPipeline`` for the main
+        # agent so a single ``disable_think`` toggle scrubs the redundant
+        # scratchpad tool from BOTH the main retrieve agent and the
+        # selection sub-agent. Anthropic ``thinking_blocks`` already cover
+        # the same plan-before-act behavior natively.
+        self.tool_map: Dict[str, Any] = {}
+        if not self.disable_think:
+            think_tool = tool_helpers.SelectionThinkTool(extended_relevance=self.extended_relevance)
+            self.tool_map[think_tool.name] = think_tool
 
     async def select_topk(
         self,
@@ -62,6 +83,9 @@ class SelectionAgent:
         documents: List[Dict[str, Any]],
         top_k: int,
         session_id: str,
+        dataset_tag: Optional[str] = None,
+        log_run_name: Optional[str] = None,
+        log_dataset_dir: Optional[str] = None,
         task_info: Optional[Any] = None,
     ):
         steps = 0
@@ -87,7 +111,8 @@ class SelectionAgent:
             {
                 "role": "system",
                 "content": self.system_prompt_template.render(
-                    top_k=feasible_topk, extended_relevance=self.extended_relevance
+                    extended_relevance=self.extended_relevance,
+                    top_k=feasible_topk,
                 ).strip(),
             }
         )
@@ -101,13 +126,26 @@ class SelectionAgent:
 
         raw_log_subdir = _curr_time.strftime("%d-%m-%y_%H-%M-%S-%f") + "_" + _uuid[:8]
         if session_id is not None:
-            raw_log_subdir = session_id + "_" + raw_log_subdir
-        raw_log_subdir = f"select_{top_k}_agent/" + raw_log_subdir
+            raw_log_subdir = _slugify(str(session_id)) + "_" + raw_log_subdir
+        run_slug = _slug_log_component(log_run_name)
+        dataset_dir_slug = _slug_log_component(log_dataset_dir)
+        # Mirror :meth:`Agent.get_llm_raw_io_subdir`: when run/dataset slugs are
+        # available we nest under a ``steps/`` segment so all per-step JSONs
+        # for a (run, dataset) live in one folder.
+        if run_slug or dataset_dir_slug:
+            prefix_parts = [p for p in [run_slug, dataset_dir_slug, "steps", f"top{top_k}_agent"] if p]
+            prefix = "/".join(prefix_parts)
+        else:
+            prefix = f"top{top_k}_agent"
+            dataset_slug = _slug_log_component(dataset_tag)
+            if dataset_slug:
+                prefix = f"{prefix}/{dataset_slug}"
+        raw_log_subdir = f"{prefix}/{raw_log_subdir}"
 
         await self.llm.log_extra_data_log_dir(subdir=raw_log_subdir, info=task_info)
         log_exp_name = _curr_time.strftime("%d-%m_%H-%M") + "_" + _uuid[:4]
         if session_id is not None:
-            log_exp_name = session_id + "_" + log_exp_name
+            log_exp_name = _slugify(session_id) + "_" + log_exp_name
         trace_prefix = os.environ.get("LOG_TRACE_PREFIX")
         if trace_prefix is not None:
             log_exp_name = str(trace_prefix) + "_" + log_exp_name
@@ -118,20 +156,23 @@ class SelectionAgent:
         while True:
             logging_kwargs = {"step": steps, "subdir": raw_log_subdir, "log_exp_name": log_exp_name}
 
-            response = await self.llm.acompletion(
-                messages=message_history,
-                tools=tools,
-                logging_kwargs=logging_kwargs,
-                return_metadata=True,
-            )
+            with bind_usage_agent(f"top{top_k}_agent"):
+                response = await self.llm.acompletion(
+                    messages=message_history,
+                    tools=tools,
+                    logging_kwargs=logging_kwargs,
+                    return_metadata=True,
+                )
             if llm_handler.is_error(response):
                 message_history.append(utils.AgentErrorMessage(content=response).model_dump())
                 return message_history, None
 
             io_log_data = response["io_log_kwargs"]
+            model_response = response["response"]
             if "api_response_extras" in response:
                 api_response_extras.append(response["api_response_extras"])
-            response = response["response"]
+
+            response = model_response
 
             steps += 1
             if len(response.choices) != 1:

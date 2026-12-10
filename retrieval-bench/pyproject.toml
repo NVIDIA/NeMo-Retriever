@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Retrieval pipeline benchmarking toolkit for ViDoRe V3 and BRIGHT leaderboards."
 authors = []
 readme = "README.md"
-requires-python = ">=3.9,<3.14"
+requires-python = ">=3.11,<3.14"
 license = { text = "Apache-2.0" }
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -19,8 +19,10 @@ dependencies = [
     "aiofiles",
     "bm25s",
     "datasets>=4.5.0",
+    "faiss-cpu>=1.8.0,<2.0.0",
     "jinja2",
     "litellm>=1.50,<=1.82.6",
+    "openai>=1.0.0,<3.0.0",
     "Pillow",
     "pydantic>=2.0.0,<3.0.0",
     "pytrec_eval",
@@ -28,6 +30,7 @@ dependencies = [
     "python-dotenv>=1.0.1,<2.0.0",
     "rich",
     "torch",
+    "tqdm>=4.66.0,<5.0.0",
     "transformers>=4.56.0",
     "typer>=0.12.3,<1.0.0",
     "torchvision>=0.23.0",
@@ -35,6 +38,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.2.1", "ruff>=0.4.5"]
+vllm = ["vllm==0.32.0; sys_platform == 'linux'"]
 
 [project.scripts]
 retrieval-bench = "retrieval_bench.cli.main:app"
@@ -59,6 +63,3 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N"]
-
-[tool.ruff.lint.per-file-ignores]
-"__init__.py" = ["F401"]
