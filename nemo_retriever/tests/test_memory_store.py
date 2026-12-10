@@ -243,6 +243,17 @@ def test_content_with_nothing_to_store_is_refused(store) -> None:
         store.documents(collection="trial-1")
 
 
+def test_memory_survives_a_restart(tmp_path) -> None:
+    first = MemoryStore(_lancedb(tmp_path), ingestor=WordCountIngestor(), embed_queries=_embed_queries)
+    apple = first.write("apple", collection="trial-1")
+    first.close()
+
+    second = MemoryStore(_lancedb(tmp_path), ingestor=WordCountIngestor(), embed_queries=_embed_queries)
+
+    assert [doc.document_id for doc in second.documents(collection="trial-1")] == [apple.document_id]
+    assert [hit["text"] for hit in second.search("apple", collection="trial-1", top_k=1)] == ["apple"]
+
+
 def test_partly_failed_ingest_stores_nothing_and_keeps_the_stored_document(store) -> None:
     store.write("apple", collection="trial-1", document_id="note")
     store._ingestor.failures = [("note.txt", "page 2 failed")]
