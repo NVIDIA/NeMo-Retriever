@@ -148,7 +148,9 @@ def create_server(memory: Memory) -> FastMCP:
         try:
             return await asyncio.wait_for(asyncio.to_thread(call), timeout_s)
         except TimeoutError:
-            raise ToolError(f"Memory did not finish {name} within {timeout_s:g} s. Retry later.") from None
+            raise ToolError(
+                f"Memory did not finish {name} within {timeout_s:g} s; it may still finish. Retry later."
+            ) from None
 
     @mcp.tool
     async def save(text: str, key: str | None = None) -> dict[str, str]:

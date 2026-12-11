@@ -762,10 +762,12 @@ Generated signatures for `TextGenerationOperator`, `GenericGenerationOperator`, 
 Agent memory stores short facts that an agent saves and searches over the Model Context Protocol (MCP). NRL embeds each fact, and one LanceDB table stores it. To start the memory server, run the following command.
 
 ```bash
-retriever memory serve ./agent-memory --host 0.0.0.0 --port 8765
+retriever memory serve ./agent-memory --port 8765
 ```
 
 Agents connect to `http://HOST:PORT/mcp` over streamable HTTP. A `GET /health` request returns `{"status": "ok"}` after the embedding model is loaded.
+
+The server has no authentication: any client that can reach it can read and replace facts. By default, it listens on `127.0.0.1`. Pass `--host 0.0.0.0` only on a network that just your agents can reach, such as a private container network.
 
 The server exposes the following two tools.
 
@@ -774,9 +776,9 @@ The server exposes the following two tools.
 | `save` | `text`, optional `key` | `{"key": ...}`. Saving with a key that is already stored replaces that fact. Without a key, the key is a hash of the text, so saving the same text again changes nothing. |
 | `search` | `query`, `top_k` (default 10, at most 20) | Closest facts first. Each hit has `key`, `text`, `saved_at` (ISO 8601, UTC), `seq` (the save number, counting from 1), and `distance` (lower is closer). |
 
-Keys are stored exactly as given. Facts persist in the directory or URI that you pass, so a restarted server keeps them.
+Keys are stored exactly as given. Facts persist in the directory or URI that you pass, so a restarted server keeps them. Use the same embedding model for a directory every time. A model with a different vector size fails at startup, but a different model with the same vector size is not detected and makes search results wrong.
 
-The server embeds on the local GPU when one is available. Otherwise, it calls the hosted NVIDIA embedding endpoint with the `NVIDIA_API_KEY` environment variable. To choose the model or endpoint, pass `--model-name` or `--embed-invoke-url`. Each hosted embedding request times out after 20 seconds. A `save` that takes longer than 45 seconds or a `search` that takes longer than 30 seconds returns a tool error, so the agent does not wait on a stalled call.
+The server embeds on the local GPU when one is available. Otherwise, it calls the hosted NVIDIA embedding endpoint with the `NVIDIA_API_KEY` environment variable. To choose the model or endpoint, pass `--model-name` or `--embed-invoke-url`. Each hosted embedding request times out after 20 seconds. A `save` that takes longer than 45 seconds or a `search` that takes longer than 30 seconds returns a tool error, so the agent does not wait on a stalled call. A save that times out can still finish afterward.
 
 To use memory from Python, call `nemo_retriever.memory.open_memory(uri, EmbedParams())`. It returns a `Memory` with the same `save(text, key=None)` and `search(query, top_k=10)` methods.
 
