@@ -73,6 +73,9 @@ except Exception:  # pragma: no cover
 NEMOTRON_PARSE_REMOTE_DEFAULT_MODEL = "nvidia/nemotron-parse-v1.2"
 NEMOTRON_PARSE_HOSTED_MODEL = "nvidia/nemotron-parse"
 NEMOTRON_PARSE_DEFAULT_TASK_PROMPT = NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT
+NEMOTRON_PARSE_LOCAL_DEFAULT_TASK_PROMPT = (
+    "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+)
 
 
 def _is_parse35_model(model_name: Optional[str]) -> bool:
@@ -881,6 +884,13 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
         self._parse_mode = parse_mode
         selected_model = nemotron_parse_model or (NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL if not self._invoke_url else None)
         _validate_parse_mode(parse_mode, selected_model, self._invoke_url, task_prompt)
+        if (
+            task_prompt is None
+            and parse_mode == "single"
+            and not self._invoke_url
+            and selected_model == NEMOTRON_PARSE35_MODEL
+        ):
+            task_prompt = NEMOTRON_PARSE_LOCAL_DEFAULT_TASK_PROMPT
         self._task_prompt = task_prompt
         self._remote_retry = RemoteRetryParams(
             remote_max_pool_workers=int(remote_max_pool_workers),

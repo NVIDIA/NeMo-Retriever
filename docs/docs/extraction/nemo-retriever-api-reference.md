@@ -196,9 +196,9 @@ During engine startup, the adapter temporarily selects the pinned plugin
 snapshot and forces `VLLM_WORKER_MULTIPROC_METHOD="spawn"`. It restores both
 environment settings after startup, including when startup fails.
 The adapter executes checkpoint custom code with `trust_remote_code=True`.
-Review the checkpoint and plugin code before use. Parse 3.5 uses
-`<predict_no_text_in_pic>` by default. To extract text inside pictures,
-configure [`ParseParams.task_prompt`](#configure-parse-35) explicitly.
+Review the checkpoint and plugin code before use. In the NRL Graph pipeline,
+local single-pass full-page Parse 3.5 uses `<predict_text_in_pic>` by default.
+To skip text inside pictures, configure [`ParseParams.task_prompt`](#configure-parse-35).
 The default extraction method is `pdfium_hybrid`; select
 `method="nemotron_parse"` to use Parse.
 
@@ -340,15 +340,15 @@ The following settings configure Parse independently of the OCR model.
 | `model`, `invoke_url` | Select the model and optional remote endpoint. Omit the URL for local inference. Parse 3.5 sampling and chart routing use `/v1/chat/completions` endpoints. |
 | `api_key`, `request_timeout_s` | Override only Parse credentials and the positive request timeout. Unset values inherit extraction settings. `NO_API_KEY` disables authentication for Parse only. |
 | `table_format` | Select `HTML`, `simple_html`, `markdown`, or `latex`. Full-page Parse defaults to `HTML`; chart routing defaults to `simple_html`. |
-| `task_prompt` | Override the native Parse control-token prompt for single-pass full-page extraction or chart routing. The default, `None`, preserves the selected model's prompt. Double and triple modes require `None` and use the Hugging Face stage prompts. |
+| `task_prompt` | Override the native Parse control-token prompt for single-pass full-page extraction or chart routing. With `None`, the extraction path selects the prompt. Double and triple modes require `None` and use the Hugging Face stage prompts. |
 | `temperature`, `repetition_penalty`, `top_k`, `top_p`, `seed`, `max_tokens` | Override generation settings for local Parse 3.5 or a Parse 3.5 chat-completions endpoint. In double and triple modes, overrides affect only the full-page stage. Legacy models retain their defaults. |
 
-To include text inside pictures, pass the complete control-token prompt.
-This setting applies to single-pass full-page Parse and chart routing.
+To skip text inside pictures during local single-pass full-page extraction,
+set the complete prompt with `<predict_no_text_in_pic>`.
 
 ```python
 parse = ParseParams(
-    task_prompt="</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>",
+    task_prompt="</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>",
     table_format="simple_html",
 )
 ```
@@ -395,7 +395,7 @@ The following modes are available.
 
 | Mode | Processing |
 | --- | --- |
-| `single` | Parses the full page once. This default preserves existing generation settings and behavior. |
+| `single` | Parses the full page once. This is the default mode. |
 | `double` | Parses the full page, parses its Table and Chart crops, and merges the results. |
 | `triple` | Also detects regions with Parse 3.5, then refines the union of detected and full-page parsed regions. |
 
@@ -408,10 +408,8 @@ The hosted NVIDIA Build tool-call endpoint does not support these modes.
 Direct Transformers inference does not support multi-pass parsing.
 
 Multi-pass parsing uses the Hugging Face stage prompts. Its full-page prompt
-includes `<predict_text_in_pic>`, while single-pass parsing preserves the
-NRL default of `<predict_no_text_in_pic>`. Leave `task_prompt` unset or set it
-to `None` for double and triple modes. All non-`None` values are rejected,
-even when they match the Hugging Face full-page prompt.
+includes `<predict_text_in_pic>`. Leave `task_prompt` unset or set it to
+`None` for double and triple modes.
 
 The following example runs local triple-pass extraction. Change `mode` to
 `"double"` to use double-pass extraction.

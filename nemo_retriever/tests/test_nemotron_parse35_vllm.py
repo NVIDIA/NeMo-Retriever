@@ -7,6 +7,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import asyncio
+import base64
+from io import BytesIO
 import itertools
 import os
 import sys
@@ -16,6 +18,7 @@ from unittest.mock import MagicMock
 
 from PIL import Image
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -83,6 +86,40 @@ def test_vllm_pins_plugin_and_weights_and_uses_native_prompt(
     assert request["prompt"] == "<pad>" + parser._task_prompt
     assert request["multi_modal_data"]["image"].size == (16, 20)
     assert vllm_runtime.engine.generate.call_args.kwargs["tokenization_kwargs"] == {"add_special_tokens": False}
+
+
+@pytest.mark.parametrize("explicit_opt_out", [False, True])
+def test_local_single_pass_graph_submits_picture_text_prompt(
+    vllm_runtime: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, explicit_opt_out: bool
+) -> None:
+    from nemo_retriever.common.params.models import ExtractParams, ParseParams
+    from nemo_retriever.graph.graph_pipeline_registry import get_node_kwargs
+    from nemo_retriever.graph.ingestor_runtime import build_graph
+    from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseGPUActor
+
+    monkeypatch.setattr("nemo_retriever.models.local.NemotronParse35", adapter_module.NemotronParse35)
+    monkeypatch.setattr(
+        "nemo_retriever.common.modality.parse.nemotron_parse35_postprocessing._postprocess_parse35_blocks",
+        lambda *args, **kwargs: [],
+    )
+    prefix = "</s><s><predict_bbox><predict_classes><output_markdown>"
+    disabled = prefix + "<predict_no_text_in_pic>"
+    params = ExtractParams(
+        method="nemotron_parse",
+        extract_text=True,
+        parse=ParseParams(task_prompt=disabled if explicit_opt_out else None),
+    )
+    graph = build_graph(extraction_mode="pdf", extract_params=params)
+    actor = NemotronParseGPUActor(**get_node_kwargs(graph, "NemotronParseActor"))
+    with BytesIO() as buffer:
+        Image.fromarray(_page()).save(buffer, format="PNG")
+        frame = pd.DataFrame({"page_image": [{"image_b64": base64.b64encode(buffer.getvalue()).decode()}]})
+    try:
+        actor.process(frame)
+        prompt = disabled if explicit_opt_out else prefix + "<predict_text_in_pic>"
+        assert vllm_runtime.engine.generate.call_args.args[0][0]["prompt"] == "<pad>" + prompt
+    finally:
+        actor.cleanup()
 
 
 def test_vllm_reports_length_limited_generation(vllm_runtime: SimpleNamespace) -> None:
