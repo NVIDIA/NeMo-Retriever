@@ -302,9 +302,9 @@ class _MultiTypeExtractBase(AbstractOperator):
 
         return grouped
 
-    def _run_parse_pipeline(self, batch_df: pd.DataFrame) -> pd.DataFrame:
+    def _run_parse_pipeline(self, batch_df: pd.DataFrame, *, pdf: bool = False) -> pd.DataFrame:
         extract_params = self.extract_params
-        parse_kwargs = build_parse_actor_kwargs(extract_params)
+        parse_kwargs = build_parse_actor_kwargs(extract_params, pdf=pdf)
         parse_actor = self._instantiate_resolved(NemotronParseActor, **parse_kwargs)
         try:
             return parse_actor.run(batch_df)
@@ -315,13 +315,17 @@ class _MultiTypeExtractBase(AbstractOperator):
 
     def _run_pdf_pipeline(self, batch_df: pd.DataFrame) -> pd.DataFrame:
         extract_params = self.extract_params
+        batch_df = DocToPdfConversionActor().run(batch_df)
+        if extract_params.parse is not None and extract_params.parse.pdf_model_path is not None:
+            batch_df = self._run_parse_pipeline(batch_df, pdf=True)
+            return self._maybe_chunk(batch_df, "pdf")
+
         split_actor = PDFSplitActor(
             split_params=PdfSplitParams(
                 start_page=getattr(extract_params, "start_page", None),
                 end_page=getattr(extract_params, "end_page", None),
             )
         )
-        batch_df = DocToPdfConversionActor().run(batch_df)
         batch_df = split_actor.run(batch_df)
 
         parse_mode = _parse_mode_enabled(extract_params)

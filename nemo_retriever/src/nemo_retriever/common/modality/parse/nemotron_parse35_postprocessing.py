@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from hashlib import sha256
 import importlib.util
 import logging
 from pathlib import Path
 import sys
 from threading import Lock
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
 
 from bs4 import BeautifulSoup
 
@@ -45,8 +46,18 @@ def _load_parse35_helpers() -> ModuleType:
             local_files_only=constants.HF_HUB_OFFLINE,
         )
     )
+    return _import_parse35_helpers(snapshot, f"_nrl_parse35_postprocessing_{revision}")
+
+
+def load_local_parse35_helpers(snapshot: Path) -> ModuleType:
+    """Load the helpers shipped alongside a local Parse checkpoint."""
+    snapshot = snapshot.resolve()
+    identity = sha256(str(snapshot).encode()).hexdigest()
+    return _import_parse35_helpers(snapshot, f"_nrl_parse35_local_{identity}")
+
+
+def _import_parse35_helpers(snapshot: Path, package_name: str) -> ModuleType:
     package_path = snapshot / "nemotron_parse" / "__init__.py"
-    package_name = f"_nrl_parse35_postprocessing_{revision}"
     with _IMPORT_LOCK:
         existing = sys.modules.get(package_name)
         if existing is not None:
@@ -71,7 +82,11 @@ def _load_parse35_helpers() -> ModuleType:
 
 
 def _postprocess_parse35_blocks(
-    raw_text: str, *, table_format: str = "HTML", document: dict[str, Any] | None = None
+    raw_text: str,
+    *,
+    table_format: str = "HTML",
+    document: dict[str, Any] | None = None,
+    format_table: Callable[..., str] | None = None,
 ) -> list[dict[str, Any]]:
     """Decode tagged model output and set the rendering of Table blocks.
 
@@ -89,20 +104,19 @@ def _postprocess_parse35_blocks(
     """
     if table_format not in ("HTML", "simple_html", "markdown", "latex"):
         raise ValueError("table_format must be HTML, simple_html, markdown, or latex.")
-    helpers = _load_parse35_helpers()
     if document is None:
-        document = helpers.postprocess_document(raw_text)
+        document = _load_parse35_helpers().postprocess_document(raw_text)
+    if format_table is None and table_format in ("markdown", "latex"):
+        format_table = _load_parse35_helpers().postprocessing.postprocess_text
     for warning in document.get("warnings", []):
         logger.warning("Parse 3.5 postprocessing: %s", warning["message"])
     blocks = document["blocks"]
     for block in blocks:
         if block["class"] != "Table":
             continue
-        if table_format in ("markdown", "latex"):
+        if format_table is not None and table_format in ("markdown", "latex"):
             try:
-                block["content"] = helpers.postprocessing.postprocess_text(
-                    block["text"], "Table", table_format=table_format
-                )
+                block["content"] = format_table(block["text"], "Table", table_format=table_format)
             except ValueError:
                 logger.warning("Keeping HTML for a Parse 3.5 table that could not be converted to Markdown.")
         elif table_format == "simple_html" and "<table" in block["content"].lower():

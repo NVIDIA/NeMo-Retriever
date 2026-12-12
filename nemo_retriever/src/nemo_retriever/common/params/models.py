@@ -584,6 +584,7 @@ class ParseParams(_ParamsModel):
         mode: Single (default), double, or triple full-page parsing. Multi-pass requires Parse 3.5.
         model: Model identifier; explicitly select ``nvidia/Nemotron-3.5-Parse``
             for a remote Parse 3.5 service.
+        pdf_model_path: Local PDF-capable Parse 3.5 model directory. Enables CUDA PDF input.
         invoke_url: Optional comma-separated remote service URLs; omit for local inference.
         api_key: Optional Parse-only credential, inheriting the extraction key when
             unset. Use ``NO_API_KEY`` to disable authentication for Parse only.
@@ -618,6 +619,11 @@ class ParseParams(_ParamsModel):
             "Parse model identifier. Local inference defaults to nvidia/Nemotron-3.5-Parse; remote 3.5 "
             "postprocessing requires that explicit identifier."
         ),
+    )
+    pdf_model_path: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Local Parse 3.5 weights, processor, and document helpers for CUDA PDF input.",
     )
     invoke_url: Optional[str] = Field(
         default=None, description="Optional comma-separated Parse endpoint URLs. Omit for local inference."
@@ -854,6 +860,21 @@ class ExtractParams(_ParamsModel):
                     if existing is not None and value != existing:
                         raise ValueError(f"parse.{nested} conflicts with {flat}; use one value for both.")
                     setattr(self, flat, value)
+            if self.parse.pdf_model_path is not None:
+                if self.method != "nemotron_parse" or self.chart_routing:
+                    raise ValueError("parse.pdf_model_path requires method='nemotron_parse' without chart_routing.")
+                if self.nemotron_parse_invoke_url or str(self.invoke_url or "").strip():
+                    raise ValueError("parse.pdf_model_path requires local inference.")
+                if self.parse.task_prompt is not None:
+                    raise ValueError(
+                        "PDF-native Parse uses the model's stage prompts; custom task_prompt is not supported."
+                    )
+                if self.nemotron_parse_dflash_tokens not in (None, "auto"):
+                    raise ValueError("PDF-native Parse uses Transformers and does not support DFlash2.")
+                page_image_requested = self.extract_page_as_image and "extract_page_as_image" in self.model_fields_set
+                if page_image_requested or self.extract_images or self.extract_nested_images:
+                    raise ValueError("PDF-native Parse does not produce page images or image crops.")
+                self.extract_page_as_image = False
             if self.parse.task_prompt is not None:
                 endpoints = validate_nemotron_parse_endpoint_list(
                     self.nemotron_parse_invoke_url or (self.invoke_url if not self.chart_routing else None)

@@ -156,9 +156,8 @@ silently select another extraction path.
 For local `nemotron_parse` extraction, omit `nemotron_parse_model` to use
 `nvidia/Nemotron-3.5-Parse` through in-process vLLM on a CUDA GPU with BF16
 weights. You can also select this checkpoint explicitly with
-`nemotron_parse_model="nvidia/Nemotron-3.5-Parse"`. Parse 3.5 is the only
-supported local Parse checkpoint. Do not configure an invoke URL for local
-inference. Install the local GPU and Parse dependencies with
+`nemotron_parse_model="nvidia/Nemotron-3.5-Parse"`. Omit the invoke URL for
+local inference. Install the local GPU and Parse dependencies with
 `pip install "nemo-retriever[local,nemotron-parse]"`.
 
 The following example uses the default local Parse 3.5 checkpoint with DFlash2
@@ -338,13 +337,14 @@ The following settings configure Parse independently of the OCR model.
 | --- | --- |
 | `mode` | Select `single` (default), `double`, or `triple`. Double and triple require full-page Parse 3.5. Refer to [Multi-pass parsing](#parse-35-multi-pass). |
 | `model`, `invoke_url` | Select the model and optional remote endpoint. Omit the URL for local inference. Parse 3.5 sampling and chart routing use `/v1/chat/completions` endpoints. |
+| `pdf_model_path` | Use a local PDF-capable checkpoint with model-side CUDA rendering. Refer to [Send PDF bytes directly to Parse 3.5](#parse-35-pdf-input). |
 | `api_key`, `request_timeout_s` | Override only Parse credentials and the positive request timeout. Unset values inherit extraction settings. `NO_API_KEY` disables authentication for Parse only. |
 | `table_format` | Select `HTML`, `simple_html`, `markdown`, or `latex`. Full-page Parse defaults to `HTML`; chart routing defaults to `simple_html`. |
-| `task_prompt` | Override the native Parse control-token prompt for single-pass full-page extraction or chart routing. The default, `None`, preserves the selected model's prompt. Double and triple modes require `None` and use the Hugging Face stage prompts. |
+| `task_prompt` | Override the native Parse control-token prompt for single-pass image-based extraction or chart routing. The default, `None`, preserves the selected model's prompt. Direct PDF input and double and triple modes use the document parser's stage prompts. |
 | `temperature`, `repetition_penalty`, `top_k`, `top_p`, `seed`, `max_tokens` | Override generation settings for local Parse 3.5 or a Parse 3.5 chat-completions endpoint. In double and triple modes, overrides affect only the full-page stage. Legacy models retain their defaults. |
 
-To include text inside pictures, pass the complete control-token prompt.
-This setting applies to single-pass full-page Parse and chart routing.
+To include text inside pictures on the single-pass image-based path or in
+chart routing, pass the complete control-token prompt.
 
 ```python
 parse = ParseParams(
@@ -385,6 +385,52 @@ If an edit makes region positions or identities ambiguous, collapse and
 Markdown export raise `ValueError`. Edit the original extraction fields and
 collapse them again to resolve the ambiguity.
 
+#### Send PDF bytes directly to Parse 3.5 { #parse-35-pdf-input }
+
+Set `ParseParams.pdf_model_path` with `method="nemotron_parse"` to use a
+local PDF-capable Parse 3.5 checkpoint. The library passes each complete PDF
+to the model's document parser and returns page-level results. The model
+renders pages on CUDA. This path bypasses the library's PDFium stages.
+
+Provide a trusted local checkpoint directory containing the weights,
+configuration, processor, and PDF-capable `nemotron_parse` Python package.
+The directory must be accessible to each worker because the adapter loads
+and executes the checkpoint's Python code. Set `CUDA_PDF_RENDERER_LIBRARY` to
+a CUDA renderer that supports document sessions on each worker. Double and
+triple modes also require region rendering. The PDF input path requires
+logical CUDA device 0 and uses the local Transformers backend.
+Leave the invoke URL and `task_prompt` unset. Use
+`nemotron_parse_dflash_tokens="auto"` or `None` for regular decoding.
+
+Direct PDF input produces structured content. Leave `extract_page_as_image`,
+`extract_images`, and `extract_nested_images` unset or set them to `False`.
+For PDF image embeddings, use an extraction path that returns page images.
+
+The following example extracts a PDF with model-side rendering at 150 dots
+per inch.
+
+```python
+from nemo_retriever import create_ingestor
+from nemo_retriever.common.params import ExtractParams, ParseParams
+
+result = (
+    create_ingestor(run_mode="inprocess")
+    .files(["report.pdf"])
+    .extract(
+        ExtractParams(
+            method="nemotron_parse",
+            dpi=150,
+            parse=ParseParams(pdf_model_path="/path/to/pdf-capable-parse-model"),
+        )
+    )
+    .ingest()
+)
+```
+
+Select `mode="double"` or `mode="triple"` to refine table and chart regions
+with additional renders from the PDF. Use the same extraction flags and
+table formats as the image-based Parse path.
+
 #### Multi-pass parsing { #parse-35-multi-pass }
 
 Set `ParseParams.mode` to refine table and chart regions with the pinned
@@ -405,13 +451,13 @@ They support local vLLM, with DFlash2 enabled by default, and remote
 `model="nvidia/Nemotron-3.5-Parse"`. Native `/v1/parse` endpoints, legacy
 models, chart routing, and any non-`None` task prompt are rejected.
 The hosted NVIDIA Build tool-call endpoint does not support these modes.
-Direct Transformers inference does not support multi-pass parsing.
+The local [PDF input path](#parse-35-pdf-input) also supports double and
+triple modes through the model's document parser.
 
 Multi-pass parsing uses the Hugging Face stage prompts. Its full-page prompt
-includes `<predict_text_in_pic>`, while single-pass parsing preserves the
-NRL default of `<predict_no_text_in_pic>`. Leave `task_prompt` unset or set it
-to `None` for double and triple modes. All non-`None` values are rejected,
-even when they match the Hugging Face full-page prompt.
+includes `<predict_text_in_pic>`. Single-pass image-based parsing uses
+`<predict_no_text_in_pic>` by default. Leave `task_prompt` unset or set it to
+`None` for double and triple modes.
 
 The following example runs local triple-pass extraction. Change `mode` to
 `"double"` to use double-pass extraction.
@@ -489,7 +535,7 @@ NRL retains its existing output routing, table formatting, and Markdown
 export, so exported Markdown can differ from the Hugging Face renderer.
 Matching inference settings alone does not establish benchmark score parity.
 
-Multi-pass diagnostics record the mode, request count, effective stage
+Multi-pass diagnostics for image input record the mode, request count, effective stage
 settings, and helper revision under `nemotron_parse_v1_2.multipass`. Failed
 or truncated stages follow the existing Parse batch-error behavior and
 identify the failing stage and completion reason when available. Multi-pass parsing does not

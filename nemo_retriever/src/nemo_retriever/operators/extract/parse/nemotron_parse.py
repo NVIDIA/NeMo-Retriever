@@ -3,22 +3,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Nemotron Parse pipeline stage for native multipart and legacy contracts.
+Nemotron Parse pipeline stage for PDF documents and page images.
 
-Runs the Nemotron Parse model on full page images to extract structured
+Runs the Nemotron Parse model on PDFs or full page images to extract structured
 document content (text, tables, charts, infographics) with optional Parse 3.5 crop refinement,
 replacing the page-elements → OCR multi-stage pipeline.
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from enum import Enum
 from importlib import import_module
 from itertools import cycle
 from threading import Lock
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlsplit
 
 import base64
@@ -168,6 +169,7 @@ def _route_parsed_elements(
     parse35: bool = False,
     parse35_document: dict[str, Any] | None = None,
     table_format: Optional[str] = None,
+    format_table: Callable[..., str] | None = None,
     ordered_regions: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
     """Split raw Nemotron Parse output by element class into pipeline channels.
@@ -183,7 +185,7 @@ def _route_parsed_elements(
         elements = [
             (block["class"], block["bbox"], block["content"])
             for block in _postprocess_parse35_blocks(
-                raw_text, table_format=table_format or "HTML", document=parse35_document
+                raw_text, table_format=table_format or "HTML", document=parse35_document, format_table=format_table
             )
         ]
     else:
@@ -433,6 +435,53 @@ def _parse35_multipass(
     return [parser.parse(Image.fromarray(image), mode=mode) for image in images]
 
 
+def _parse_pdf_documents(
+    batch_df: pd.DataFrame, parser: Any, *, dpi: int, mode: str
+) -> tuple[pd.DataFrame, dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    """Send each whole PDF to the model and expand its results into NRL page rows."""
+    if batch_df.empty:
+        return batch_df.drop(columns="bytes", errors="ignore"), {}, []
+
+    rows: list[dict[str, Any]] = []
+    documents: dict[int, dict[str, Any]] = {}
+    parse_metadata: list[dict[str, Any]] = []
+    for source in batch_df.to_dict("records"):
+        pdf = source.pop("bytes", None)
+        path = source.get("path")
+        source_metadata = source.pop("metadata", None)
+        metadata = {"source_path": path, **(source_metadata if isinstance(source_metadata, dict) else {})}
+        result_metadata: dict[str, Any] = {"timing": None, "error": None}
+        try:
+            if not metadata.get("error"):
+                if not isinstance(pdf, (bytes, bytearray, memoryview)) or not pdf:
+                    raise ValueError("Expected nonempty PDF bytes.")
+                pages = parser.parse_pdf(bytes(pdf), mode=mode, dpi=dpi, raster_backend="cuda")
+                if not pages or any(page["page_index"] != index for index, page in enumerate(pages)):
+                    raise ValueError("Expected PDF parse results in zero-based document order.")
+
+                for page in pages:
+                    page_number = page["page_index"] + 1
+                    documents[len(rows)] = page
+                    rows.append(
+                        {
+                            **source,
+                            "page_number": page_number,
+                            "source_id": f"{path}_{page_number}",
+                            "metadata": {**metadata, "dpi": dpi},
+                        }
+                    )
+                    parse_metadata.append({"timing": None, "error": None})
+                continue
+        except Exception as exc:
+            logger.warning("Warning: Nemotron Parse PDF failed: path=%s %s", path, exc, exc_info=exc)
+            result_metadata = _error_payload(stage="nemotron_parse_pdf", exc=exc)
+            result_metadata["completion"] = _completion(failed=True)
+
+        rows.append({**source, "page_number": 0, "source_id": f"{path}_0", "metadata": metadata})
+        parse_metadata.append(result_metadata)
+    return pd.DataFrame(rows), documents, parse_metadata
+
+
 def nemotron_parse_pages(
     batch_df: Any,
     *,
@@ -451,11 +500,15 @@ def nemotron_parse_pages(
     task_prompt: Optional[str] = None,
     remote_retry: RemoteRetryParams | None = None,
     nim_client: NIMClient | None = None,
+    pdf_parser: Any = None,
+    pdf_dpi: int = 200,
+    pdf_table_formatter: Callable[..., str] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Run Nemotron Parse on full page images.
+    """Run Nemotron Parse on full page images or whole PDFs with a CUDA document parser.
 
-    Single mode makes one call per page; double/triple delegate refinement to HF.
+    PDF input delegates document parsing to the checkpoint's CUDA parser.
+    For image input, single mode makes one call per page and double/triple delegate refinement to HF.
     Multi-pass sampling overrides affect only the full-page stage. The structured output is
     split by element class (Text, Table, Chart, Picture, …) and routed to
     the corresponding pipeline content columns (``table``, ``chart``,
@@ -473,8 +526,8 @@ def nemotron_parse_pages(
     Unset single-pass settings retain the selected backend's defaults.
     Unsupported models or endpoints raise ValueError before inference.
     With no format selection, legacy models retain Markdown tables.
-    ``task_prompt=None`` preserves the default prompt with picture text disabled.
-    An explicit prompt takes precedence.
+    For image input, ``task_prompt=None`` preserves the default prompt with picture text disabled.
+    An explicit prompt takes precedence on supported image paths. PDF input uses the document parser's prompts.
     An explicit format requires an identified Parse 3.5 model; invalid selections
     raise ``ValueError`` before inference.
 
@@ -504,7 +557,11 @@ def nemotron_parse_pages(
     invoke_url = str(invoke_url or "").strip() or str(kwargs.get("nemotron_parse_invoke_url") or "").strip()
     use_remote = bool(invoke_url)
     selected_model = nemotron_parse_model
-    if not use_remote and selected_model is None:
+    if pdf_parser is not None:
+        if use_remote:
+            raise ValueError("PDF-native Parse requires local inference.")
+        selected_model = NEMOTRON_PARSE35_MODEL
+    elif not use_remote and selected_model is None:
         selected_model = getattr(model, "model_name", None)
     parse35 = _is_parse35_model(selected_model)
     if nemotron_parse_table_format is not None:
@@ -527,8 +584,15 @@ def nemotron_parse_pages(
         task_prompt = NEMOTRON_PARSE_DEFAULT_TASK_PROMPT
     if use_remote:
         validate_nemotron_parse_endpoint_list(invoke_url)
-    if not use_remote and model is None:
+    if not use_remote and model is None and pdf_parser is None:
         raise ValueError("A local `model` is required when `invoke_url` is not provided.")
+
+    t0_total = time.perf_counter()
+    pdf_pages: dict[int, dict[str, Any]] = {}
+    if pdf_parser is not None:
+        batch_df, pdf_pages, all_meta = _parse_pdf_documents(batch_df, pdf_parser, dpi=pdf_dpi, mode=parse_mode)
+    else:
+        all_meta = [{"timing": None, "error": None} for _ in range(len(batch_df))]
 
     n_rows = len(batch_df)
     all_table: List[List[Dict[str, Any]]] = [[] for _ in range(n_rows)]
@@ -536,10 +600,6 @@ def nemotron_parse_pages(
     all_infographic: List[List[Dict[str, Any]]] = [[] for _ in range(n_rows)]
     all_text: List[Optional[str]] = [None] * n_rows
     all_ordered_regions: List[Optional[List[Dict[str, Any]]]] = [None] * n_rows
-    all_meta: List[Dict[str, Any]] = [{"timing": None, "error": None} for _ in range(n_rows)]
-
-    t0_total = time.perf_counter()
-
     # -- Phase 1: collect page images that need inference ----------------
     batch_indices: List[int] = []  # index into batch_df
     batch_images: List[Any] = []  # numpy arrays (local) or b64 strings (remote)
@@ -579,7 +639,16 @@ def nemotron_parse_pages(
     contract: _ResolvedNemotronParseContract | None = None
     native_parse = False
     documents: list[dict[str, Any]] = []
-    if batch_images:
+    if pdf_parser is not None:
+        batch_indices = list(pdf_pages)
+        documents = list(pdf_pages.values())
+        raw_texts = [document["raw_out"] for document in documents]
+        outcomes = []
+        for idx, document in pdf_pages.items():
+            fullpage = document["stages"]["fullpage"]
+            outcomes.append((fullpage["finish_reason"], fullpage["usage"].get("completion_tokens")))
+            all_meta[idx]["raster_backend"] = document["raster_backend"]
+    elif batch_images:
         try:
             if parse_mode != "single":
                 from nemo_retriever.models.hf_model_registry import get_hf_revision
@@ -765,6 +834,7 @@ def nemotron_parse_pages(
                     "parse35_document": documents[pos] if documents else None,
                     "table_format": nemotron_parse_table_format,
                     "ordered_regions": ordered_regions if parse35 else None,
+                    "format_table": pdf_table_formatter,
                 }
                 if not uses_tool_call_routing
                 else {}
@@ -856,6 +926,8 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
         parse_sampling_params: Optional[Dict[str, Any]] = None,
         nemotron_parse_dflash_tokens: int | Literal["auto"] | None = "auto",
         parse_mode: str = "single",
+        pdf_model_path: str | None = None,
+        pdf_dpi: int = 200,
         invoke_url: Optional[str] = None,
         api_key: Optional[str] = None,
         request_timeout_s: float = 120.0,
@@ -870,10 +942,20 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
         self._nemotron_parse_model = nemotron_parse_model
         self._nemotron_parse_table_format = nemotron_parse_table_format
         self._parse_sampling_params = dict(parse_sampling_params or {})
+        self._pdf_model_path = pdf_model_path
+        self._pdf_dpi = pdf_dpi
+        self._pdf_parser = None
+        self._pdf_table_formatter = None
+        if self._pdf_model_path is not None:
+            if self._invoke_url or task_prompt is not None or nemotron_parse_dflash_tokens not in (None, "auto"):
+                raise ValueError(
+                    "PDF-native Parse requires local Transformers inference with the model's stage prompts."
+                )
         self._nemotron_parse_dflash_tokens = resolve_nemotron_parse_dflash_tokens(
             nemotron_parse_dflash_tokens,
             model_id=nemotron_parse_model,
             invoke_url=self._invoke_url,
+            backend="transformers" if self._pdf_model_path is not None else "vllm",
         )
         validate_nemotron_parse_endpoint_list(self._invoke_url)
         self._api_key = api_key
@@ -888,7 +970,7 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
             remote_max_429_retries=int(remote_max_429_retries),
         )
         self._model = None
-        self._model_lock = threading.Lock()
+        self._model_lock = threading.RLock()
         if self._invoke_url:
             self._nim_client = NIMClient(max_pool_workers=int(remote_max_pool_workers))
         else:
@@ -919,6 +1001,16 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
             )
         from nemo_retriever.models.local import NemotronParse35
 
+        if self._pdf_model_path is not None:
+            model = NemotronParse35(device="cuda:0", backend="transformers", model_path=self._pdf_model_path)
+            try:
+                self._pdf_parser, self._pdf_table_formatter = model.create_pdf_parser(self._parse_sampling_params)
+            except BaseException:
+                model.unload()
+                raise
+            self._model = model
+            return
+
         model_kwargs: Dict[str, Any] = {
             "task_prompt": self._task_prompt if self._task_prompt is not None else NEMOTRON_PARSE_DEFAULT_TASK_PROMPT,
             "backend": "vllm",
@@ -935,31 +1027,39 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
     def cleanup(self) -> None:
         """Shut down the local engine and its event-loop thread; repeated calls are safe."""
         with self._model_lock:
+            if self._pdf_parser is not None:
+                self._pdf_parser.close()
+                self._pdf_parser = self._pdf_table_formatter = None
             if self._model is not None:
                 self._model.unload()
                 self._model = None
 
     def process(self, data: Any, **kwargs: Any) -> Any:
-        self._ensure_model()
-        return nemotron_parse_pages(
-            data,
-            model=self._model,
-            invoke_url=self._invoke_url,
-            nemotron_parse_model=self._nemotron_parse_model,
-            nemotron_parse_table_format=self._nemotron_parse_table_format,
-            parse_sampling_params=self._parse_sampling_params,
-            parse_mode=self._parse_mode,
-            api_key=self._api_key,
-            request_timeout_s=self._request_timeout_s,
-            task_prompt=self._task_prompt,
-            extract_text=self._extract_text,
-            extract_tables=self._extract_tables,
-            extract_charts=self._extract_charts,
-            extract_infographics=self._extract_infographics,
-            remote_retry=self._remote_retry,
-            nim_client=self._nim_client,
-            **kwargs,
-        )
+        # Keep the model's PDF prefetch memory budget scoped to one active document per GPU actor.
+        with self._model_lock if self._pdf_model_path is not None else nullcontext():
+            self._ensure_model()
+            return nemotron_parse_pages(
+                data,
+                model=self._model,
+                invoke_url=self._invoke_url,
+                nemotron_parse_model=self._nemotron_parse_model,
+                nemotron_parse_table_format=self._nemotron_parse_table_format,
+                parse_sampling_params=self._parse_sampling_params,
+                parse_mode=self._parse_mode,
+                pdf_parser=self._pdf_parser,
+                pdf_dpi=self._pdf_dpi,
+                pdf_table_formatter=self._pdf_table_formatter,
+                api_key=self._api_key,
+                request_timeout_s=self._request_timeout_s,
+                task_prompt=self._task_prompt,
+                extract_text=self._extract_text,
+                extract_tables=self._extract_tables,
+                extract_charts=self._extract_charts,
+                extract_infographics=self._extract_infographics,
+                remote_retry=self._remote_retry,
+                nim_client=self._nim_client,
+                **kwargs,
+            )
 
     def postprocess(self, data: Any, **kwargs: Any) -> Any:
         return data
@@ -1120,6 +1220,8 @@ class NemotronParseActor(ArchetypeOperator):
         parse_sampling_params: Optional[Dict[str, Any]] = None,
         nemotron_parse_dflash_tokens: int | Literal["auto"] | None = "auto",
         parse_mode: str = "single",
+        pdf_model_path: str | None = None,
+        pdf_dpi: int = 200,
         invoke_url: Optional[str] = None,
         api_key: Optional[str] = None,
         request_timeout_s: float = 120.0,
@@ -1129,6 +1231,10 @@ class NemotronParseActor(ArchetypeOperator):
         remote_max_429_retries: int = 5,
         **kwargs: Any,
     ) -> None:
+        if pdf_model_path is not None:
+            if str(nemotron_parse_invoke_url or "").strip() or str(invoke_url or "").strip():
+                raise ValueError("PDF-native Parse requires local inference.")
+            kwargs.update(pdf_model_path=pdf_model_path, pdf_dpi=pdf_dpi)
         resolve_nemotron_parse_dflash_tokens(
             nemotron_parse_dflash_tokens,
             model_id=nemotron_parse_model,

@@ -2,11 +2,13 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned Transformers and vLLM implementations of local Parse 3.5 inference."""
+"""Transformers and vLLM implementations of local Parse 3.5 inference."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import import_module
+import os
 from pathlib import Path
 import threading
 from typing import Any, Literal, Sequence
@@ -51,7 +53,7 @@ class ParsePageResult:
 class NemotronParse35(BaseModel):
     """Parse page images with the checkpoint's native Transformers or vLLM backend.
 
-    Weights and custom code are loaded lazily from an immutable registry revision.
+    By default, weights and custom code load lazily from an immutable registry revision.
     The vLLM backend submits each batch to one asynchronous engine, so concurrent
     callers share its scheduler. Transformers converts and generates pages
     sequentially. The vLLM backend registers the
@@ -67,6 +69,7 @@ class NemotronParse35(BaseModel):
         backend: Literal["transformers", "vllm"] = "vllm",
         dflash_tokens: int | Literal["auto"] | None = "auto",
         sampling_params: dict[str, Any] | None = None,
+        model_path: str | None = None,
     ) -> None:
         """Configure a lazy BF16 parser without loading weights.
 
@@ -86,6 +89,7 @@ class NemotronParse35(BaseModel):
             sampling_params: Optional vLLM overrides for ``temperature``, ``top_k``,
                 ``top_p``, ``repetition_penalty``, and ``seed``. Defaults retain
                 greedy decoding. Available only with backend="vllm".
+            model_path: Optional local checkpoint directory for the Transformers backend.
 
         Raises:
             ValueError: If max_tokens is not positive, the backend is unsupported,
@@ -97,6 +101,8 @@ class NemotronParse35(BaseModel):
             raise ValueError("max_tokens must be positive.")
         if backend not in ("transformers", "vllm"):
             raise ValueError(f"Unsupported Parse 3.5 backend: {backend}")
+        if model_path is not None and backend != "transformers":
+            raise ValueError("A local PDF-capable checkpoint requires the Transformers backend.")
         self._dflash_tokens = resolve_nemotron_parse_dflash_tokens(dflash_tokens, backend=backend)
         self._device = torch.device(device)
         if backend == "vllm" and (self._device.type != "cuda" or self._device.index not in (None, 0)):
@@ -109,6 +115,7 @@ class NemotronParse35(BaseModel):
         self._sampling_params = dict(sampling_params or {})
         self._backend = backend
         self._hf_cache_dir = hf_cache_dir
+        self._model_path = Path(model_path).expanduser().resolve() if model_path is not None else None
         self._task_prompt = task_prompt
         self._max_tokens = max_tokens
         self._model: Any = None
@@ -135,16 +142,19 @@ class NemotronParse35(BaseModel):
                     f"Nemotron 3.5 Parse requested unavailable CUDA device {self._device}. "
                     'Select a visible CUDA device or explicitly select device="cpu".'
                 )
-        from huggingface_hub import snapshot_download
+        if self._model_path is None:
+            from huggingface_hub import snapshot_download
 
-        cache_dir = configure_global_hf_cache_base(self._hf_cache_dir)
-        snapshot = snapshot_download(
-            NEMOTRON_PARSE35_MODEL,
-            revision=get_hf_revision(NEMOTRON_PARSE35_MODEL),
-            cache_dir=cache_dir,
-            allow_patterns=["*.json", "*.py", "*.safetensors", "*.jinja", "*.model", "*.txt"],
-            ignore_patterns=["dflash2/*"] if self._dflash_tokens is None else None,
-        )
+            cache_dir = configure_global_hf_cache_base(self._hf_cache_dir)
+            snapshot = snapshot_download(
+                NEMOTRON_PARSE35_MODEL,
+                revision=get_hf_revision(NEMOTRON_PARSE35_MODEL),
+                cache_dir=cache_dir,
+                allow_patterns=["*.json", "*.py", "*.safetensors", "*.jinja", "*.model", "*.txt"],
+                ignore_patterns=["dflash2/*"] if self._dflash_tokens is None else None,
+            )
+        else:
+            snapshot = str(self._model_path)
         if self._backend == "vllm":
             self._load_vllm(snapshot)
             return
@@ -167,9 +177,26 @@ class NemotronParse35(BaseModel):
         self._processor = processor
         self._generation_config = generation_config
 
-    def _load_vllm(self, snapshot: str) -> None:
-        import os
+    def create_pdf_parser(self, sampling: dict[str, Any]) -> tuple[Any, Any]:
+        """Build a CUDA document parser and its table formatter from local model assets."""
+        from nemo_retriever.common.modality.parse.nemotron_parse35_postprocessing import load_local_parse35_helpers
 
+        if self._model_path is None:
+            raise ValueError("PDF-native Parse requires a local model directory.")
+        if not os.environ.get("CUDA_PDF_RENDERER_LIBRARY"):
+            raise RuntimeError("Set CUDA_PDF_RENDERER_LIBRARY to a CUDA PDF renderer with document session support.")
+        helpers = load_local_parse35_helpers(self._model_path)
+        inference = import_module(f"{helpers.__name__}.inference")
+        if not callable(getattr(inference.DocumentParser, "parse_pdf", None)):
+            raise ValueError("The local Parse model must provide DocumentParser.parse_pdf.")
+        self._ensure_model()
+        backend = inference.TransformersBackend(self._model, self._processor, self._generation_config)
+        if not backend.supports_cuda_raster:
+            raise RuntimeError("PDF-native Parse requires a CUDA-capable processor on logical device cuda:0.")
+        parser = inference.DocumentParser(backend=backend, fullpage=inference.GenerationSettings(**sampling))
+        return parser, helpers.postprocessing.postprocess_text
+
+    def _load_vllm(self, snapshot: str) -> None:
         from nemo_retriever.models.inference.nemotron_parse35_vllm import (
             PARSE35_SNAPSHOT_ENV,
             register_nemotron_parse35_vllm,
@@ -445,7 +472,7 @@ class NemotronParse35(BaseModel):
     def unload(self) -> None:
         """Shut down vLLM workers or release Transformers tensors explicitly.
 
-        Subsequent inference reloads the pinned checkpoint. Repeated calls are safe.
+        Subsequent inference reloads the checkpoint. Repeated calls are safe.
 
         Returns:
             None.

@@ -905,8 +905,7 @@ def build_graph(
             split_config=split_config,
         )
     else:
-        graph = Graph()
-        graph = graph >> DocToPdfConversionActor() >> PDFSplitActor()
+        graph = Graph() >> DocToPdfConversionActor()
 
         tuning = _batch_tuning(extract_params)
         parse_mode = extract_params.method == "nemotron_parse" or (
@@ -917,16 +916,18 @@ def build_graph(
             and (_positive(getattr(tuning, "nemotron_parse_batch_size", None)) is not None)
         )
 
-        extract_kwargs = build_pdf_extraction_kwargs(extract_params)
-
+        parse_kwargs = build_parse_actor_kwargs(extract_params, pdf=True) if parse_mode else {}
+        pdf_native = "pdf_model_path" in parse_kwargs
+        if not pdf_native:
+            graph = graph >> PDFSplitActor()
         if parse_mode:
-            # PDF extraction renders pages to images required by Nemotron Parse.
-            extract_kwargs["extract_page_as_image"] = True
-            graph = graph >> PDFExtractionActor(**extract_kwargs)
-
-            parse_kwargs = build_parse_actor_kwargs(extract_params)
+            if not pdf_native:
+                extract_kwargs = build_pdf_extraction_kwargs(extract_params)
+                extract_kwargs["extract_page_as_image"] = True
+                graph = graph >> PDFExtractionActor(**extract_kwargs)
             graph = graph >> NemotronParseActor(**parse_kwargs)
         else:
+            extract_kwargs = build_pdf_extraction_kwargs(extract_params)
             detect_kwargs: dict[str, Any] = {"extract_infographics": bool(extract_params.extract_infographics)}
             if extract_params.page_elements_invoke_url:
                 detect_kwargs["page_elements_invoke_url"] = extract_params.page_elements_invoke_url

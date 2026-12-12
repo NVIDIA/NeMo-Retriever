@@ -238,7 +238,7 @@ def _build_embed_batch_tuning(
     return BatchTuningParams(**tuning_kwargs) if tuning_kwargs else None
 
 
-def build_parse_actor_kwargs(params: Any, *, chart_routing: bool = False) -> dict[str, Any]:
+def build_parse_actor_kwargs(params: Any, *, chart_routing: bool = False, pdf: bool = False) -> dict[str, Any]:
     """Translate extraction options for full-page Parse or chart-crop actors.
 
     Parse-specific connection and sampling options override shared extraction
@@ -271,6 +271,10 @@ def build_parse_actor_kwargs(params: Any, *, chart_routing: bool = False) -> dic
         kwargs["nemotron_parse_table_format"] = params.nemotron_parse_table_format
     parse = params.parse
     if parse is not None:
+        if pdf and parse.pdf_model_path is not None:
+            if params.extract_page_as_image or params.extract_images or params.extract_nested_images:
+                raise ValueError("PDF-native Parse does not produce page images or image crops.")
+            kwargs.update(pdf_model_path=parse.pdf_model_path, pdf_dpi=params.dpi)
         if parse.mode != "single":
             kwargs["parse_mode"] = parse.mode
         if parse.task_prompt is not None:
