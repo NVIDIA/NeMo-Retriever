@@ -37,7 +37,6 @@ SAVE_TIMEOUT_S = 45.0
 SEARCH_TIMEOUT_S = 30.0
 EMBED_REQUEST_TIMEOUT_S = 20.0
 COMPACT_EVERY = 100  # each save adds a LanceDB fragment; compacting keeps search from scanning thousands of them
-QUERY_MAX_TOKENS = 8192  # the fact budget, so a long query is embedded whole rather than split at 128 tokens
 
 Embed = Callable[[str], list[float]]
 R = TypeVar("R")
@@ -149,10 +148,7 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
     from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor as GPUEmbedActor
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 
-    update: dict[str, object] = {"api_key": resolve_remote_api_key(params.api_key)}
-    if "query_max_length" not in params.model_fields_set:
-        update["query_max_length"] = QUERY_MAX_TOKENS
-    params = params.model_copy(update=update)
+    params = params.model_copy(update={"api_key": resolve_remote_api_key(params.api_key)})
     close: Callable[[], None] = lambda: None
     if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is GPUEmbedActor:
         warm_local_models({"stages": [], "embed": build_embed_kwargs(params)})  # both embedders share this model

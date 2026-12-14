@@ -780,7 +780,7 @@ Keys are stored exactly as given. Facts persist in the directory or URI that you
 
 The server embeds on the local GPU when one is available. Otherwise, it calls the hosted NVIDIA embedding endpoint with the `NVIDIA_API_KEY` environment variable. To choose the model or endpoint, pass `--model-name` or `--embed-invoke-url`. Each hosted embedding request times out after 20 seconds. A `save` that takes longer than 45 seconds or a `search` that takes longer than 30 seconds returns a tool error, so the agent does not wait on a stalled call. A save that times out can still finish afterward.
 
-A fact or query longer than the embedding model's input limit returns an error rather than being split.
+A fact longer than the embedding model's input limit, or a query longer than `EmbedParams.query_max_length` (128 tokens by default), returns an error rather than being split.
 
 To use memory from Python, call `nemo_retriever.memory.open_memory(uri, EmbedParams())`. It returns a `Memory` with the same `save(text, key=None)` and `search(query, top_k=10)` methods. Use it in a `with` block, or call `close()`, to unload the local embedding model.
 
