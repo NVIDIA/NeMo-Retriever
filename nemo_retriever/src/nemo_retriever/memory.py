@@ -108,7 +108,7 @@ class Memory:
         ]
 
 
-def nrl_embedder(params: EmbedParams, lock: threading.Lock) -> Embed:
+def nrl_embedder(params: EmbedParams, lock: contextlib.AbstractContextManager[object]) -> Embed:
     """Embed one text with the NRL embed operator, which uses the local GPU model or the hosted endpoint."""
     from nemo_retriever.common.vdb.records import embedding_vector
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
@@ -150,10 +150,11 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
 
     params = params.model_copy(update={"api_key": resolve_remote_api_key(params.api_key)})
     close: Callable[[], None] = lambda: None
+    lock: contextlib.AbstractContextManager[object] = contextlib.nullcontext()  # hosted calls run concurrently
     if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is GPUEmbedActor:
         warm_local_models({"stages": [], "embed": build_embed_kwargs(params)})  # both embedders share this model
         close = functools.partial(_unload_local_model, get_warmed_model("embed"))
-    lock = threading.Lock()
+        lock = threading.Lock()  # one local model; passage and query calls take turns
     return Memory(
         uri,
         passage=nrl_embedder(params.model_copy(update={"input_type": "passage"}), lock),
