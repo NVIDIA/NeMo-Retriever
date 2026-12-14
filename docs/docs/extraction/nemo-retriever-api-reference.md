@@ -782,7 +782,7 @@ The server embeds on the local GPU when one is available. Otherwise, it calls th
 
 A fact longer than the embedding model's input limit, or a query longer than `EmbedParams.query_max_length` (128 tokens by default), returns an error rather than being split.
 
-To use memory from Python, call `nemo_retriever.memory.open_memory(uri, EmbedParams())`. It returns a `Memory` with the same `save(text, key=None)` and `search(query, top_k=10)` methods. Use it in a `with` block, or call `close()`, to unload the local embedding model.
+To use memory from Python, call `nemo_retriever.memory.open_memory(uri, EmbedParams())`. It returns a `Memory` with the same `save(text, key=None)` and `search(query, top_k=10)` methods. Use it in a `with` block, or call `close()`, to unload the local embedding model. On a GPU, call it under `if __name__ == "__main__":`, because the local model starts a worker process.
 
 ## Persisted graphs are trusted configuration { #persisted-graphs-are-trusted-configuration }
 
