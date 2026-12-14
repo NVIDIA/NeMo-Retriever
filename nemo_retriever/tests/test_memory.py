@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -96,6 +98,26 @@ def test_reopening_with_a_different_dimension_fails(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="schema"):
         open_fake(tmp_path, dim=DIM * 2)
+
+
+def test_with_block_closes_the_memory(tmp_path: Path) -> None:
+    closed: list[bool] = []
+    with Memory(str(tmp_path), passage=bag_of_words, query=bag_of_words, close=lambda: closed.append(True)):
+        pass
+
+    assert closed == [True]
+
+
+def test_text_the_operator_splits_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nemo_retriever.common.params import EmbedParams
+    from nemo_retriever.operators.embed import operators
+
+    monkeypatch.setattr(
+        operators, "_BatchEmbedActor", lambda params: lambda df: pd.DataFrame({"embedding": [[1.0]] * 2})
+    )
+
+    with pytest.raises(ValueError, match="too long"):
+        memory.nrl_embedder(EmbedParams(), threading.Lock())("a long fact")
 
 
 def test_server_exposes_only_save_and_search(tmp_path: Path) -> None:

@@ -36,6 +36,7 @@ SAVE_TIMEOUT_S = 45.0
 SEARCH_TIMEOUT_S = 30.0
 EMBED_REQUEST_TIMEOUT_S = 20.0
 COMPACT_EVERY = 100  # each save adds a LanceDB fragment; compacting keeps search from scanning thousands of them
+QUERY_MAX_TOKENS = 8192  # the fact budget, so a long query is embedded whole rather than split at 128 tokens
 
 Embed = Callable[[str], list[float]]
 R = TypeVar("R")
@@ -50,10 +51,13 @@ class Hit(TypedDict):
 
 
 class Memory:
-    """Facts in one LanceDB table at ``uri``. ``passage`` embeds saved text and ``query`` embeds searches."""
+    """Facts in one LanceDB table at ``uri``. ``passage`` embeds saved text and ``query`` embeds searches.
 
-    def __init__(self, uri: str, passage: Embed, query: Embed) -> None:
-        self._passage, self._query = passage, query
+    ``close`` releases what the embedders hold. Calling ``close()`` or leaving a ``with`` block runs it.
+    """
+
+    def __init__(self, uri: str, passage: Embed, query: Embed, close: Callable[[], None] = lambda: None) -> None:
+        self._passage, self._query, self.close = passage, query, close
         self._lock = threading.Lock()
         dim = len(passage("warm up"))  # loads the model now, so a ready server has a loaded model
         query("warm up")
@@ -69,6 +73,12 @@ class Memory:
         # Raises ValueError when the stored table was written with a model of another dimension.
         self._table = lancedb.connect(uri).create_table(TABLE, schema=schema, exist_ok=True)
         self._seq = int(pc.max(self._table.to_lance().to_table(columns=["seq"])["seq"]).as_py() or 0)
+
+    def __enter__(self) -> Memory:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def save(self, text: str, key: str | None = None) -> str:
         """Store ``text`` under ``key`` and return the key. Without a key, the key is a hash of the text."""
@@ -108,6 +118,8 @@ def nrl_embedder(params: EmbedParams, lock: threading.Lock) -> Embed:
     def embed(text: str) -> list[float]:
         with lock:
             out = operator(pd.DataFrame({params.text_column: [text]}))
+        if len(out) != 1:  # the operator splits text over the model's input limit; one part would drop the rest
+            raise ValueError(f"The text is too long to embed whole ({len(out)} parts). Use a shorter text.")
         vector = embedding_vector(out[params.output_column].iloc[0])
         if not vector:
             raise RuntimeError("The embedding model returned no vector. Check the model or endpoint and its logs.")
@@ -117,21 +129,38 @@ def nrl_embedder(params: EmbedParams, lock: threading.Lock) -> Embed:
 
 
 def open_memory(uri: str, params: EmbedParams) -> Memory:
-    """Open the memory at ``uri``, loading the local embedding model once when it runs on this machine's GPU."""
+    """Open the memory at ``uri``, embedding on this machine's GPU when it has one, else at the hosted endpoint.
+
+    Args:
+        uri: LanceDB directory or URI that stores the facts.
+        params: Embedding model and endpoint. The API key defaults to ``NVIDIA_API_KEY``.
+
+    Returns:
+        A ready memory. Close it, or use it in a ``with`` block, to unload the local model.
+
+    Raises:
+        ValueError: The stored facts were embedded with a model of another dimension.
+        RuntimeError: The hosted endpoint needs an API key, or the model returned no vector.
+    """
     from nemo_retriever.common.remote_auth import resolve_remote_api_key
     from nemo_retriever.models.inference.shared import build_embed_kwargs
     from nemo_retriever.models.warmup_registry import warm_local_models
     from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor as GPUEmbedActor
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 
-    params = params.model_copy(update={"api_key": resolve_remote_api_key(params.api_key)})
+    params = params.model_copy(
+        update={"api_key": resolve_remote_api_key(params.api_key), "query_max_length": QUERY_MAX_TOKENS}
+    )
+    close: Callable[[], None] = lambda: None
     if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is GPUEmbedActor:
         warm_local_models({"stages": [], "embed": build_embed_kwargs(params)})  # both embedders share this model
+        close = _unload_local_model
     lock = threading.Lock()
     return Memory(
         uri,
         passage=nrl_embedder(params.model_copy(update={"input_type": "passage"}), lock),
         query=nrl_embedder(params.model_copy(update={"input_type": "query"}), lock),
+        close=close,
     )
 
 
@@ -179,9 +208,10 @@ def create_server(memory: Memory) -> FastMCP:
 
 
 def _unload_local_model() -> None:
-    from nemo_retriever.models.warmup_registry import get_warmed_model
+    from nemo_retriever.models.warmup_registry import clear_warmed_models, get_warmed_model
 
     unload = getattr(get_warmed_model("embed"), "unload", None)
+    clear_warmed_models()  # a later open warms a fresh model instead of reusing the unloaded one
     if callable(unload):
         unload()
 
@@ -208,11 +238,7 @@ def serve(
     params = EmbedParams(
         model_name=model_name, embed_invoke_url=embed_invoke_url, request_timeout_s=EMBED_REQUEST_TIMEOUT_S
     )
-    mcp = create_server(open_memory(uri, params))
     # uvicorn re-raises SIGTERM after shutdown; a KeyboardInterrupt lets the local model unload and free the GPU.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    try:
-        with contextlib.suppress(KeyboardInterrupt):
-            mcp.run(transport="http", host=host, port=port)
-    finally:
-        _unload_local_model()
+    with open_memory(uri, params) as memory, contextlib.suppress(KeyboardInterrupt):
+        create_server(memory).run(transport="http", host=host, port=port)
