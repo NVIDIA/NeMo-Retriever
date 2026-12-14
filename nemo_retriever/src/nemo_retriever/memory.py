@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import signal
 import threading
@@ -144,7 +145,7 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
     """
     from nemo_retriever.common.remote_auth import resolve_remote_api_key
     from nemo_retriever.models.inference.shared import build_embed_kwargs
-    from nemo_retriever.models.warmup_registry import warm_local_models
+    from nemo_retriever.models.warmup_registry import get_warmed_model, warm_local_models
     from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor as GPUEmbedActor
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 
@@ -154,7 +155,7 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
     close: Callable[[], None] = lambda: None
     if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is GPUEmbedActor:
         warm_local_models({"stages": [], "embed": build_embed_kwargs(params)})  # both embedders share this model
-        close = _unload_local_model
+        close = functools.partial(_unload_local_model, get_warmed_model("embed"))
     lock = threading.Lock()
     return Memory(
         uri,
@@ -207,11 +208,12 @@ def create_server(memory: Memory) -> FastMCP:
     return mcp
 
 
-def _unload_local_model() -> None:
+def _unload_local_model(model: object) -> None:
     from nemo_retriever.models.warmup_registry import clear_warmed_models, get_warmed_model
 
-    unload = getattr(get_warmed_model("embed"), "unload", None)
-    clear_warmed_models()  # a later open warms a fresh model instead of reusing the unloaded one
+    if get_warmed_model("embed") is model:  # a later open warms a fresh model instead of reusing the unloaded one
+        clear_warmed_models()
+    unload = getattr(model, "unload", None)
     if callable(unload):
         unload()
 
