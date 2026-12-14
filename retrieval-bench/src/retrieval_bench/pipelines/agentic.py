@@ -50,6 +50,7 @@ from retrieval_bench.pipeline_evaluation._preempt import (
     last_signal_name,
     preempt_requested,
 )
+from retrieval_bench.pipeline_evaluation.corpus_source import corpus_cache_key
 from retrieval_bench.pipeline_evaluation.tracing import (
     _slugify,
     dataset_trace_dir,
@@ -164,7 +165,88 @@ def _truncate_passage_text(text: str, max_passage_tokens: Optional[int], tokeniz
     return clipped + _PASSAGE_TRUNC_SUFFIX
 
 
-class RetrieveTool(RetrieveToolBase):
+class _RankedRetrievalTool(RetrieveToolBase):
+    async def _rank_results(
+        self,
+        query: str,
+        scores: Dict[str, float],
+        markdowns: Dict[str, str],
+        effective_top_k: int,
+        force_context_none: bool,
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for doc_id, score in scores.items():
+            results.append(
+                {
+                    "id": str(doc_id),
+                    "score": float(score),
+                    "text": str(markdowns.get(doc_id, "")),
+                }
+            )
+        results.sort(key=lambda x: x["score"], reverse=True)
+
+        if self._reranker is not None and results:
+            # Truncate to ``rerank_depth`` BEFORE invoking the reranker.
+            # The reranker singletons return ``head + tail`` (reranked
+            # top-``depth`` + unranked remainder with original retriever
+            # scores). The subsequent ``results.sort(...)`` below would
+            # pull any tail item whose retriever score exceeds the
+            # reranker scores back into the top of the list -- silently
+            # corrupting the agent's view of the top-K (see oneshot dense
+            # pipeline for the same fix).
+            results = results[: int(self._rerank_depth)]
+            if self._max_passage_tokens:
+                for r in results:
+                    r["text"] = _truncate_passage_text(
+                        r.get("text", ""), self._max_passage_tokens, self._passage_tokenizer_model
+                    )
+            # Build the reranker's ``<Query>:`` body. With no formatter this
+            # is the raw LLM sub-query. A NONE formatter may apply a custom
+            # query-only template; non-NONE formatters splice in reasoning /
+            # global-query trace exactly the way the retriever does
+            # internally (see ``HfDenseSingletonRetriever.retrieve``), so
+            # the two stages see consistent query bodies.
+            force_reranker_context_none = (
+                force_context_none
+                and self._reranker_formatter is not None
+                and self._reranker_formatter.mode is not RerankerContextMode.NONE
+            )
+            rerank_query = _format_rerank_query(
+                None if force_reranker_context_none else self._reranker_formatter,
+                query=str(query),
+                reasoning=get_current_reasoning(),
+                global_query=get_current_global_query(),
+                reranker=self._reranker,
+            )
+            t_rr0 = time.perf_counter()
+            if force_reranker_context_none:
+                results, stats = await _arerank_without_context(
+                    self._reranker, rerank_query, results, depth=int(self._rerank_depth)
+                )
+            else:
+                results, stats = await self._reranker.arerank(rerank_query, results, depth=int(self._rerank_depth))
+            t_rr1 = time.perf_counter()
+            self.rerank_calls += 1
+            self.rerank_ms += (t_rr1 - t_rr0) * 1000.0
+            self.rerank_total_pairs_scored += int(stats.get("pairs_scored", 0))
+            # Per-call token-usage snapshot. ``None`` snapshots are no-ops
+            # in ``merge_reranker_token_usage``, so this branch is safe for
+            # every reranker backend.
+            self.rerank_token_usage = merge_reranker_token_usage(
+                self.rerank_token_usage, stats.get("token_usage", None)
+            )
+            # ``arerank`` is contract-bound to return sorted desc; sort again
+            # defensively in case a backend skips the reorder when depth==0.
+            results.sort(key=lambda x: x["score"], reverse=True)
+        elif self._max_passage_tokens and results:
+            for r in results[:effective_top_k]:
+                r["text"] = _truncate_passage_text(
+                    r.get("text", ""), self._max_passage_tokens, self._passage_tokenizer_model
+                )
+        return results[:effective_top_k]
+
+
+class RetrieveTool(_RankedRetrievalTool):
     """
     Adapter tool wrapping a vidore-benchmark retriever singleton for the agent.
 
@@ -286,79 +368,10 @@ class RetrieveTool(RetrieveToolBase):
                     ) from exc
                 scores, markdowns = self.retriever.retrieve(str(query), return_markdown=True)
 
-        results: List[Dict[str, Any]] = []
-        for doc_id, score in scores.items():
-            results.append(
-                {
-                    "id": str(doc_id),
-                    "score": float(score),
-                    "text": str(markdowns.get(doc_id, "")),
-                }
-            )
-        results.sort(key=lambda x: x["score"], reverse=True)
-
-        if self._reranker is not None and results:
-            # Truncate to ``rerank_depth`` BEFORE invoking the reranker.
-            # The reranker singletons return ``head + tail`` (reranked
-            # top-``depth`` + unranked remainder with original retriever
-            # scores). The subsequent ``results.sort(...)`` below would
-            # pull any tail item whose retriever score exceeds the
-            # reranker scores back into the top of the list -- silently
-            # corrupting the agent's view of the top-K (see oneshot dense
-            # pipeline for the same fix).
-            results = results[: int(self._rerank_depth)]
-            if self._max_passage_tokens:
-                for r in results:
-                    r["text"] = _truncate_passage_text(
-                        r.get("text", ""), self._max_passage_tokens, self._passage_tokenizer_model
-                    )
-            # Build the reranker's ``<Query>:`` body. With no formatter this
-            # is the raw LLM sub-query. A NONE formatter may apply a custom
-            # query-only template; non-NONE formatters splice in reasoning /
-            # global-query trace exactly the way the retriever does
-            # internally (see ``HfDenseSingletonRetriever.retrieve``), so
-            # the two stages see consistent query bodies.
-            force_reranker_context_none = (
-                force_context_none
-                and self._reranker_formatter is not None
-                and self._reranker_formatter.mode is not RerankerContextMode.NONE
-            )
-            rerank_query = _format_rerank_query(
-                None if force_reranker_context_none else self._reranker_formatter,
-                query=str(query),
-                reasoning=current_reasoning,
-                global_query=current_global_query,
-                reranker=self._reranker,
-            )
-            t_rr0 = time.perf_counter()
-            if force_reranker_context_none:
-                results, stats = await _arerank_without_context(
-                    self._reranker, rerank_query, results, depth=int(self._rerank_depth)
-                )
-            else:
-                results, stats = await self._reranker.arerank(rerank_query, results, depth=int(self._rerank_depth))
-            t_rr1 = time.perf_counter()
-            self.rerank_calls += 1
-            self.rerank_ms += (t_rr1 - t_rr0) * 1000.0
-            self.rerank_total_pairs_scored += int(stats.get("pairs_scored", 0))
-            # Per-call token-usage snapshot. ``None`` snapshots are no-ops
-            # in ``merge_reranker_token_usage``, so this branch is safe for
-            # every reranker backend.
-            self.rerank_token_usage = merge_reranker_token_usage(
-                self.rerank_token_usage, stats.get("token_usage", None)
-            )
-            # ``arerank`` is contract-bound to return sorted desc; sort again
-            # defensively in case a backend skips the reorder when depth==0.
-            results.sort(key=lambda x: x["score"], reverse=True)
-        elif self._max_passage_tokens and results:
-            for r in results[:effective_top_k]:
-                r["text"] = _truncate_passage_text(
-                    r.get("text", ""), self._max_passage_tokens, self._passage_tokenizer_model
-                )
-        return results[:effective_top_k]
+        return await self._rank_results(query, scores, markdowns, effective_top_k, force_context_none)
 
 
-class KeywordSearchTool(RetrieveToolBase):
+class KeywordSearchTool(_RankedRetrievalTool):
     """
     BM25 lexical/keyword search tool exposed to the LLM alongside ``retrieve``.
 
@@ -467,75 +480,7 @@ class KeywordSearchTool(RetrieveToolBase):
                 ) from exc
             scores, markdowns = self.retriever.retrieve(str(query), return_markdown=True)
 
-        results: List[Dict[str, Any]] = []
-        for doc_id, score in scores.items():
-            results.append(
-                {
-                    "id": str(doc_id),
-                    "score": float(score),
-                    "text": str(markdowns.get(doc_id, "")),
-                }
-            )
-        results.sort(key=lambda x: x["score"], reverse=True)
-
-        if self._reranker is not None and results:
-            # Truncate to ``rerank_depth`` BEFORE invoking the reranker, for
-            # the same reason ``RetrieveTool._acall`` does: reranker
-            # singletons return ``head + tail`` (reranked top-``depth`` +
-            # unranked remainder still carrying the original BM25 scores).
-            # BM25's raw score range (often 5-30) dwarfs cross-encoder
-            # sigmoid scores in [0, 1], so any tail leaked through would
-            # outsort the entire reranked head when trec_eval sorts by
-            # score, silently corrupting recall@k.
-            results = results[: int(self._rerank_depth)]
-            if self._max_passage_tokens:
-                for r in results:
-                    r["text"] = _truncate_passage_text(
-                        r.get("text", ""), self._max_passage_tokens, self._passage_tokenizer_model
-                    )
-            t_rr0 = time.perf_counter()
-            # BM25's keyword query above was kept raw on purpose (rewriting
-            # BM25 inputs would defeat the lexical-match purpose of the
-            # tool). The reranker stage, however, IS a semantic cross-encoder,
-            # so we apply the same ``<Query>:`` body augmentation as the dense
-            # ``RetrieveTool`` when a non-NONE reranker context formatter is
-            # configured.
-            force_reranker_context_none = (
-                force_context_none
-                and self._reranker_formatter is not None
-                and self._reranker_formatter.mode is not RerankerContextMode.NONE
-            )
-            rerank_query = _format_rerank_query(
-                None if force_reranker_context_none else self._reranker_formatter,
-                query=str(query),
-                reasoning=get_current_reasoning(),
-                global_query=get_current_global_query(),
-                reranker=self._reranker,
-            )
-            if force_reranker_context_none:
-                results, stats = await _arerank_without_context(
-                    self._reranker, rerank_query, results, depth=int(self._rerank_depth)
-                )
-            else:
-                results, stats = await self._reranker.arerank(rerank_query, results, depth=int(self._rerank_depth))
-            t_rr1 = time.perf_counter()
-            self.rerank_calls += 1
-            self.rerank_ms += (t_rr1 - t_rr0) * 1000.0
-            self.rerank_total_pairs_scored += int(stats.get("pairs_scored", 0))
-            # Mirror ``RetrieveTool``: per-call token-usage snapshot
-            # folded into the tool-local accumulator. ``None`` snapshots
-            # are no-ops, so this is safe for every backend.
-            self.rerank_token_usage = merge_reranker_token_usage(
-                self.rerank_token_usage, stats.get("token_usage", None)
-            )
-            results.sort(key=lambda x: x["score"], reverse=True)
-        elif self._max_passage_tokens and results:
-            for r in results[:effective_top_k]:
-                r["text"] = _truncate_passage_text(
-                    r.get("text", ""), self._max_passage_tokens, self._passage_tokenizer_model
-                )
-
-        return results[:effective_top_k]
+        return await self._rank_results(query, scores, markdowns, effective_top_k, force_context_none)
 
 
 # ---------------------------------------------------------------------------
@@ -1443,9 +1388,10 @@ class AgenticRetrievalPipeline(BasePipeline):
             torch.cuda.synchronize()
         t_init0 = time.perf_counter()
 
+        cache_key = corpus_cache_key(dataset_name, corpus_ids, corpus_texts)
         active_retriever, effective_model_id, init_info = init_backend(
             self.backend,
-            dataset_name=dataset_name,
+            dataset_name=cache_key,
             corpus_ids=corpus_ids,
             corpus=corpus,
             top_k=self.retriever_top_k,
@@ -1462,6 +1408,8 @@ class AgenticRetrievalPipeline(BasePipeline):
         print(f"Retriever init: {retriever_init_ms / 1000.0:.2f}s")
 
         self._active_retriever = active_retriever
+        if cache_key != dataset_name:
+            init_info["corpus_cache_key"] = cache_key
         self._init_info = init_info
         if self.backend == "bm25":
             self._init_info["agent_primary_retrieval_tool"] = "keyword_search"
@@ -1529,7 +1477,7 @@ class AgenticRetrievalPipeline(BasePipeline):
             t_kw0 = time.perf_counter()
             keyword_retriever, keyword_model_id, keyword_init_info = init_backend(
                 "bm25",
-                dataset_name=dataset_name,
+                dataset_name=cache_key,
                 corpus_ids=corpus_ids,
                 corpus=corpus,
                 top_k=self.retriever_top_k,

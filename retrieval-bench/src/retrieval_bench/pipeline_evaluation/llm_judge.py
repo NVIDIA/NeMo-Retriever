@@ -112,6 +112,7 @@ def _prepare_judge_config(
         fingerprint_payload["base_url"] = str(effective_base_url)
 
     judge_config = {
+        "score_parser_version": 2,
         "judge_model": model,
         "max_retries": max_retries,
         "temperature": temperature,

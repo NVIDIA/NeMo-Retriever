@@ -165,6 +165,13 @@ def build_trace_output_config_base(
     reranker_info = _canonicalize(getattr(pipeline, "_reranker_init_info", None))
     keyword_info = _canonicalize(getattr(pipeline, "_keyword_search_init_info", None))
     agent_config = _model_to_plain_dict(getattr(pipeline, "_agent_config", None))
+    if agent_config and agent_config.get("system_prompt"):
+        # Match Agent's local-file precedence over packaged prompt templates.
+        prompt = Path(agent_config["system_prompt"])
+        if not prompt.exists():
+            prompt = Path(__file__).resolve().parents[1] / "nemo_agentic" / "prompts" / prompt
+        if prompt.is_file():
+            agent_config["system_prompt_sha256"] = hashlib.sha256(prompt.read_bytes()).hexdigest()
     llm_config = _model_to_plain_dict(getattr(pipeline, "_llm_config", None))
     if isinstance(llm_config, dict):
         llm_config = {key: value for key, value in llm_config.items() if key not in _LLM_CONFIG_EXCLUDE_KEYS}

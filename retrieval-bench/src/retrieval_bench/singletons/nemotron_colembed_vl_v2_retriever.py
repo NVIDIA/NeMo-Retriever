@@ -224,7 +224,7 @@ class _NemotronColEmbedVLV2State:
             print(f"[cache] dense rebuild: {cache_path} (missing)")
         else:
             try:
-                obj = torch.load(cache_path, map_location="cpu")
+                obj = torch.load(cache_path, map_location="cpu", weights_only=True)
                 if isinstance(obj, torch.Tensor):
                     emb = obj
                     lengths = torch.full((int(emb.shape[0]),), int(emb.shape[1]), dtype=torch.int32, device="cpu")

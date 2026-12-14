@@ -34,6 +34,7 @@ from retrieval_bench.pipeline_evaluation._preempt import (
     last_signal_name,
     preempt_requested,
 )
+from retrieval_bench.pipeline_evaluation.corpus_source import corpus_cache_key
 from retrieval_bench.pipeline_evaluation.tracing import write_query_trace
 from retrieval_bench.pipelines.backends import (
     VALID_BACKENDS,
@@ -127,9 +128,10 @@ class DenseRetrievalPipeline(BasePipeline):
             torch.cuda.synchronize()
         t_init0 = time.perf_counter()
 
+        cache_key = corpus_cache_key(dataset_name, corpus_ids, corpus_texts)
         active_retriever, effective_model_id, init_info = init_backend(
             self.backend,
-            dataset_name=dataset_name,
+            dataset_name=cache_key,
             corpus_ids=corpus_ids,
             corpus=corpus,
             top_k=self.top_k,
@@ -146,6 +148,8 @@ class DenseRetrievalPipeline(BasePipeline):
         print(f"Retriever init: {retriever_init_ms / 1000.0:.2f}s")
 
         self._active_retriever = active_retriever
+        if cache_key != dataset_name:
+            init_info["corpus_cache_key"] = cache_key
         self._init_info = init_info
         self._retriever_init_ms = retriever_init_ms
         pipeline_model_id_override = init_info.get("pipeline_model_id", None)

@@ -75,3 +75,50 @@ def test_state_treats_empty_env_value_as_missing(monkeypatch):
 
     with pytest.raises(RuntimeError, match="base_url resolved empty"):
         _OpenAIEmbedState(**_state_kwargs())
+
+
+def test_deployment_isolates_memory_disk_and_trace_identity(monkeypatch, tmp_path):
+    import json
+
+    import torch
+
+    from retrieval_bench.pipelines import backends
+    from retrieval_bench.singletons.openai_embed_retriever import OpenAIEmbedSingletonRetriever
+
+    retriever = OpenAIEmbedSingletonRetriever()
+    monkeypatch.setattr(backends, "_import_api_retriever", lambda adapter: retriever)
+    monkeypatch.setenv("EMBEDDING_OPENAI_API_KEY", "secret-key")
+    encoded = []
+
+    def embed(self, texts, *, role, **kwargs):
+        if role == "doc":
+            encoded.append(self.deployment_fingerprint)
+        return torch.ones(len(texts), 2)
+
+    monkeypatch.setattr(_OpenAIEmbedState, "_embed_texts", embed)
+
+    def initialize(url, revision=""):
+        monkeypatch.setenv("EMBEDDING_OPENAI_BASE_URL", url)
+        _, _, info = backends.init_backend(
+            "llama-nemotron-embed-1b-v2",
+            dataset_name="test",
+            corpus_ids=["doc"],
+            corpus=[{"markdown": "text"}],
+            top_k=1,
+            device="cpu",
+            overrides={"backend_adapter": "nim-openai", "deployment_revision": revision, "cache_dir": str(tmp_path)},
+        )
+        assert "secret" not in json.dumps(info)
+        return info["deployment_fingerprint"]
+
+    first = initialize("https://user:secret@a.example/v1?token=secret#secret")
+    assert initialize("https://a.example/v1/") == first
+    second = initialize("https://b.example/v1")
+    upgraded = initialize("https://b.example/v1", "v2")
+    retriever.unload()
+    assert initialize("https://a.example/v1") == first
+    assert len({first, second, upgraded}) == 3
+    assert encoded == [first, second, upgraded]
+    for path in tmp_path.rglob("meta.json"):
+        assert "secret" not in path.read_text()
+        assert "base_url" not in json.loads(path.read_text())

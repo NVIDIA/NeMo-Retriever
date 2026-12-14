@@ -765,7 +765,7 @@ class _HfDenseState:
             if not shard_path.exists():
                 continue
             try:
-                t = torch.load(shard_path, map_location="cpu")
+                t = torch.load(shard_path, map_location="cpu", weights_only=True)
                 d_start, d_end = _chunk_doc_range(c_idx)
                 expected_rows = d_end - d_start
                 if not isinstance(t, torch.Tensor) or t.shape[0] != expected_rows:
@@ -856,7 +856,7 @@ class _HfDenseState:
                     if not shard_path.exists():
                         continue
                     try:
-                        t = torch.load(shard_path, map_location="cpu")
+                        t = torch.load(shard_path, map_location="cpu", weights_only=True)
                         d_start, d_end = _chunk_doc_range(c_idx)
                         expected_rows = d_end - d_start
                         if not isinstance(t, torch.Tensor) or t.shape[0] != expected_rows:
@@ -896,7 +896,7 @@ class _HfDenseState:
                 )
             d_start, d_end = _chunk_doc_range(c_idx)
             shard_path = self._shard_path(corpus_name, corpus_ids_hash10=corpus_ids_hash10, chunk_index=c_idx)
-            t = torch.load(shard_path, map_location="cpu")
+            t = torch.load(shard_path, map_location="cpu", weights_only=True)
             # Re-validate shape on the streaming load so a shard that was
             # truncated/replaced between the scan and the assembly does
             # not silently corrupt the output.
@@ -936,7 +936,7 @@ class _HfDenseState:
                 )
                 raise SystemExit(0)
             try:
-                emb = torch.load(emb_path, map_location="cpu")
+                emb = torch.load(emb_path, map_location="cpu", weights_only=True)
                 if not isinstance(emb, torch.Tensor):
                     raise TypeError(f"Expected torch.Tensor in cache, got {type(emb)}")
                 if emb.shape[0] != len(corpus_ids):

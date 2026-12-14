@@ -386,7 +386,7 @@ class _NemotronVLDenseState:
             print(f"[cache] dense rebuild: {emb_path} (meta_mismatch)")
         else:
             try:
-                emb = torch.load(emb_path, map_location="cpu")
+                emb = torch.load(emb_path, map_location="cpu", weights_only=True)
                 if not isinstance(emb, torch.Tensor):
                     raise TypeError(f"Expected torch.Tensor in cache, got {type(emb)}")
                 if emb.shape[0] != len(corpus_ids_list):

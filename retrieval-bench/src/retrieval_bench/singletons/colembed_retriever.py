@@ -423,7 +423,7 @@ class _ColEmbedState:
                 first_missing_chunk = c_idx
                 break
             try:
-                t = torch.load(shard_path, map_location="cpu")
+                t = torch.load(shard_path, map_location="cpu", weights_only=True)
                 d_start, d_end = _chunk_doc_range(c_idx)
                 expected_rows = d_end - d_start
                 if not isinstance(t, torch.Tensor) or t.shape[0] != expected_rows:
@@ -516,7 +516,7 @@ class _ColEmbedState:
             num_docs=len(corpus_ids),
         ):
             try:
-                emb = torch.load(emb_path, map_location="cpu")
+                emb = torch.load(emb_path, map_location="cpu", weights_only=True)
                 if not isinstance(emb, torch.Tensor):
                     raise TypeError(f"Expected torch.Tensor in cache, got {type(emb)}")
                 if emb.shape[0] != len(corpus_ids):

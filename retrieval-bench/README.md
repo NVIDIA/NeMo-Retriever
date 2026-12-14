@@ -24,6 +24,12 @@ By March 13, 2026, the Nemo Retriever's Agentic Retrieval Pipeline placed 1st on
 
 ## Installation
 
+Use Python 3.11 through 3.13. If you use Python 3.9 or 3.10, upgrade before
+installing this release. The Qwen3 reranker uses `asyncio.Runner`, which
+requires Python 3.11 or later.
+
+Install the package from the `retrieval-bench` directory.
+
 ```bash
 pip install -e .
 ```
@@ -36,10 +42,10 @@ pip install -e ".[vllm]"
 
 ### Model dependencies
 
-Most models work with `transformers==4.51.0`:
+The package requires `transformers>=4.56.0`. If your model uses FlashAttention,
+install it after the package.
 
 ```bash
-pip install transformers==4.51.0
 pip install flash-attn==2.6.3 --no-build-isolation
 ```
 
@@ -88,6 +94,26 @@ retrieval-bench evaluate dense-retrieval \
   --backend llama-nv-embed-reasoning-3b \
   --pipeline-args '{"model_id":"~/checkpoints/my_model","max_scoring_batch_size":2048}'
 ```
+
+### Remote embeddings
+
+To use an OpenAI-compatible NVIDIA NIM embedding endpoint, set both
+`EMBEDDING_OPENAI_BASE_URL` and `EMBEDDING_OPENAI_API_KEY` in your environment.
+Select the `nim-openai` adapter when you run the evaluation.
+
+```bash
+retrieval-bench evaluate dense-retrieval \
+  --dataset-name bright/biology \
+  --backend llama-nemotron-embed-1b-v2 \
+  --backend-adapter nim-openai \
+  --pipeline-args '{"deployment_revision":"v2"}'
+```
+
+Corpus embeddings and query traces use a deployment fingerprint derived from
+the endpoint URL and the optional `deployment_revision` value. The fingerprint
+excludes URL credentials, query parameters, and fragments. Change
+`deployment_revision` when you update the model or preprocessing at the same
+URL to prevent reuse of earlier embeddings and traces.
 
 ### BrowseComp-Plus and TRQA
 
@@ -170,7 +196,9 @@ Without a filter, these commands include registered datasets and datasets
 discovered from JSON filenames in the supplied results directories.
 `--all-datasets` selects the same set and overrides `--datasets`.
 `purge-llm-error-traces` previews deletions by default. Deleting traces requires
-both `--no-dry-run` and `--yes`.
+both `--no-dry-run` and `--yes`. For a custom trace root, also pass
+`--traces-dir PATH`. Cleanup checks the saved root against this directory
+(default `traces`) and refuses to follow symbolic links to other directories.
 
 ### Trace caching
 
@@ -201,7 +229,9 @@ Trace reuse has two checks:
 The hash is built from the effective dataset, split, language, query id/query
 text hash, pipeline kind/class/model/backend/top-k/init info, reranker config,
 agent config, selected LLM config, and trace schema version. Timing and other
-volatile runtime fields are excluded.
+volatile runtime fields are excluded. Editing the agent system prompt template
+invalidates agent traces. For local BEIR datasets, changing document IDs or
+text also invalidates the corpus index and query traces.
 
 ### Trace Cache Compatibility
 

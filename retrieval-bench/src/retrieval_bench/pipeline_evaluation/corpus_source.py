@@ -16,6 +16,9 @@ BRIGHT / BCP, so retrievers only see list-shaped inputs.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Sequence
+
 # Cache-key aliases for dataset names that share a corpus on disk.
 #
 # Datasets that do not share a corpus with anything else stay keyed by their
@@ -39,3 +42,16 @@ def corpus_name_for_dataset(dataset_name: str) -> str:
     the mapping is a one-line change.
     """
     return _CORPUS_NAME_OVERRIDES.get(str(dataset_name), str(dataset_name))
+
+
+def corpus_cache_key(dataset_name: str, corpus_ids: Sequence[str], corpus_texts: Sequence[str]) -> str:
+    """Local BEIR corpora can change in place while retaining all document IDs."""
+    if not str(dataset_name).startswith("beir:"):
+        return dataset_name
+    digest = hashlib.sha256()
+    for doc_id, text in zip(corpus_ids, corpus_texts, strict=True):
+        for value in (doc_id, text):
+            data = value.encode("utf-8")
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+    return f"beir__{digest.hexdigest()}"

@@ -780,6 +780,7 @@ def _init_api_backend(
     empty_text_placeholder = str(cfg.pop("empty_text_placeholder", "[BLANK]"))
     normalize = bool(cfg.pop("normalize", True))
     cache_dir = str(cfg.pop("cache_dir", "cache/api_embeddings"))
+    deployment_revision = str(cfg.pop("deployment_revision", ""))
     request_timeout_s = float(cfg.pop("request_timeout_s", 600))
     max_retries = int(cfg.pop("max_retries", 5))
     device = str(cfg.pop("device", device))
@@ -791,7 +792,7 @@ def _init_api_backend(
         )
 
     retriever = _import_api_retriever(adapter)
-    retriever.init(
+    deployment_fingerprint = retriever.init(
         dataset_name=dataset_name,
         corpus_ids=corpus_ids,
         corpus=corpus,
@@ -809,12 +810,14 @@ def _init_api_backend(
         empty_text_placeholder=empty_text_placeholder,
         normalize=normalize,
         cache_dir=cache_dir,
+        deployment_revision=deployment_revision,
         request_timeout_s=request_timeout_s,
         max_retries=max_retries,
     )
     init_info: Dict[str, Any] = {
         "backend": backend,
         "backend_adapter": adapter,
+        "deployment_fingerprint": deployment_fingerprint,
         "model_id": model_id,
         "score_scale": score_scale,
         "corpus_batch_size": corpus_batch_size,

@@ -704,3 +704,39 @@ def test_hybrid_rejects_dense_arm_backend_adapter():
                 "dense_args": {"backend_adapter": "nim-openai"},
             },
         )
+
+
+def test_beir_edit_invalidates_backend_and_trace_identity(monkeypatch):
+    from retrieval_bench.pipelines.dense import DenseRetrievalPipeline
+
+    fake = _FakeRetriever()
+    monkeypatch.setattr(backends_mod, "_import_retriever", lambda backend: fake)
+    pipeline = DenseRetrievalPipeline(backend="bm25")
+
+    def index(text):
+        pipeline.index(["doc"], [None], [text], dataset_name="beir:local")
+        assert pipeline.dataset_name == "beir:local"
+        assert pipeline._init_info["corpus_cache_key"] == fake.init_kwargs["dataset_name"]
+        return fake.init_kwargs["dataset_name"]
+
+    original = index("first")
+    assert index("first") == original
+    assert index("edited") != original
+
+
+def test_trace_identity_tracks_system_prompt_contents(tmp_path):
+    from types import SimpleNamespace
+
+    from retrieval_bench.pipeline_evaluation.tracing import build_trace_output_config_base
+
+    prompt = tmp_path / "system.j2"
+    pipeline = SimpleNamespace(_agent_config={"system_prompt": str(prompt)})
+
+    def config(text):
+        prompt.write_text(text)
+        return build_trace_output_config_base(
+            pipeline=pipeline, dataset="test", dataset_dir="test", split="test", language=None
+        )
+
+    assert config("use retrieve") != config("use keyword_search")
+    assert pipeline._agent_config == {"system_prompt": str(prompt)}

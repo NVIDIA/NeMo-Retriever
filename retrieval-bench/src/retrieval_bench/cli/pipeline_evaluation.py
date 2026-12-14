@@ -1096,7 +1096,7 @@ def purge_llm_error_traces(
         str,
         typer.Option(
             "--traces-dir",
-            help="Default traces root directory to use when results JSON does not specify traces_dir.",
+            help="Trusted traces root. Set this explicitly for runs saved outside the default traces directory.",
         ),
     ] = "traces",
     dry_run: Annotated[
@@ -1152,7 +1152,7 @@ def purge_llm_error_traces(
         result_path = results_root / f"{ds_short}.json"
 
         trace_run_name_eff = inferred_trace_run_name
-        traces_dir_eff = traces_dir
+        trusted_root = Path(traces_dir).resolve()
 
         if result_path.exists():
             try:
@@ -1166,9 +1166,14 @@ def purge_llm_error_traces(
                 if isinstance(trn, str) and trn:
                     trace_run_name_eff = trn
                 if isinstance(tdir, str) and tdir:
-                    traces_dir_eff = tdir
+                    if Path(tdir).resolve() != trusted_root:
+                        raise typer.BadParameter("Saved trace root differs from --traces-dir. Verify the trace root.")
 
-        trace_root = Path(traces_dir_eff) / trace_run_name_eff / ds_short
+        if any(part in ("", ".", "..") or Path(part).name != part for part in (trace_run_name_eff, ds_short)):
+            raise typer.BadParameter("Expected a single directory name for the trace run and dataset.")
+        trace_root = trusted_root / trace_run_name_eff / ds_short
+        if trace_root.resolve() != trace_root:
+            raise typer.BadParameter("Refusing to purge traces through a symbolic link.")
         if not trace_root.exists() or not trace_root.is_dir():
             print(f"{ds_short}: no trace dir at {trace_root}")
             continue
@@ -1177,6 +1182,8 @@ def purge_llm_error_traces(
         marked_qids: list[str] = []
 
         for p in sorted(trace_root.glob("*.json")):
+            if p.is_symlink():
+                continue
             try:
                 with open(p, "r") as f:
                     obj = json.load(f)

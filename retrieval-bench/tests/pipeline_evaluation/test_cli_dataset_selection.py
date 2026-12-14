@@ -51,6 +51,8 @@ def saved_run(tmp_path, monkeypatch):
 
 def _invoke(command, results, options):
     flag = "--results-dirs" if command == "compare-results" else "--results-dir"
+    if command == "purge-llm-error-traces":
+        options = ["--traces-dir", str(results.parent.parent / "trace-output"), *options]
     return CliRunner().invoke(cli.app, [command, flag, str(results), *options])
 
 
@@ -134,3 +136,26 @@ def test_purge_still_requires_confirmation(saved_run):
     assert "Refusing to delete traces without --yes" in result.output
     for name in _DATASETS:
         assert (traces / name / "failed.json").exists()
+
+
+@pytest.mark.parametrize("redirect", ["root", "run", "symlink"])
+def test_purge_rejects_redirected_traces(saved_run, tmp_path, redirect):
+    results, traces = saved_run
+    result_path = results / "beir_custom.json"
+    saved = json.loads(result_path.read_text())
+    outside = tmp_path / "outside"
+    target = outside / "saved-run" / "beir_custom"
+    target.mkdir(parents=True)
+    failed = target / "failed.json"
+    failed.write_text((traces / "beir_custom" / "failed.json").read_text())
+    if redirect == "root":
+        saved["traces_dir"] = str(outside)
+    elif redirect == "run":
+        saved["trace_run_name"] = "../outside/saved-run"
+    else:
+        (traces.parent / "link").symlink_to(target.parent, target_is_directory=True)
+        saved["trace_run_name"] = "link"
+    result_path.write_text(json.dumps(saved))
+    result = _invoke("purge-llm-error-traces", results, ["--datasets", "beir_custom", "--no-dry-run", "--yes"])
+    assert result.exit_code == 2, result.output
+    assert failed.exists()

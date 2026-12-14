@@ -42,6 +42,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -88,6 +89,7 @@ class _OpenAIEmbedState:
         normalize: bool,
         request_timeout_s: float,
         max_retries: int,
+        deployment_revision: str = "",
         base_url: str = "os.environ/EMBEDDING_OPENAI_BASE_URL",
         api_key: str = "os.environ/EMBEDDING_OPENAI_API_KEY",
     ) -> None:
@@ -149,7 +151,10 @@ class _OpenAIEmbedState:
             timeout=float(request_timeout_s),
             max_retries=int(max_retries),
         )
-        self.base_url = str(base_url_eff)
+        # Keep credentials and signed URL parameters out of persisted identities.
+        endpoint = urlsplit(str(base_url_eff))
+        identity = (endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path.rstrip("/"), deployment_revision)
+        self.deployment_fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         # Model name echoed by the endpoint on the first response. Recorded
         # in cache meta for audit only (never gates cache reuse).
         self.served_model_name: Optional[str] = None
@@ -161,6 +166,7 @@ class _OpenAIEmbedState:
         """Everything that changes what the endpoint returns for a given text."""
         return {
             "adapter": self.adapter,
+            "deployment_fingerprint": self.deployment_fingerprint,
             "model_id": self.model_id,
             "query_prefix": self.query_prefix,
             "doc_prefix": self.doc_prefix,
@@ -214,9 +220,6 @@ class _OpenAIEmbedState:
 
     def _write_meta_atomic(self, *, dataset_name: str, corpus_ids_hash10: str, num_docs: int) -> None:
         meta = self._gating_meta(dataset_name=dataset_name, corpus_ids_hash10=corpus_ids_hash10, num_docs=num_docs)
-        # Audit-only fields: endpoints move and served names get remapped, so
-        # these never gate reuse (only the request profile above does).
-        meta["base_url"] = self.base_url
         meta["served_model_name"] = self.served_model_name
         p = self._meta_path(dataset_name, corpus_ids_hash10=corpus_ids_hash10)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -281,8 +284,7 @@ class _OpenAIEmbedState:
             probe = self._embed_texts(["preflight"], role="query")
         except Exception as e:
             raise RuntimeError(
-                f"Embedding endpoint preflight failed for model {self.model_id!r} at {self.base_url!r}: "
-                f"{type(e).__name__}: {e}"
+                f"Embedding endpoint preflight failed for model {self.model_id!r}: " f"{type(e).__name__}: {e}"
             ) from e
         self.embedding_dim = int(probe.shape[-1])
 
@@ -439,9 +441,10 @@ class OpenAIEmbedSingletonRetriever:
         cache_dir: Union[str, Path] = "cache/api_embeddings",
         request_timeout_s: float = 120.0,
         max_retries: int = 5,
-    ) -> None:
+        deployment_revision: str = "",
+    ) -> str:
         """
-        Initialize (or re-initialize) the singleton for a given dataset/corpus.
+        Initialize for a dataset and return the deployment fingerprint for trace matching.
         """
         with self._lock:
             # Only the agentic pipeline loads .env at construction; do it
@@ -465,6 +468,7 @@ class OpenAIEmbedSingletonRetriever:
                 normalize=normalize,
                 request_timeout_s=request_timeout_s,
                 max_retries=max_retries,
+                deployment_revision=deployment_revision,
             )
 
             # Any profile change means cached in-memory embeddings are stale.
@@ -481,6 +485,8 @@ class OpenAIEmbedSingletonRetriever:
                 candidate.preflight()
                 self._state = candidate
             else:
+                # Refresh credentials and connection settings even on a cache hit.
+                self._state.client = candidate.client
                 # Update tunables that don't affect embedding bytes.
                 self._state.top_k = int(top_k)
                 self._state.score_scale = float(score_scale)
@@ -504,7 +510,7 @@ class OpenAIEmbedSingletonRetriever:
                     state.corpus_embeddings_gpu = try_preload_corpus_to_gpu(state.corpus_embeddings_cpu, state.device)
                 if not should_be_on_gpu:
                     state.corpus_embeddings_gpu = None
-                return
+                return state.deployment_fingerprint
 
             emb_cpu = state._load_or_build_corpus_embeddings(
                 dataset_name=str(dataset_name),
@@ -537,6 +543,8 @@ class OpenAIEmbedSingletonRetriever:
             state.corpus_embeddings_gpu = None
             if state.device != "cpu" and emb_cpu.shape[0] <= state.max_scoring_batch_size:
                 state.corpus_embeddings_gpu = try_preload_corpus_to_gpu(emb_cpu, state.device)
+
+            return state.deployment_fingerprint
 
     def retrieve(
         self,
