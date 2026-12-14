@@ -17,7 +17,7 @@ from PIL import Image
 
 from nemo_retriever.common.params.utils import (
     NEMOTRON_PARSE35_MODEL,
-    NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT,
+    NEMOTRON_PARSE35_PICTURE_TEXT_TASK_PROMPT,
     resolve_nemotron_parse_dflash_tokens,
 )
 from nemo_retriever.models.hf_cache import configure_global_hf_cache_base
@@ -62,7 +62,7 @@ class NemotronParse35(BaseModel):
         self,
         device: str = "cuda",
         hf_cache_dir: str | None = None,
-        task_prompt: str = NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT,
+        task_prompt: str | None = None,
         max_tokens: int = 9000,
         backend: Literal["transformers", "vllm"] = "vllm",
         dflash_tokens: int | Literal["auto"] | None = "auto",
@@ -74,7 +74,7 @@ class NemotronParse35(BaseModel):
             device: PyTorch inference device, normally the worker's ``cuda`` device.
                 Select ``cpu`` with ``backend="transformers"`` when CUDA is unavailable.
             hf_cache_dir: Optional Hugging Face snapshot cache directory.
-            task_prompt: Native control tokens. Picture text is disabled unless enabled explicitly.
+            task_prompt: Native control tokens. By default, Parse reads text inside pictures.
             max_tokens: Positive maximum number of generated tokens per page.
             dflash_tokens: "auto" selects DFlash2-32 for vLLM and leaves Transformers unchanged.
                 An integer from 1 to 32 selects a draft length; None preserves the vendor
@@ -109,7 +109,7 @@ class NemotronParse35(BaseModel):
         self._sampling_params = dict(sampling_params or {})
         self._backend = backend
         self._hf_cache_dir = hf_cache_dir
-        self._task_prompt = task_prompt
+        self.task_prompt = task_prompt
         self._max_tokens = max_tokens
         self._model: Any = None
         self._processor: Any = None
@@ -335,6 +335,10 @@ class NemotronParse35(BaseModel):
         """
         if not inputs:
             return []
+        if task_prompt is None:
+            task_prompt = (
+                self.task_prompt if self.task_prompt is not None else NEMOTRON_PARSE35_PICTURE_TEXT_TASK_PROMPT
+            )
         if self._backend == "vllm":
             return self._invoke_vllm(inputs, task_prompt)
         outputs: list[ParsePageResult] = []
@@ -343,7 +347,7 @@ class NemotronParse35(BaseModel):
             self._ensure_model()
             features = self._processor(
                 images=[page],
-                text=task_prompt if task_prompt is not None else self._task_prompt,
+                text=task_prompt,
                 return_tensors="pt",
                 add_special_tokens=False,
             ).to(self._device)
@@ -354,7 +358,7 @@ class NemotronParse35(BaseModel):
             )
         return outputs
 
-    def _invoke_vllm(self, inputs: Sequence[ImageInput], task_prompt: str | None) -> list[ParsePageResult]:
+    def _invoke_vllm(self, inputs: Sequence[ImageInput], task_prompt: str) -> list[ParsePageResult]:
         results = [ParsePageResult(text="", finish_reason="stop", output_tokens=0) for _ in inputs]
         converted = [self.preprocess(image) for image in inputs]
         keep = [
@@ -366,7 +370,7 @@ class NemotronParse35(BaseModel):
             return results
         pages = [converted[index] for index in keep]
         self._ensure_model()
-        prompt = "<pad>" + (task_prompt if task_prompt is not None else self._task_prompt)
+        prompt = "<pad>" + task_prompt
         generated = self._model.generate(
             [{"prompt": prompt, "multi_modal_data": {"image": page}} for page in pages],
             self._generation_config,

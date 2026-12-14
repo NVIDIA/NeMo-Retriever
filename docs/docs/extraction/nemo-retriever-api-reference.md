@@ -196,11 +196,16 @@ During engine startup, the adapter temporarily selects the pinned plugin
 snapshot and forces `VLLM_WORKER_MULTIPROC_METHOD="spawn"`. It restores both
 environment settings after startup, including when startup fails.
 The adapter executes checkpoint custom code with `trust_remote_code=True`.
-Review the checkpoint and plugin code before use. In the NRL Graph pipeline,
-local single-pass full-page Parse 3.5 uses `<predict_text_in_pic>` by default.
-To skip text inside pictures, configure [`ParseParams.task_prompt`](#configure-parse-35).
+Review the checkpoint and plugin code before use.
 The default extraction method is `pdfium_hybrid`; select
 `method="nemotron_parse"` to use Parse.
+
+Direct `NemotronParse35()` calls read text inside pictures by default
+(`<predict_text_in_pic>`) with both vLLM and Transformers. For local single-pass
+full-page extraction, the graph pipeline and `nemotron_parse_pages()` use the
+same prompt unless both `extract_text` and `extract_infographics` are `False`.
+In that case, they use `<predict_no_text_in_pic>`.
+An [explicit task prompt](#configure-parse-35) overrides either default.
 
 The `NemotronParse35` adapter loads lazily. Before downloading checkpoint
 assets, its first nonempty inference call validates the requested CUDA device.
@@ -352,6 +357,9 @@ parse = ParseParams(
     table_format="simple_html",
 )
 ```
+
+For direct calls, pass `task_prompt=parse.task_prompt` to `NemotronParse35()`
+or `nemotron_parse_pages()`.
 
 Use
 [`ExtractParams.nemotron_parse_dflash_tokens`](#configure-dflash2-for-local-parse-35)

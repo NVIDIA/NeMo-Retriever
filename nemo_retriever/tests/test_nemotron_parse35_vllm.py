@@ -83,19 +83,27 @@ def test_vllm_pins_plugin_and_weights_and_uses_native_prompt(
     assert vllm_runtime.sampling.call_args.kwargs["skip_special_tokens"] is False
     assert vllm_runtime.sampling.call_args.kwargs["max_tokens"] == 123
     request = vllm_runtime.engine.generate.call_args.args[0][0]
-    assert request["prompt"] == "<pad>" + parser._task_prompt
+    assert request["prompt"].endswith("<predict_text_in_pic>")
     assert request["multi_modal_data"]["image"].size == (16, 20)
     assert vllm_runtime.engine.generate.call_args.kwargs["tokenization_kwargs"] == {"add_special_tokens": False}
 
 
-@pytest.mark.parametrize("explicit_opt_out", [False, True])
-def test_local_single_pass_graph_submits_picture_text_prompt(
-    vllm_runtime: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, explicit_opt_out: bool
-) -> None:
+@pytest.mark.parametrize(
+    "text,infographics,override",
+    [
+        (True, False, None),
+        (False, True, None),
+        (True, True, None),
+        (False, False, None),
+        (True, True, False),
+        (False, False, True),
+    ],
+)
+def test_local_single_pass_picture_text_prompt(vllm_runtime, monkeypatch, text, infographics, override) -> None:
     from nemo_retriever.common.params.models import ExtractParams, ParseParams
     from nemo_retriever.graph.graph_pipeline_registry import get_node_kwargs
     from nemo_retriever.graph.ingestor_runtime import build_graph
-    from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseGPUActor
+    from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseGPUActor, nemotron_parse_pages
 
     monkeypatch.setattr("nemo_retriever.models.local.NemotronParse35", adapter_module.NemotronParse35)
     monkeypatch.setattr(
@@ -103,22 +111,25 @@ def test_local_single_pass_graph_submits_picture_text_prompt(
         lambda *args, **kwargs: [],
     )
     prefix = "</s><s><predict_bbox><predict_classes><output_markdown>"
-    disabled = prefix + "<predict_no_text_in_pic>"
-    params = ExtractParams(
-        method="nemotron_parse",
-        extract_text=True,
-        parse=ParseParams(task_prompt=disabled if explicit_opt_out else None),
-    )
+    prompts = {True: prefix + "<predict_text_in_pic>", False: prefix + "<predict_no_text_in_pic>"}
+    options = dict(extract_text=text, extract_infographics=infographics, extract_tables=True)
+    params = ExtractParams(method="nemotron_parse", **options, parse=ParseParams(task_prompt=prompts.get(override)))
     graph = build_graph(extraction_mode="pdf", extract_params=params)
     actor = NemotronParseGPUActor(**get_node_kwargs(graph, "NemotronParseActor"))
     with BytesIO() as buffer:
         Image.fromarray(_page()).save(buffer, format="PNG")
         frame = pd.DataFrame({"page_image": [{"image_b64": base64.b64encode(buffer.getvalue()).decode()}]})
+    parser = NemotronParse35(task_prompt=prompts.get(override))
     try:
+        parser(_page())
+        nemotron_parse_pages(frame.copy(), model=parser, **options)
         actor.process(frame)
-        prompt = disabled if explicit_opt_out else prefix + "<predict_text_in_pic>"
-        assert vllm_runtime.engine.generate.call_args.args[0][0]["prompt"] == "<pad>" + prompt
+        direct = prompts[True if override is None else override]
+        page = prompts[(text or infographics) if override is None else override]
+        requests = vllm_runtime.engine.generate.call_args_list
+        assert [call.args[0][0]["prompt"] for call in requests] == ["<pad>" + p for p in (direct, page, page)]
     finally:
+        parser.unload()
         actor.cleanup()
 
 

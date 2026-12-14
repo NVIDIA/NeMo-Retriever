@@ -92,6 +92,7 @@ def test_replaces_only_chart_and_maintains_order_and_crop_pixels(helpers):
     assert row["chart"][0]["bbox_xyxy_norm"] == BOX
     assert row["ordered_page_text"] == "Before\n" + text + "\nAfter"
     args = client.invoke_chat_completions_images.call_args.kwargs
+    assert args["task_prompt"].endswith("<predict_no_text_in_pic>")
     assert args["temperature"] == 0.1 and args["repetition_penalty"] == 1.0
     assert args["extra_body"] == dict(top_k=50, top_p=1.0, seed=0, max_tokens=8744, skip_special_tokens=False)
     crop = Image.open(io.BytesIO(base64.b64decode(args["image_b64_list"][0])))
@@ -149,6 +150,7 @@ def test_arrow_style_arrays_and_missing_ocr_entry(helpers):
     out = routing.route_chart_regions(source, model=model)
     assert out.iloc[0]["chart"][0]["bbox_xyxy_norm"] == BOX
     assert model.invoke_batch.call_args.args[0][0].shape == (10, 15, 3)
+    assert model.invoke_batch.call_args.kwargs["task_prompt"].endswith("<predict_no_text_in_pic>")
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 NEMOTRON_PARSE35_MODEL = "nvidia/Nemotron-3.5-Parse"
 NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT = "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
+NEMOTRON_PARSE35_PICTURE_TEXT_TASK_PROMPT = (
+    "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+)
 NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL = NEMOTRON_PARSE35_MODEL
 NEMOTRON_PARSE_LOCAL_MODELS = (NEMOTRON_PARSE35_MODEL,)
 

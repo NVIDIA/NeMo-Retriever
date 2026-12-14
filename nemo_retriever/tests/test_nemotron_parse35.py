@@ -76,7 +76,7 @@ def test_lazy_loading_pins_native_assets_and_preserves_tags(runtime: SimpleNames
     runtime.processor_loader.assert_called_once_with("/snapshot", trust_remote_code=True)
     runtime.generation_loader.assert_called_once_with("/snapshot")
     assert runtime.processor.call_args.kwargs["add_special_tokens"] is False
-    assert runtime.processor.call_args.kwargs["text"] == NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT
+    assert runtime.processor.call_args.kwargs["text"] == NEMOTRON_PARSE_LOCAL_DEFAULT_TASK_PROMPT
     assert runtime.processor.batch_decode.call_args.kwargs["skip_special_tokens"] is False
     assert runtime.generation_config.max_new_tokens == 123
     assert runtime.model.generate.call_args.kwargs["generation_config"] is runtime.generation_config
@@ -246,7 +246,7 @@ def test_invalid_inputs_do_not_download_weights(runtime: SimpleNamespace) -> Non
 @pytest.mark.parametrize("model_id", [None, NEMOTRON_PARSE35_MODEL])
 def test_gpu_actor_uses_only_parse35_and_loads_once(model_id: str | None) -> None:
     with patch("nemo_retriever.models.local.NemotronParse35") as parser:
-        actor = NemotronParseGPUActor(nemotron_parse_model=model_id)
+        actor = NemotronParseGPUActor(nemotron_parse_model=model_id, extract_text=True)
         actor._ensure_model()
         actor._ensure_model()
     parser.assert_called_once_with(
@@ -391,7 +391,7 @@ def test_native_output_uses_existing_pipeline_routing(
 
 
 def test_dflash_survives_actor_reconstruction_and_reaches_local_model():
-    actor = NemotronParseGPUActor(nemotron_parse_dflash_tokens=32)
+    actor = NemotronParseGPUActor(nemotron_parse_dflash_tokens=32, extract_infographics=True)
     reconstructed = NemotronParseGPUActor(**actor.get_constructor_kwargs())
     with patch("nemo_retriever.models.local.NemotronParse35") as parser:
         reconstructed._ensure_model()

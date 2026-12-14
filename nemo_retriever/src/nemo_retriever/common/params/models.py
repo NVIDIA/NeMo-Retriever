@@ -588,7 +588,8 @@ class ParseParams(_ParamsModel):
         api_key: Optional Parse-only credential, inheriting the extraction key when
             unset. Use ``NO_API_KEY`` to disable authentication for Parse only.
         request_timeout_s: Optional positive Parse request timeout, in seconds.
-        task_prompt: Optional native control prompt; unset preserves the model default.
+        task_prompt: Optional native control prompt. Local single-pass full-page Parse 3.5
+            reads picture text by default when extracting text or infographics.
         table_format: Rendering for Table blocks only: HTML, simple_html, markdown,
             or latex. Other block classes retain their model output rendering.
         temperature: Nonnegative sampling temperature; zero selects greedy decoding.
@@ -637,7 +638,10 @@ class ParseParams(_ParamsModel):
     task_prompt: Optional[str] = Field(
         default=None,
         min_length=1,
-        description="Optional native Parse control prompt. Unset preserves the model's default prompt.",
+        description=(
+            "Local single-pass full-page Parse 3.5 defaults to <predict_text_in_pic> when extracting text "
+            "or infographics and <predict_no_text_in_pic> when both are disabled. An explicit prompt wins."
+        ),
     )
     table_format: Optional[Literal["HTML", "simple_html", "markdown", "latex"]] = Field(
         default=None,
