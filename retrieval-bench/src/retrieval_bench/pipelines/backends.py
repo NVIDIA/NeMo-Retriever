@@ -121,7 +121,8 @@ def resolve_local_rank_cuda_device(
 
     For single-GPU workers (``tensor_parallel_size <= 1`` or non-vLLM adapters), resolves
     ``"cuda"`` to ``"cuda:<LOCAL_RANK>"`` when ``LOCAL_RANK`` is set, validating that the
-    ordinal is within the visible CUDA devices.
+    ordinal is within the visible CUDA devices. A Slurm task assigned one GPU
+    sees it at ordinal zero regardless of its node-local task ID.
 
     For vLLM workers with ``tensor_parallel_size > 1``:
       - When ``LOCAL_RANK`` is unset, or when a single local worker owns a scheduler-isolated
@@ -181,6 +182,14 @@ def resolve_local_rank_cuda_device(
         raise ValueError(f"Invalid LOCAL_RANK={local_rank!r}: expected a non-negative integer.")
 
     if effective_tp <= 1:
+        # A one-device mask alone could be shared by several torchrun workers.
+        # Require the worker to be the corresponding one-GPU Slurm task.
+        if (
+            visible_count == 1
+            and os.environ.get("SLURM_GPUS_PER_TASK") == "1"
+            and os.environ.get("SLURM_LOCALID") == str(local_rank)
+        ):
+            return "cuda:0"
         if visible_count is not None and local_rank >= visible_count:
             raise ValueError(f"LOCAL_RANK={local_rank} is out of range for {visible_count} visible CUDA device(s).")
         return f"cuda:{local_rank}"

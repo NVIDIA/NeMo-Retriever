@@ -1099,6 +1099,10 @@ def purge_llm_error_traces(
             help="Trusted traces root. Set this explicitly for runs saved outside the default traces directory.",
         ),
     ] = "traces",
+    trace_run_name: Annotated[
+        Optional[str],
+        typer.Option("--trace-run-name", help="Trusted trace run name. Defaults to the results directory name."),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option(
@@ -1138,7 +1142,8 @@ def purge_llm_error_traces(
         all_datasets=all_datasets, datasets=datasets, extra_short_names=_result_dataset_shorts([results_root])
     )
 
-    inferred_trace_run_name = results_root.name
+    trace_run_name_eff = trace_run_name or results_root.resolve().name
+    trusted_root = Path(traces_dir).resolve()
     total_marked = 0
     total_deleted = 0
 
@@ -1151,9 +1156,6 @@ def purge_llm_error_traces(
         ds_short = short_by_full[ds]
         result_path = results_root / f"{ds_short}.json"
 
-        trace_run_name_eff = inferred_trace_run_name
-        trusted_root = Path(traces_dir).resolve()
-
         if result_path.exists():
             try:
                 with open(result_path, "r") as f:
@@ -1163,11 +1165,10 @@ def purge_llm_error_traces(
             if isinstance(obj, dict):
                 trn = obj.get("trace_run_name", None)
                 tdir = obj.get("traces_dir", None)
-                if isinstance(trn, str) and trn:
-                    trace_run_name_eff = trn
-                if isinstance(tdir, str) and tdir:
-                    if Path(tdir).resolve() != trusted_root:
-                        raise typer.BadParameter("Saved trace root differs from --traces-dir. Verify the trace root.")
+                if isinstance(trn, str) and trn and trn != trace_run_name_eff:
+                    raise typer.BadParameter("Saved run differs from --trace-run-name. Verify the trace run.")
+                if isinstance(tdir, str) and tdir and Path(tdir).resolve() != trusted_root:
+                    raise typer.BadParameter("Saved trace root differs from --traces-dir. Verify the trace root.")
 
         if any(part in ("", ".", "..") or Path(part).name != part for part in (trace_run_name_eff, ds_short)):
             raise typer.BadParameter("Expected a single directory name for the trace run and dataset.")

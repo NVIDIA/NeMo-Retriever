@@ -376,3 +376,21 @@ def test_init_backend_resolves_colembed_local_rank_cuda_device(monkeypatch, back
         device="cuda",
     )
     assert fake_single.init_kwargs["device"] == "cuda"
+
+    # With one GPU assigned to each Slurm task, CUDA renumbers it to zero.
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setenv("SLURM_GPUS_PER_TASK", "1")
+    monkeypatch.setenv("SLURM_LOCALID", "1")
+    kwargs = dict(dataset_name="test", corpus_ids=["doc"], corpus=[{"markdown": "body"}], device="cuda")
+    backends_mod.init_backend(backend, **kwargs)
+    assert fake_single.init_kwargs["device"] == "cuda:0"
+
+    # Multiple workers launched inside one task cannot infer separate masks.
+    monkeypatch.setenv("SLURM_LOCALID", "0")
+    with pytest.raises(ValueError, match="out of range"):
+        backends_mod.init_backend(backend, **kwargs)
+    monkeypatch.delenv("SLURM_GPUS_PER_TASK")
+    monkeypatch.delenv("SLURM_LOCALID")
+    with pytest.raises(ValueError, match="out of range"):
+        backends_mod.init_backend(backend, **kwargs)

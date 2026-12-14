@@ -18,7 +18,7 @@ _COMMANDS = ("compare-results", "report-token-usage", "purge-llm-error-traces")
 def saved_run(tmp_path, monkeypatch):
     """Create canonical/custom results and successful/failed traces for each."""
     monkeypatch.setattr(cli, "get_available_datasets", lambda: ["bright/biology"])
-    results = tmp_path / "results" / "run"
+    results = tmp_path / "results" / "saved-run"
     results.mkdir(parents=True)
     traces = tmp_path / "trace-output"
     for name in _DATASETS:
@@ -138,7 +138,7 @@ def test_purge_still_requires_confirmation(saved_run):
         assert (traces / name / "failed.json").exists()
 
 
-@pytest.mark.parametrize("redirect", ["root", "run", "symlink"])
+@pytest.mark.parametrize("redirect", ["root", "run", "sibling", "symlink"])
 def test_purge_rejects_redirected_traces(saved_run, tmp_path, redirect):
     results, traces = saved_run
     result_path = results / "beir_custom.json"
@@ -152,10 +152,27 @@ def test_purge_rejects_redirected_traces(saved_run, tmp_path, redirect):
         saved["traces_dir"] = str(outside)
     elif redirect == "run":
         saved["trace_run_name"] = "../outside/saved-run"
+    elif redirect == "sibling":
+        saved["trace_run_name"] = "other-run"
+        sibling = traces.parent / "other-run"
+        target.parent.rename(sibling)
+        failed = sibling / "beir_custom" / "failed.json"
     else:
-        (traces.parent / "link").symlink_to(target.parent, target_is_directory=True)
-        saved["trace_run_name"] = "link"
+        traces.rename(traces.parent / "original")
+        traces.symlink_to(target.parent, target_is_directory=True)
     result_path.write_text(json.dumps(saved))
     result = _invoke("purge-llm-error-traces", results, ["--datasets", "beir_custom", "--no-dry-run", "--yes"])
     assert result.exit_code == 2, result.output
     assert failed.exists()
+
+
+def test_purge_accepts_explicit_run_for_renamed_results(saved_run):
+    results, traces = saved_run
+    renamed = results.rename(results.parent / "renamed")
+    result = _invoke(
+        "purge-llm-error-traces",
+        renamed,
+        ["--trace-run-name", "saved-run", "--datasets", "beir_custom", "--no-dry-run", "--yes"],
+    )
+    assert result.exit_code == 0, result.output
+    assert not (traces / "beir_custom" / "failed.json").exists()

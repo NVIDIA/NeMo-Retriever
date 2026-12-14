@@ -95,6 +95,14 @@ retrieval-bench evaluate dense-retrieval \
   --pipeline-args '{"model_id":"~/checkpoints/my_model","max_scoring_batch_size":2048}'
 ```
 
+### Multi-rank GPU selection
+
+With the default `cuda` device, workers use their local rank as the GPU index.
+When Slurm assigns one GPU per task (`SLURM_GPUS_PER_TASK=1`), a worker whose
+`LOCAL_RANK` matches `SLURM_LOCALID` uses `cuda:0` if it sees only one GPU.
+With other launchers that isolate one GPU per worker, pass
+`--retriever-device cuda:0` explicitly.
+
 ### Remote embeddings
 
 To use an OpenAI-compatible NVIDIA NIM embedding endpoint, set both
@@ -199,6 +207,8 @@ discovered from JSON filenames in the supplied results directories.
 both `--no-dry-run` and `--yes`. For a custom trace root, also pass
 `--traces-dir PATH`. Cleanup checks the saved root against this directory
 (default `traces`) and refuses to follow symbolic links to other directories.
+The trace run must match the results directory name. If you renamed the
+directory, pass the original run name with `--trace-run-name`.
 
 ### Trace caching
 
