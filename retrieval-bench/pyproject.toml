@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Retrieval pipeline benchmarking toolkit for ViDoRe V3 and BRIGHT leaderboards."
 authors = []
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.9,<3.14"
 license = { text = "Apache-2.0" }
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -38,7 +38,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.2.1", "ruff>=0.4.5"]
-vllm = ["vllm==0.32.0; sys_platform == 'linux'"]
+vllm = ["vllm==0.23.0; sys_platform == 'linux' and python_version >= '3.10'"]
 
 [project.scripts]
 retrieval-bench = "retrieval_bench.cli.main:app"

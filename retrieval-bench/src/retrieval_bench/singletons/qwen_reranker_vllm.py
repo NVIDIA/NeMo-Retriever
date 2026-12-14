@@ -246,7 +246,7 @@ class QwenRerankerVLLMSingleton:
                 from vllm.inputs import TokensPrompt  # type: ignore
             except ImportError as e:  # pragma: no cover
                 raise ImportError(
-                    "vLLM is required for qwen3-reranker-* backends. "
+                    "Qwen3 rerankers require the vLLM extra (Linux, Python 3.10+). "
                     "Install with `pip install 'retrieval-bench[vllm]'` "
                     "or `pip install -e '.[vllm]'` from a source checkout."
                 ) from e
@@ -401,7 +401,11 @@ class QwenRerankerVLLMSingleton:
     def _ensure_sync_runner(self) -> asyncio.Runner:
         with self._lock:
             if self._sync_runner is None:
-                self._sync_runner = asyncio.Runner()
+                try:
+                    from asyncio import Runner
+                except ImportError as exc:
+                    raise RuntimeError("Synchronous Qwen3 reranking requires Python 3.11 or newer.") from exc
+                self._sync_runner = Runner()
             return self._sync_runner
 
     def _close_sync_runner(self) -> None:

@@ -618,13 +618,15 @@ def validate_backend_adapter(backend: str, adapter: str) -> None:
 
     Called both by the CLI (so unsupported pairs fail before the dataset
     loads) and by ``_init_api_backend`` (so programmatic callers get the same
-    error). ``hf`` accepts every backend.
+    error). ``hf`` accepts backends with local defaults.
     """
     if adapter not in VALID_BACKEND_ADAPTERS:
         raise ValueError(
             f"Unknown backend_adapter {adapter!r}. Must be one of: {', '.join(sorted(VALID_BACKEND_ADAPTERS))}"
         )
     if adapter == "hf":
+        if backend in VALID_BACKENDS and backend not in _BACKEND_DEFAULTS:
+            raise ValueError(f"Backend {backend!r} requires backend_adapter='nim-openai'.")
         return
     if adapter == "vllm":
         if backend in _VLLM_CAPABLE_BACKENDS:
@@ -741,6 +743,7 @@ def get_backend_defaults(backend: str) -> Dict[str, Any]:
     """Return a copy of the default kwargs for a backend."""
     if backend not in VALID_BACKENDS:
         raise ValueError(f"Unknown backend {backend!r}. Must be one of: {', '.join(sorted(VALID_BACKENDS))}")
+    validate_backend_adapter(backend, "hf")
     return dict(_BACKEND_DEFAULTS[backend])
 
 

@@ -237,15 +237,16 @@ def test_pipeline_forwards_contextual_qwen_reranker_instruction(monkeypatch) -> 
 
 class TestRetrieveToolRerankerBody:
     def test_overlapping_rerank_calls_keep_in_band_stats(self) -> None:
-        retr = _ContextAwareRetriever()
-        rerk = _OverlappingStatsReranker()
-        tool1 = RetrieveTool(retriever=retr, top_k=5, reranker=rerk, rerank_depth=10)
-        tool2 = RetrieveTool(retriever=retr, top_k=5, reranker=rerk, rerank_depth=10)
+        async def run():
+            retr = _ContextAwareRetriever()
+            rerk = _OverlappingStatsReranker()
+            tool1 = RetrieveTool(retriever=retr, top_k=5, reranker=rerk, rerank_depth=10)
+            tool2 = RetrieveTool(retriever=retr, top_k=5, reranker=rerk, rerank_depth=10)
 
-        async def run() -> None:
             await asyncio.gather(tool1._acall(query="q1"), tool2._acall(query="q2"))
+            return tool1, tool2
 
-        asyncio.run(run())
+        tool1, tool2 = asyncio.run(run())
 
         assert tool1.rerank_calls == 1
         assert tool2.rerank_calls == 1

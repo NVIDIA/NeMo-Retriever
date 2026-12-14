@@ -58,7 +58,7 @@ def _doc_len_by_modality(modality: str) -> int:
     raise ValueError(f"Unknown doc_modality '{modality}'. Expected: 'image', 'text', or 'image_text'.")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _CacheMeta:
     dataset_name: str
     model_id: str

@@ -24,17 +24,18 @@ By March 13, 2026, the Nemo Retriever's Agentic Retrieval Pipeline placed 1st on
 
 ## Installation
 
-Use Python 3.11 through 3.13. If you use Python 3.9 or 3.10, upgrade before
-installing this release. The Qwen3 reranker uses `asyncio.Runner`, which
-requires Python 3.11 or later.
-
-Install the package from the `retrieval-bench` directory.
+The base package supports Python 3.9 through 3.13. Install it from the
+`retrieval-bench` directory.
 
 ```bash
 pip install -e .
 ```
 
-vLLM-backed retriever and reranker support is available through an optional extra:
+For the vLLM embedding adapter or the Qwen3 reranker, use Linux with Python
+3.10 through 3.13 and install the optional `vllm` extra. This extra pins
+`vllm==0.23.0`. Only the synchronous Qwen3 `rerank()` wrapper needs
+Python 3.11 or later for `asyncio.Runner`. The evaluation pipelines use
+`arerank()`.
 
 ```bash
 pip install -e ".[vllm]"

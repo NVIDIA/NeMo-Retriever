@@ -162,7 +162,7 @@ def _wrap_instruct(task_description: str, query: str) -> str:
     return f"Instruct: {task_description}\nQuery: {query}"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _CacheMeta:
     # ``corpus_name`` is the cache-key identifier and collapses across
     # dataset_name aliases that share a corpus (e.g. trqa/wiki1 +

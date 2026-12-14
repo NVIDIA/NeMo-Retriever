@@ -890,7 +890,7 @@ class TestKeywordSearchBackendValidation:
     def test_errors_for_hybrid_backend(self):
         result = self._invoke("--backend", "hybrid")
         assert result.exit_code == 1
-        combined = (result.stdout or "") + (result.stderr or "")
+        combined = result.output
         assert "ERROR: --enable-keyword-search is incompatible" in combined
         assert "cannot use BM25 both inside hybrid" in combined
 

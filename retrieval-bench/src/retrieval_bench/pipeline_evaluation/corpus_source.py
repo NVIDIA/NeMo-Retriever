@@ -49,7 +49,9 @@ def corpus_cache_key(dataset_name: str, corpus_ids: Sequence[str], corpus_texts:
     if not str(dataset_name).startswith("beir:"):
         return dataset_name
     digest = hashlib.sha256()
-    for doc_id, text in zip(corpus_ids, corpus_texts, strict=True):
+    if len(corpus_ids) != len(corpus_texts):
+        raise ValueError("BEIR corpus IDs and texts must have the same length.")
+    for doc_id, text in zip(corpus_ids, corpus_texts):
         for value in (doc_id, text):
             data = value.encode("utf-8")
             digest.update(len(data).to_bytes(8, "big"))

@@ -29,8 +29,12 @@ def test_valid_backends_is_non_empty_set():
     assert VALID_BACKENDS
 
 
-def test_get_backend_defaults_returns_copy():
-    backend = next(iter(VALID_BACKENDS))
+@pytest.mark.parametrize("backend", sorted(VALID_BACKENDS))
+def test_get_backend_defaults_returns_copy(backend):
+    if backend == "nemotron-3-embed-1b":
+        with pytest.raises(ValueError, match="nim-openai"):
+            get_backend_defaults(backend)
+        return
 
     cfg1 = get_backend_defaults(backend)
     cfg2 = get_backend_defaults(backend)

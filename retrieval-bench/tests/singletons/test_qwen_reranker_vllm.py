@@ -365,6 +365,16 @@ def test_arerank_allows_different_queries_to_overlap():
     assert reranker._active_calls == 0
 
 
+def test_runner_only_required_for_sync_reranking(monkeypatch):
+    monkeypatch.delattr(asyncio, "Runner", raising=False)
+    reranker = QwenRerankerVLLMSingleton()
+    reranker._state = _fake_state(_FakeAsyncLLM(expected_requests=0))
+    assert asyncio.run(reranker.arerank("query", [], depth=0))[0] == []
+    with pytest.raises(RuntimeError, match="Python 3.11"):
+        reranker.rerank("query", [], depth=0)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.Runner requires Python 3.11")
 def test_rerank_sync_wrapper_works_outside_event_loop():
     fake_llm = _FakeAsyncLLM(expected_requests=3)
     reranker = QwenRerankerVLLMSingleton()
@@ -379,6 +389,7 @@ def test_rerank_sync_wrapper_works_outside_event_loop():
     reranker.unload()
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.Runner requires Python 3.11")
 def test_rerank_sync_wrapper_reuses_event_loop_across_calls():
     fake_llm = _FakeAsyncLLM(expected_requests=1)
     reranker = QwenRerankerVLLMSingleton()

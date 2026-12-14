@@ -304,7 +304,7 @@ def test_cli_from_results_prices_a_single_file(tmp_path):
         ],
     )
 
-    assert result.exit_code == 0, result.stdout + (result.stderr if result.stderr else "")
+    assert result.exit_code == 0, result.output
     # Total = $0.445 from the worked example.
     assert "$0.4450" in result.stdout
     assert save_path.exists()
@@ -332,7 +332,7 @@ def test_cli_from_results_warns_and_skips_unknown_model(tmp_path):
     result = runner.invoke(cost_app, ["from-results", str(results), "--no-rich"])
 
     assert result.exit_code == 2
-    combined = (result.stdout or "") + (getattr(result, "stderr", "") or "")
+    combined = result.output
     assert "no rate for model" in combined
     assert "SKIP" in result.stdout
 

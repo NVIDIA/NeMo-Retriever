@@ -107,8 +107,8 @@ class _VllmDenseState(_HfDenseState):
             from vllm.config import PoolerConfig  # type: ignore
         except ImportError as e:  # pragma: no cover
             raise ImportError(
-                "vLLM is required for backend_adapter='vllm'. "
-                "Install with `pip install vllm` or a project extra that includes vLLM."
+                "The vLLM embedding adapter requires the vLLM extra (Linux, Python 3.10+). "
+                "Install with `pip install -e '.[vllm]'` from a source checkout."
             ) from e
 
         llm_kwargs: Dict[str, Any] = {

@@ -71,7 +71,7 @@ def bm25_model_id(*, stemmer_language: str, k1: float, b: float, base: str = "bm
     return f"{base}__stemmer_{stemmer_language}__k1_{_format_param(k1)}__b_{_format_param(b)}"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _CacheMeta:
     # ``corpus_name`` collapses dataset_name aliases that share a corpus
     # (e.g. trqa/wiki1 + trqa/wiki2 both key under ``trqa__wiki_partial``); see

@@ -103,10 +103,9 @@ def _run_answer_judges_concurrently(
     query order so per-run summaries stay deterministic regardless of the order
     in which judge calls complete.
     """
-    sem = asyncio.Semaphore(max(1, int(concurrency)))
 
     async def _judge_one(
-        qid: str, query_text: str, generated_answer: str, ground_truth_answer: str
+        qid: str, query_text: str, generated_answer: str, ground_truth_answer: str, sem: asyncio.Semaphore
     ) -> Tuple[str, Dict[str, Any], str]:
         try:
             raw_answer_eval = await aevaluate_answer_generation(
@@ -154,7 +153,9 @@ def _run_answer_judges_concurrently(
 
     async def _run_all() -> Dict[str, Tuple[Dict[str, Any], str]]:
         out: Dict[str, Tuple[Dict[str, Any], str]] = {}
-        coros = [_judge_one(qid, q, gen, gt) for (qid, q, gen, gt) in judge_jobs]
+        # Python 3.9 binds the semaphore to the event loop at construction.
+        sem = asyncio.Semaphore(max(1, int(concurrency)))
+        coros = [_judge_one(qid, q, gen, gt, sem) for (qid, q, gen, gt) in judge_jobs]
         with tqdm(total=len(coros), desc="Evaluate Answers") as pbar:
             for fut in asyncio.as_completed(coros):
                 qid, answer_eval, outcome = await fut

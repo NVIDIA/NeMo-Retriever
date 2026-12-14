@@ -285,7 +285,7 @@ class TestCliMutualExclusivity:
 
     def _assert_mutex_error(self, result):
         assert result.exit_code != 0
-        combined = result.stdout + (result.stderr or "") if hasattr(result, "stderr") else result.stdout
+        combined = result.output
         assert "mutually exclusive" in combined
 
     def test_dense_retrieval_rejects_both(self):
