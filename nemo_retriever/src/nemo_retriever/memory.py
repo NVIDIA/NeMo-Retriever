@@ -149,9 +149,10 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
     from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor as GPUEmbedActor
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 
-    params = params.model_copy(
-        update={"api_key": resolve_remote_api_key(params.api_key), "query_max_length": QUERY_MAX_TOKENS}
-    )
+    update: dict[str, object] = {"api_key": resolve_remote_api_key(params.api_key)}
+    if "query_max_length" not in params.model_fields_set:
+        update["query_max_length"] = QUERY_MAX_TOKENS
+    params = params.model_copy(update=update)
     close: Callable[[], None] = lambda: None
     if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is GPUEmbedActor:
         warm_local_models({"stages": [], "embed": build_embed_kwargs(params)})  # both embedders share this model
