@@ -146,6 +146,8 @@ def test_input_byte_limit_must_be_positive(tokenizer, limit):
         NEMOTRON_35_EMBED_MODEL,
         NEMOTRON_35_EMBED_BF16_MODEL,
         NEMOTRON_35_EMBED_NVFP4_MODEL,
+        "nvidia/Nemotron-3.5-Embed-8B-BF16",
+        "nvidia/Nemotron-3.5-Embed-8B-NVFP4",
         "custom/model",
     ],
 )
@@ -170,6 +172,63 @@ def test_automatic_byte_cap_is_scoped_to_remote_nemotron35(tokenizer, monkeypatc
     assert policy.max_input_bytes == (65536 if remote_nemotron35 else None)
     assert policy.strip_existing_prefix is not remote_nemotron35
     assert kwargs["embedding_input_policy"] is policy
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["nvidia/Nemotron-3.5-Embed-8B-BF16", "nvidia/Nemotron-3.5-Embed-8B-NVFP4"],
+)
+def test_remote_8b_admission_splits_before_http_without_truncation(tokenizer, monkeypatch, model):
+    checkpoint = SimpleNamespace(
+        model_id="test/tokenizer",
+        revision="pinned",
+        max_input_tokens=32768,
+        model_type="bert",
+        document_prefix="passage: ",
+        document_prefix_declared=True,
+    )
+    monkeypatch.setattr(embedding_input, "load_chunk_tokenizer", lambda *args, **kwargs: tokenizer)
+    endpoint = "http://embedding.test/v1/embeddings"
+    kwargs = {
+        "embed_model_name": model,
+        "embedding_endpoint": endpoint,
+        "max_length": 32768,
+        "_embedding_checkpoint": checkpoint,
+    }
+    policy = embedding_input.configure_embedding_input_policy(kwargs)
+    text = "a" * 73599
+    assert policy._formatted_token_count(text) < policy.max_tokens
+    payloads = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        if any(len(("passage: " + prompt).encode("utf-8")) > 65536 for prompt in payload["input"]):
+            return httpx.Response(400, json={"message": "input exceeds maximum of 65536 characters"})
+        return httpx.Response(
+            200,
+            json={"data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(payload["input"]))]},
+        )
+
+    frame = pd.DataFrame({"text": ["before", text, "after"]})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(main_text_embed, "_get_embed_http_client", lambda: client)
+        result = runtime.embed_text_main_text_embed(
+            frame,
+            model_name=model,
+            embedding_endpoint=endpoint,
+            embedding_input_policy=policy,
+        )
+
+    assert result.embedding_error.isna().all()
+    assert result.embedding.notna().all()
+    sent = [prompt for payload in payloads for prompt in payload["input"]]
+    assert sent[0] == "before" and sent[-1] == "after"
+    assert len(sent) > len(frame)
+    assert "".join(sent[1:-1]) == text
+    assert all(payload["truncate"] == "NONE" for payload in payloads)
+    assert all(payload["model"] == model for payload in payloads)
+    assert all(len(policy._format(prompt).encode("utf-8")) <= 65536 for prompt in sent)
 
 
 @pytest.mark.parametrize("text", ["a" * 73514, "aaaaaaaaé" * 6600, "a" * 65528, "passage: " + "a" * 65519, "[" * 17000])
