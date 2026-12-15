@@ -44,7 +44,7 @@ The server binds `127.0.0.1` by default. Expose it through a TLS-terminating pro
 | `POST /v1/stores/{store}/search` | `query`, `top_k` (1–50, default 10) | Hits (`key`, `text`, `source`, `distance`), nearest first |
 | `DELETE /v1/stores/{store}` | — | `204` |
 | `/mcp` | Streamable HTTP. Send the bearer token and an `X-Store` header. | `save` and `search` tools |
-| `GET /health` | — | `200`, or `503` once Ray stops restarting an actor of any stage. No token needed. |
+| `GET /health` | — | `200`, or `503` once an actor of any stage cannot be restarted. No token needed. |
 
 Saving an existing `key` replaces that row. Uploading a document again with the same filename replaces its
 `filename#i` rows. If the new version has fewer pages, its trailing rows from the old version remain.
@@ -61,6 +61,5 @@ Saving an existing `key` replaces that row. Uploading a document again with the 
 ## Known gaps
 
 - One GPU and one process per data root. Store locks and open tables live in that process.
-- Ray restarts a dead actor up to 3 times and retries its calls, then `/health` turns `503`.
-- A failed stage call is retried one request at a time, so one bad document fails only its own request.
+- A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and does not retry the crashing call.
 - Pages that fail extraction are dropped from the document's rows without being reported.

@@ -58,6 +58,7 @@ def test_a_bad_request_fails_alone_when_batched_with_others(cluster):
     ok, boom, fine = asyncio.run(main())
     assert ok["text"].tolist() == ["OK"] and fine["text"].tolist() == ["FINE"]
     assert "boom" in str(boom)
+    assert live.stats()["Upper"] == (4, 6)  # one merged call of 3 rows, then each request alone
 
 
 def test_a_call_never_merges_past_the_stage_batch_size(cluster):
@@ -70,16 +71,18 @@ def test_a_call_never_merges_past_the_stage_batch_size(cluster):
     assert live.stats()["Upper"] == (3, 9)  # 3 + 3 rows would pass 4
 
 
-def test_health_fails_once_ray_stops_restarting_an_actor(cluster):
-    live = Live(cluster, [plan(Upper, 1)])
+def test_a_request_that_crashes_its_actor_fails_alone_and_the_actor_restarts(cluster):
+    live = Live(cluster, [plan(Upper, 8)])
 
     async def main():
-        assert live.healthy()
-        with pytest.raises(Exception):
-            await live.run(pd.DataFrame({"text": ["exit"]}))
-        return live.healthy()
+        frames = [pd.DataFrame({"text": [t]}) for t in ("ok", "exit", "fine")]
+        out = await asyncio.gather(*(live.run(f) for f in frames), return_exceptions=True)
+        return out, live.healthy()
 
-    assert asyncio.run(main()) is False
+    (ok, crashed, fine), healthy = asyncio.run(main())
+    assert ok["text"].tolist() == ["OK"] and fine["text"].tolist() == ["FINE"]
+    assert isinstance(crashed, Exception) and healthy
+    assert live.stats()["Upper"] == (4, 6)
 
 
 def test_text_uses_the_embed_actors_for_passages_and_queries(cluster):
