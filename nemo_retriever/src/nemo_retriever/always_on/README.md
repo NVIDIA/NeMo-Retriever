@@ -5,6 +5,9 @@ many concurrent sessions over REST. No NIM is required.
 
 Experimental: the package is not exported, its API may change, and it runs as one process per data root on one GPU.
 
+`retriever memory serve` is the lighter tool for text-only agent memory: it embeds short facts, needs no GPU, and
+serves them over MCP. This package is for sessions that also add PDFs, and keeps the extraction models resident.
+
 ## Design
 
 - **One Ray actor pool per graph stage** (`stages.py`). Pools start once at server start, sized by the planner that
