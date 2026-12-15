@@ -2,6 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import time
 
 import pandas as pd
@@ -60,6 +61,8 @@ class Upper(AbstractOperator, GPUOperator):
 
     def process(self, data, **kwargs):
         time.sleep(0.02)
+        if (data["text"] == "exit").any():
+            os._exit(1)
         if (data["text"] == "boom").any():
             raise RuntimeError("boom")
         return data.assign(text=data["text"].str.upper())
