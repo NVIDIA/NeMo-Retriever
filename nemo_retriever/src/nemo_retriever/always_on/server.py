@@ -65,7 +65,7 @@ class SearchRequest(BaseModel):
     query: Annotated[str, StringConstraints(min_length=1, max_length=8_192)]
     top_k: Annotated[int, Field(ge=1, le=50)] = 10
     # Other stores of the same owner to search together with the one in the path.
-    also: Annotated[list[StoreId], Field(max_length=16)] = []
+    extra_stores: Annotated[list[StoreId], Field(max_length=16)] = []
 
 
 class Hit(BaseModel):
@@ -83,6 +83,8 @@ class Graph(Protocol):
     queries: Callable[[pd.DataFrame], Awaitable[pd.DataFrame]]
 
     async def run(self, frame: pd.DataFrame) -> pd.DataFrame: ...
+
+    def healthy(self) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -172,9 +174,10 @@ class Stores:
         return sorted(hits, key=lambda hit: hit.distance)[:top_k]
 
     async def delete(self, owner: str, store: str) -> None:
-        self._writes.pop((owner, store), None)
-        async with self._locks.pop((owner, store), asyncio.Lock()):
-            self._tables.pop((owner, store), None)
+        name = (owner, store)
+        async with self._locks.setdefault(name, asyncio.Lock()):  # an add waits until the table is gone
+            self._writes.pop(name, None)
+            self._tables.pop(name, None)
             await asyncio.to_thread(self._db(owner).drop_table, store, ignore_missing=True)
 
 
@@ -192,19 +195,29 @@ def _key(item: TextItem) -> str:
     return item.key or hashlib.sha256(item.text.encode()).hexdigest()[:16]
 
 
-class _BodyLimit:
-    """413 before a body over the limit is buffered, whether or not the client sends Content-Length."""
+def _owner(tokens: dict[str, str], authorization: str) -> str | None:
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return next((name for known, name in tokens.items() if hmac.compare_digest(token, known)), None)
 
-    def __init__(self, app: Callable[..., Awaitable[None]], limit: int) -> None:
-        self._app, self._limit = app, limit
+
+class _Gate:
+    """401 and 413 before any body is read or an MCP session opens; only /health is open."""
+
+    def __init__(self, app: Callable[..., Awaitable[None]], tokens: dict[str, str], limit: int) -> None:
+        self._app, self._tokens, self._limit = app, tokens, limit
 
     async def __call__(
         self, scope: dict, receive: Callable[[], Awaitable[dict]], send: Callable[..., Awaitable[None]]
     ) -> None:
-        too_big = JSONResponse({"detail": f"Request body is over {self._limit} bytes."}, 413)
-        if scope["type"] != "http":
+        if scope["type"] != "http" or scope["path"] == "/health":
             return await self._app(scope, receive, send)
-        if int(dict(scope["headers"]).get(b"content-length", 0)) > self._limit:
+        headers = dict(scope["headers"])
+        if _owner(self._tokens, headers.get(b"authorization", b"").decode("latin-1")) is None:
+            return await JSONResponse({"detail": "Missing or unknown bearer token."}, 401)(scope, receive, send)
+        too_big = JSONResponse({"detail": f"Request body is over {self._limit} bytes."}, 413)
+        if int(headers.get(b"content-length", 0)) > self._limit:
             return await too_big(scope, receive, send)
         seen = 0
 
@@ -230,15 +243,14 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
     mcp = FastMCP("nemo-retriever")
     mcp_app = mcp.http_app(path="/mcp")
     app = FastAPI(title="NeMo Retriever", lifespan=lifespan)
-    app.add_middleware(_BodyLimit, limit=settings.max_request_bytes)
+    app.add_middleware(_Gate, tokens=settings.tokens, limit=settings.max_request_bytes)
     stores = Stores(settings.root, models.dim)
 
     def owner_of(authorization: str) -> str:
-        scheme, _, token = authorization.partition(" ")
-        for known, name in settings.tokens.items():
-            if scheme.lower() == "bearer" and hmac.compare_digest(token, known):
-                return name
-        raise HTTPException(401, "Missing or unknown bearer token.")
+        name = _owner(settings.tokens, authorization)
+        if name is None:
+            raise HTTPException(401, "Missing or unknown bearer token.")
+        return name
 
     def owner(request: Request) -> str:
         return owner_of(request.headers.get("authorization", ""))
@@ -259,7 +271,10 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
         return await models.graph.run(pd.DataFrame([{"bytes": data, "path": filename}]))
 
     async def add(who: str, store: str, body: AddRequest) -> AddResponse:
-        documents = [(item.filename, _readable_pdf(item)) for item in body.items if isinstance(item, DocumentItem)]
+        uploads = [item for item in body.items if isinstance(item, DocumentItem)]
+        # Decoding and opening up to ~190 MB of PDF would stall every session if it ran on the event loop.
+        pdfs = await asyncio.gather(*(asyncio.to_thread(_readable_pdf, item) for item in uploads))
+        documents = [(item.filename, data) for item, data in zip(uploads, pdfs)]
         texts = [item for item in body.items if isinstance(item, TextItem)]
         vectors = await embed([item.text for item in texts], query=False) if texts else []
         now = time.time()
@@ -271,14 +286,14 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
             rows += [
                 {"key": f"{filename}#{i}", "text": str(text), "source": filename, "saved_at": now} | {"vector": vector}
                 for i, (text, vector) in enumerate(zip(frame["text"], frame["embedding"]))
-                if hasattr(vector, "__len__")  # rows the embedder skipped, e.g. empty text, carry no vector
+                if np.ndim(vector) == 1  # rows the embedder skipped, e.g. empty text, carry None instead of a vector
             ]
         await stores.add(who, store, rows)
         return AddResponse(keys=[str(row["key"]) for row in rows])
 
     async def search(who: str, store: str, body: SearchRequest) -> list[Hit]:
         (vector,) = await embed([body.query], query=True)
-        return await stores.search(who, [store, *body.also], vector, body.top_k)
+        return await stores.search(who, [store, *body.extra_stores], vector, body.top_k)
 
     @app.post("/v1/stores/{store}/items")
     async def add_route(store: StoreId, body: AddRequest, who: str = Depends(owner)) -> AddResponse:
@@ -317,8 +332,9 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
         return await tool(lambda who, store: search(who, store, body))
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    async def health() -> JSONResponse:
+        ok = models.graph.healthy()
+        return JSONResponse({"status": "ok" if ok else "a stage stopped serving"}, 200 if ok else 503)
 
     app.mount("/", mcp_app)
     return app

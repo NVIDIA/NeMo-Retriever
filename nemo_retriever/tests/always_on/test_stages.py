@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import os
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -12,16 +10,17 @@ import pandas as pd
 import pytest
 import ray
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-from fake_ops import Empty, Split, Upper  # noqa: E402
-from nemo_retriever.always_on.stages import Live, StagePlan  # noqa: E402
+from nemo_retriever.always_on.stages import Live, StagePlan
+from tests.always_on.fake_ops import Empty, Split, Upper
+
+PROJECT = Path(__file__).resolve().parents[2]  # actors import nemo_retriever and the fake operators from here
 
 
 @pytest.fixture(scope="module")
 def cluster():
-    os.environ["PYTHONPATH"] = f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"
-    ray.init(num_cpus=4, include_dashboard=False)
+    ray.init(
+        num_cpus=4, include_dashboard=False, runtime_env={"env_vars": {"PYTHONPATH": f"{PROJECT / 'src'}:{PROJECT}"}}
+    )
     yield ray
     ray.shutdown()
 
@@ -114,6 +113,7 @@ def test_an_empty_stage_output_and_cancelled_callers_keep_every_slot_serving(clu
             await asyncio.wait_for(untagged, 5)
         out = await asyncio.wait_for(live.run(pd.DataFrame({"text": ["still"]})), 5)
         tail = await asyncio.wait_for(empty.run(pd.DataFrame({"text": ["again"]})), 5)
+        assert live.healthy() and empty.healthy()  # inside the loop: closing it ends every stage task
         return out, tail
 
     out, tail = asyncio.run(main())
