@@ -109,6 +109,9 @@ def test_an_empty_stage_output_and_cancelled_callers_keep_every_slot_serving(clu
             await asyncio.sleep(0.005)
             call.cancel()
             await asyncio.sleep(0.05)
+        untagged = empty.run(pd.DataFrame({"text": ["untagged"]}))
+        with pytest.raises(RuntimeError, match="_req"):
+            await asyncio.wait_for(untagged, 5)
         out = await asyncio.wait_for(live.run(pd.DataFrame({"text": ["still"]})), 5)
         tail = await asyncio.wait_for(empty.run(pd.DataFrame({"text": ["again"]})), 5)
         return out, tail
