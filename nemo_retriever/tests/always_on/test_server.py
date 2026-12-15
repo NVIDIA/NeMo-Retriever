@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import socket
 import threading
 import time
@@ -51,8 +52,13 @@ def _pdf(pages: int) -> str:
     return base64.b64encode(out.getvalue()).decode()
 
 
-def _serve(tmp_path: Path, max_inflight: int = 256) -> str:
-    settings = Settings(root=tmp_path, tokens={"tokA": "alice", "tokB": "bob"}, max_inflight=max_inflight)
+def _serve(tmp_path: Path, max_inflight: int = 256, max_request_bytes: int = 1 << 20) -> str:
+    settings = Settings(
+        root=tmp_path,
+        tokens={"tokA": "alice", "tokB": "bob"},
+        max_inflight=max_inflight,
+        max_request_bytes=max_request_bytes,
+    )
     app = create_app(settings, Models(graph=FakeGraph(), dim=DIM))
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -141,6 +147,18 @@ def test_overload_is_429_not_queueing(tmp_path):
 
     codes = [r.status_code for r in asyncio.run(burst())]
     assert set(codes) == {200, 429} and codes.count(200) >= 4
+
+
+def test_oversized_body_is_413_with_or_without_content_length(tmp_path):
+    url = _serve(tmp_path, max_request_bytes=4096)
+    body = json.dumps({"items": [{"type": "document", "filename": "big.pdf", "data_b64": _pdf(40)}]}).encode()
+    assert len(body) > 4096
+    headers = A | {"content-type": "application/json"}
+    with httpx.Client(base_url=url) as c:
+        assert c.post("/v1/stores/s1/items", headers=headers, content=body).status_code == 413
+        chunked = c.post("/v1/stores/s1/items", headers=headers, content=iter([body[:3000], body[3000:]]))
+        assert chunked.status_code == 413
+        assert c.post("/v1/stores/s1/search", headers=A, json={"query": "x"}).status_code == 200
 
 
 def test_mcp_save_search_isolation(tmp_path):
