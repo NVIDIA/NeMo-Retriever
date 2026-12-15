@@ -318,7 +318,8 @@ def main() -> None:
     args = parser.parse_args()
     settings = Settings(root=args.root, tokens=json.loads(args.tokens.read_text()), max_inflight=args.max_inflight)
     models = load_models(args.embed_model)
-    uvicorn.run(create_app(settings, models), host=args.host, port=args.port)
+    # uvicorn's 5 s keep-alive closes connections whose next request the loop has not read yet under load.
+    uvicorn.run(create_app(settings, models), host=args.host, port=args.port, timeout_keep_alive=75)
 
 
 if __name__ == "__main__":
