@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 import ray
@@ -66,6 +67,7 @@ def test_text_uses_the_embed_actors_for_passages_and_queries(cluster):
     async def main():
         passage = await live.passages(pd.DataFrame({"text": ["abc"]}))
         query = await live.queries(pd.DataFrame({"text": ["abcd"]}))
+        assert passage["vector"][0].dtype == np.float32
         return passage["vector"][0].tolist(), query["vector"][0].tolist()
 
     assert asyncio.run(main()) == ([3.0, 0.0], [4.0, 1.0])

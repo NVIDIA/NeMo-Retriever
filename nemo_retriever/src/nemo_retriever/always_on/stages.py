@@ -15,6 +15,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import numpy as np
 import pandas as pd
 
 REQ = "_req"
@@ -34,6 +35,11 @@ class StagePlan:
     batch_rows: int
 
 
+def _rows(vectors: Any) -> list[np.ndarray]:
+    """Local embedders return a torch tensor (often bf16); hand callers plain float32 rows."""
+    return list(np.asarray(vectors.float().cpu() if hasattr(vectors, "cpu") else vectors, dtype=np.float32))
+
+
 class _Actor:
     def __init__(self, cls: type, kwargs: dict[str, Any]) -> None:
         self._operator = cls(**kwargs)
@@ -43,10 +49,10 @@ class _Actor:
         return out if isinstance(out, pd.DataFrame) else pd.DataFrame(out)  # extraction returns error records
 
     def passages(self, frame: pd.DataFrame) -> pd.DataFrame:
-        return frame.assign(vector=list(self._operator._model.embed(frame["text"].tolist())))
+        return frame.assign(vector=_rows(self._operator._model.embed(frame["text"].tolist())))
 
     def queries(self, frame: pd.DataFrame) -> pd.DataFrame:
-        return frame.assign(vector=list(self._operator._model.embed_queries(frame["text"].tolist())))
+        return frame.assign(vector=_rows(self._operator._model.embed_queries(frame["text"].tolist())))
 
 
 class Stage:
