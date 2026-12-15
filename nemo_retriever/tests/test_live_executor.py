@@ -369,7 +369,9 @@ def test_live_appends_to_lancedb_across_calls_through_the_vdb_stream(tmp_path, l
 
 
 @pytest.mark.integration
-def test_shared_appends_start_before_the_table_lock_and_commit_independently(pools, tmp_path, monkeypatch) -> None:
+def test_shared_appends_finish_extraction_before_the_table_lock_and_commit_independently(
+    pools, tmp_path, monkeypatch
+) -> None:
     from nemo_retriever.common.vdb import lancedb as backend
 
     def embed(rows):
@@ -395,7 +397,7 @@ def test_shared_appends_start_before_the_table_lock_and_commit_independently(poo
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as threads:
         patch.setattr(backend, "_table_mutation_lock", observe_lock)
         first, second = threads.map(append, ("a", "b"), (2, 3))
-    assert sorted(p.name for p in ready) == ["a-0.ready", "b-0.ready"]
+    assert sorted(p.name for p in ready) == ["a-0.ready", "a-1.ready", "b-0.ready", "b-1.ready", "b-2.ready"]
     assert first == [{"input_rows": 2, "submitted_records": 2}]
     assert second == [{"input_rows": 3, "submitted_records": 3}]
 

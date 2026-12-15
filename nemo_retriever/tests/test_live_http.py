@@ -187,7 +187,7 @@ def test_requests_that_must_run_alone_are_never_combined(stage, monkeypatch):
         ({"overwrite": False, "_service_index_mode": "defer"}, False),
     ],
 )
-def test_only_single_pdf_local_appends_can_prepare_while_the_table_is_busy(monkeypatch, options, overlap):
+def test_only_single_input_local_appends_can_prepare_concurrently(monkeypatch, options, overlap):
     pipeline = create_ingestor(run_mode="live").extract().embed().vdb_upload(vdb_kwargs=options)
 
     def run(self):
@@ -199,9 +199,28 @@ def test_only_single_pdf_local_appends_can_prepare_while_the_table_is_busy(monke
         for body, expected in [
             ({"files": [pdf]}, overlap),
             ({"files": [pdf, ("files", ("b.pdf", b"two"))]}, False),
-            ({"data": {"texts": "one"}}, False),
+            ({"data": {"texts": "one"}}, overlap),
+            ({"data": {"texts": ["one", "two"]}}, False),
         ]:
             assert server.post("/v1/ingest", **body).json()["rows"] == [{"shared": expected}]
+
+
+def test_simultaneous_text_appends_are_independent_graph_calls(monkeypatch):
+    from threading import Barrier
+
+    both = Barrier(2, timeout=5)
+    pipeline = create_ingestor(run_mode="live").extract().embed().vdb_upload(vdb_kwargs={"overwrite": False})
+
+    def run(self):
+        [text] = self._inline_texts
+        both.wait()
+        return pd.DataFrame([{"input_rows": len(text), "submitted_records": 1}])
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    with TestClient(create_app(pipeline, api_key="key"), headers={"Authorization": "Bearer key"}) as server:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = pool.map(lambda text: server.post("/v1/ingest", data={"texts": text}), ["a", "bb"])
+            assert [r.json()["rows"][0]["input_rows"] for r in responses] == [1, 2]
 
 
 def test_overload_rejects_before_form_parsing_and_releases_capacity(monkeypatch):
@@ -236,6 +255,7 @@ def test_pending_limit_includes_the_call_waiting_for_a_worker(monkeypatch):
     import asyncio
     from threading import Event, Lock
 
+    monkeypatch.setattr("nemo_retriever.live._MAX_ACTIVE_GROUPS", 2)
     entered, release = Event(), Event()
     lock = Lock()
     started = []
@@ -243,14 +263,14 @@ def test_pending_limit_includes_the_call_waiting_for_a_worker(monkeypatch):
     def run(self):
         with lock:
             started.append(self._inline_texts[0])
-            if len(started) == 4:
+            if len(started) == 2:
                 entered.set()
         assert release.wait(timeout=10)
         return self._ray_input()
 
     monkeypatch.setattr(GraphIngestor, "ingest", run)
     pipeline = create_ingestor(run_mode="live").extract()
-    app = create_app(pipeline, api_key="key", max_pending_requests=5, max_batch_size=1)
+    app = create_app(pipeline, api_key="key", max_pending_requests=3, max_batch_size=1)
 
     async def exercise():
         async with app.router.lifespan_context(app), httpx.AsyncClient(
@@ -258,15 +278,15 @@ def test_pending_limit_includes_the_call_waiting_for_a_worker(monkeypatch):
             base_url="http://testserver",
             headers={"Authorization": "Bearer key"},
         ) as client:
-            calls = [asyncio.create_task(client.post("/v1/ingest", data={"texts": str(i)})) for i in range(5)]
+            calls = [asyncio.create_task(client.post("/v1/ingest", data={"texts": str(i)})) for i in range(3)]
             try:
                 assert await asyncio.to_thread(entered.wait, 5)
                 assert (await client.post("/v1/ingest", data={"texts": "busy"})).status_code == 503
-                assert sorted(started) == ["0", "1", "2", "3"]
+                assert sorted(started) == ["0", "1"]
             finally:
                 release.set()
             responses = await asyncio.gather(*calls)
-            assert [r.json()["rows"][0]["text"] for r in responses] == ["0", "1", "2", "3", "4"]
+            assert [r.json()["rows"][0]["text"] for r in responses] == [str(i) for i in range(3)]
 
     asyncio.run(exercise())
 

@@ -628,6 +628,36 @@ def test_custom_vdb_stream_capability_and_legacy_fallback() -> None:
         operator._stream_ingest([pd.DataFrame(_graph_rows())])
 
 
+def test_prepared_stream_replays_spilled_records_before_decorating_them(monkeypatch) -> None:
+    from collections import defaultdict
+    from tempfile import SpooledTemporaryFile
+
+    # This sidecar can be stored as JSON, but its local factory cannot be pickled.
+    info = defaultdict(lambda: 0, group="A")
+    seen = []
+
+    class Sink(FakeVDB):
+        supports_stream_ingest = True
+
+        def stream_ingest(self, records):
+            seen.extend(records)
+
+    sink = IngestVdbOperator(
+        vdb=Sink(),
+        vdb_kwargs={
+            "meta_dataframe": pd.DataFrame({"file": ["doc-a.pdf"], "info": [info]}),
+            "meta_source_field": "file",
+            "meta_fields": ["info"],
+        },
+    )
+    spool = SpooledTemporaryFile(max_size=1)
+    monkeypatch.setattr(vdb_operator_module.tempfile, "SpooledTemporaryFile", lambda **kwargs: spool)
+    assert sink._stream_ingest([pd.DataFrame(_graph_rows())], prepare=True) == 2
+    assert spool.closed
+    assert [row["metadata"]["content"] for row in seen] == ["first chunk", "second chunk"]
+    assert all(row["metadata"]["content_metadata"]["info"] == {"group": "A"} for row in seen)
+
+
 def test_ingest_operator_preserves_sidecar_kwargs_for_graph_reconstruction() -> None:
     meta_df = pd.DataFrame({"source_id": ["/tmp/doc-a.pdf"], "category": ["legal"]})
     operator = IngestVdbOperator(

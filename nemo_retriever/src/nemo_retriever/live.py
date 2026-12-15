@@ -29,13 +29,16 @@ from nemo_retriever.common.inline_text import inline_text_source_id, normalize_i
 from nemo_retriever.common.input_files import _is_explicit_glob_path, input_type_for_path
 from nemo_retriever.common.params import VdbUploadParams
 from nemo_retriever.common.stage_errors import ERROR_FIELD_KEYS
-from nemo_retriever.graph.live_executor import LiveInputError, _MAX_CALLS_PER_THREAD
+from nemo_retriever.graph.live_executor import LiveInputError
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.ingestor.results import dataframe_to_transport_records
 from nemo_retriever.service.auth import BearerAuthMiddleware
 from nemo_retriever.service.config import AuthConfig
 
 logger = logging.getLogger(__name__)
+
+# Limit concurrent graph executions independently of HTTP admission and text batching.
+_MAX_ACTIVE_GROUPS = 8
 
 
 class _Result(BaseModel):
@@ -187,7 +190,7 @@ async def _run_batch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], group
 async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_size: int) -> None:
     """Form groups in arrival order. Independent groups can use the same warm actors."""
     pending = None
-    active = asyncio.Semaphore(_MAX_CALLS_PER_THREAD)
+    active = asyncio.Semaphore(_MAX_ACTIVE_GROUPS)
     async with asyncio.TaskGroup() as tasks:
         while True:
             first = pending or await queue.get()
@@ -213,7 +216,7 @@ async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_
             del first, group
 
 
-def _can_overlap_pdf_uploads(upload: VdbUploadParams | None) -> bool:
+def _can_overlap_uploads(upload: VdbUploadParams | None) -> bool:
     """Only local LanceDB appends have an independent, per-table serialized write."""
     if upload is None:
         return True
@@ -255,9 +258,9 @@ def create_app(
         combined. Additional requests receive HTTP 503.
     max_batch_size
         Maximum compatible single-text requests per graph call. Set to one
-        to disable grouping. Up to four read-only text groups or individual
-        PDF requests can share workers. Explicit local LanceDB appends
-        can prepare PDFs concurrently. Table writes remain serialized.
+        to disable grouping. Up to eight compatible graph calls can share
+        workers. Explicit local LanceDB appends prepare each text or PDF
+        independently. Table writes remain serialized.
     batch_wait_ms
         Maximum time to wait for a group to fill, in milliseconds.
     max_file_bytes
@@ -298,6 +301,7 @@ def create_app(
     can_share = (
         pipeline._error_policy == "raise"
         and not pipeline._effective_source_map()
+        and _can_overlap_uploads(pipeline._vdb_upload_params)
         and set(pipeline._stage_order) <= {"extract", "embed"}
         and (
             pipeline._embed_params is None
@@ -307,9 +311,6 @@ def create_app(
             )
         )
     )
-
-    share_text = can_share and pipeline._vdb_upload_params is None
-    share_pdf = can_share and _can_overlap_pdf_uploads(pipeline._vdb_upload_params)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -359,8 +360,8 @@ def create_app(
             and input_type_for_path(files[0].filename or "") == "pdf"
             and pipeline._extraction_mode in (None, "pdf")
         )
-        shared = bool((share_text and single_text) or (share_pdf and single_pdf))
-        if shared and single_text and max_batch_size > 1:
+        shared = bool(can_share and (single_text or single_pdf))
+        if shared and single_text and pipeline._vdb_upload_params is None and max_batch_size > 1:
             deadline = loop.time() + batch_wait_ms / 1000
         call = _Call(texts or [], files or [], loop.create_future(), shared, deadline)
         await app.state.queue.put(call)

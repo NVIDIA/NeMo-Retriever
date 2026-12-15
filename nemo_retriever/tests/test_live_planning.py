@@ -131,7 +131,37 @@ def test_shared_request_uses_a_warm_subset_while_another_call_is_running(workers
             runtime.kill.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["new", "resize", "dead"])
+def test_new_stage_can_start_while_an_existing_request_finishes(workers):
+    pools, runtime, _ = workers
+    original = _plan(pools, {"embed": {}})
+    expanded = _plan(pools, {"split": {}, "embed": {}})
+    running, starting, ready = Event(), Event(), Event()
+
+    def finish_first():
+        with pools._request(shared=True), pools._lease(runtime, original) as stages:
+            running.set()
+            assert starting.wait(timeout=5)
+            return stages
+
+    def delay_start(*args, **kwargs):
+        starting.set()
+        assert ready.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        first = threads.submit(finish_first)
+        assert running.wait(timeout=5)
+        runtime.get.side_effect = delay_start
+        second = threads.submit(_shared_call, pools, runtime, expanded)
+        try:
+            warm = first.result(timeout=5)
+            assert not second.done()
+        finally:
+            ready.set()
+        assert second.result(timeout=5)[1:] == warm
+        runtime.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["capacity", "resize", "dead"])
 def test_changing_the_pool_waits_for_the_last_active_lease(workers, change):
     pools, runtime, waiting = workers
     plan = _plan(pools, {"extract": {}})
@@ -144,12 +174,14 @@ def test_changing_the_pool_waits_for_the_last_active_lease(workers, change):
                 plan = _plan(pools, {"extract": {"concurrency": 2}})
             else:
                 plan = _plan(pools, {"extract": {}, "embed": {}})
+                runtime.available_resources.return_value = {"CPU": 0}
             next_call = threads.submit(_shared_call, pools, runtime, plan)
             assert waiting.wait(timeout=5)
             assert not next_call.done()
             runtime.kill.assert_not_called()
+            runtime.available_resources.return_value = {"CPU": 4}
         loaded = next_call.result(timeout=5)
-        if change == "new":
+        if change == "capacity":
             assert loaded[:1] == active and len(loaded) == 2
             runtime.kill.assert_not_called()
         else:

@@ -11,7 +11,6 @@ from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import chain, islice
 from pathlib import Path
 import threading
 import time
@@ -40,8 +39,8 @@ if TYPE_CHECKING:
     from ray import ObjectRef
     from ray.actor import ActorHandle
 
-# A direct call can prefetch work. Overlapping groups share the same budget,
-# with one outstanding call per group per actor thread.
+# A direct call can prefetch work. Each concurrent HTTP call instead has
+# one outstanding call per actor thread.
 _MAX_CALLS_PER_THREAD = 4
 # Files read per source batch. Reading lazily starts the first stage before the last file is read.
 _SOURCE_FILES_PER_BATCH = 16
@@ -153,6 +152,7 @@ class _LiveActorPools:
     def __init__(self) -> None:
         self.stages: list[_Stage] = []
         self.lock = threading.Condition()
+        self._startup = threading.Lock()
         self._requests = 0  # Shared calls, including planning and result handling.
         self._leases = 0  # Calls currently using actors.
         self._waiting = 0
@@ -186,30 +186,30 @@ class _LiveActorPools:
 
     @contextmanager
     def _lease(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> Iterator[list[_Stage]]:
-        """Share warm stages. Only change the actor set when nobody is using it."""
+        """Reserve the stage set before startup. Finishing calls never wait for a new actor."""
+        with ExitStack() as lease:
+            with self._startup:
+                with self.lock:
+                    reused = self._admit(ray, [spec for spec, _ in wanted])
+                    self._leases += 1
+                    lease.callback(self._release)
+                stages = self._start_missing(ray, wanted, reused)
+            try:
+                yield stages
+            except ray.exceptions.RayActorError:
+                # The dead actor may still be in use by other requests.
+                with self.lock:
+                    self._reset = True
+                raise
+
+    def _release(self) -> None:
         with self.lock:
-            reused = self._reuse([spec for spec, _ in wanted], any_size=True) if self._leases else []
-            if reused and all(reused) and not self._reset:
-                stages = [stage for stage in reused if stage is not None]
-            else:
-                self._drain(requests=False)
-                stages = self._acquire(ray, wanted)
-            self._leases += 1
-        try:
-            yield stages
-        except ray.exceptions.RayActorError:
-            # A dead actor must be replaced, but other requests may still be draining their work.
-            with self.lock:
-                self._reset = True
-            raise
-        finally:
-            with self.lock:
-                self._leases -= 1
-                if not self._leases:
-                    self.lock.notify_all()
-                    if self._reset:
-                        self._reset = False
-                        self._stop(self.stages)
+            self._leases -= 1
+            if not self._leases:
+                self.lock.notify_all()
+                if self._reset:
+                    self._reset = False
+                    self._stop(self.stages)
 
     def close(self) -> None:
         """Wait for active ingestion and stop all workers owned by this pool.
@@ -257,9 +257,17 @@ class _LiveActorPools:
         names = {spec.name for spec in specs}
         # A planner-sized stage keeps the size it loaded with: the plan moves with free GPU memory and the graph.
         reused = self._reuse(specs, any_size=True)
-        # A loaded stage of this graph that cannot serve it is replaced; stages of other graphs stay while they fit.
-        self._stop([stage for stage in self.stages if stage.spec.name in names and stage not in reused])
+        stale = [stage for stage in self.stages if stage.spec.name in names and stage not in reused]
         missing = [spec for spec, stage in zip(specs, reused, strict=True) if stage is None]
+        if self._leases:
+            # A new input type can add its own stages without evicting active ones.
+            if not self._reset and not stale and (not missing or _fits(ray, missing, 0)):
+                return reused
+            self._drain(requests=False)
+            # Another request may have invalidated the pool while we waited.
+            return self._admit(ray, specs)
+
+        self._stop(stale)
         if not missing:
             return reused
 
@@ -278,9 +286,9 @@ class _LiveActorPools:
             f"{[spec.name for spec in missing]}. Reduce the requested workers or free cluster resources."
         )
 
-    def _acquire(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> list[_Stage]:
-        """Return one stage per node while the caller holds the pool lock."""
-        reused = self._admit(ray, [spec for spec, _ in wanted])
+    def _start_missing(
+        self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]], reused: list[_Stage | None]
+    ) -> list[_Stage]:
         # Ray returns handles before placement or initialization. Submit all stages together,
         # then publish them only once every new actor is ready to accept work.
         planned: list[_Stage] = []
@@ -424,12 +432,14 @@ class _LiveExecutor(RayDataExecutor):
                     running.append(frames)
                     if stage.spec.operator_class is PDFSplitCPUActor and not self._collect_failures:
                         frames = map(_validate_pdf_split, frames)
-                if self._shared and streams:
-                    # LanceDB locks the table before pulling from the lazy graph.
-                    # Start extraction outside the lock, holding just one output
-                    # batch. The sink still consumes and commits a single stream.
-                    frames = chain(list(islice(frames, 1)), frames)
-                result = _finish(frames, sink, streams=streams, return_results=return_results, validate=validate_batch)
+                result = _finish(
+                    frames,
+                    sink,
+                    streams=streams,
+                    return_results=return_results,
+                    validate=validate_batch,
+                    prepare=self._shared,
+                )
                 for operator in driver_ops:
                     result = operator.run(result)
                 return result
@@ -478,6 +488,7 @@ def _finish(
     streams: bool,
     return_results: bool,
     validate: Callable[[pd.DataFrame], None] | None,
+    prepare: bool = False,
 ) -> pd.DataFrame:
     """Validate the last stage's frames, write them to ``sink``, and return the rows or the write summary."""
     results: list[pd.DataFrame] = []
@@ -494,7 +505,7 @@ def _finish(
             yield frame
 
     if sink is not None and streams:
-        submitted_records = sink._stream_ingest(checked())
+        submitted_records = sink._stream_ingest(checked(), prepare=prepare)
         if not return_results:
             return pd.DataFrame([{"input_rows": input_rows, "submitted_records": submitted_records}])
     else:
