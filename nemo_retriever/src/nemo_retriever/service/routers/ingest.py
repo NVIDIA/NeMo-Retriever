@@ -673,6 +673,7 @@ async def _prepare_job_work_item(
     manifest_entry_id: str | None,
     job: JobAggregate,
     pool_type: PoolType | None = None,
+    bind_sidecar: bool = True,
 ) -> tuple[WorkItem, PoolType, FileClassification]:
     """Build the execution envelope shared by the document upload routes.
 
@@ -689,6 +690,7 @@ async def _prepare_job_work_item(
         manifest_entry_id: Immutable manifest entry the upload claims, if any.
         job: The job aggregate owning this upload.
         pool_type: Fixed pool for callers that do not auto-route.
+        bind_sidecar: Reserve a sidecar for admission; disable for dry runs.
 
     Returns:
         The work item, its target pool, and the file classification.
@@ -728,9 +730,10 @@ async def _prepare_job_work_item(
         ),
     )
     # Validate the work envelope before reserving a single-use sidecar.
-    sidecar_entry, sidecar_attachment, pipeline_spec = _bind_sidecar_for_admission(request, pipeline_spec)
-    item.pipeline_spec = pipeline_spec
-    item.sidecar_attachment = (sidecar_entry, sidecar_attachment) if sidecar_entry is not None else None
+    if bind_sidecar:
+        sidecar_entry, sidecar_attachment, pipeline_spec = _bind_sidecar_for_admission(request, pipeline_spec)
+        item.pipeline_spec = pipeline_spec
+        item.sidecar_attachment = (sidecar_entry, sidecar_attachment) if sidecar_entry is not None else None
     return item, route, classification
 
 
@@ -1442,6 +1445,7 @@ async def submit_whole_document_to_job(
     _validate_collection_pipeline_spec(job, validated_spec)
 
     with _start_accept_span(request, job_id, "ingest.whole.accept"):
+        dry_run = _is_dry_run(request)
         item, route, classification = await _prepare_job_work_item(
             request,
             job_id=job_id,
@@ -1451,10 +1455,10 @@ async def submit_whole_document_to_job(
             manifest_entry_id=manifest_entry_id,
             job=job,
             pool_type=PoolType.BATCH,
+            bind_sidecar=not dry_run,
         )
         now = datetime.now(timezone.utc).isoformat()
 
-        dry_run = _is_dry_run(request)
         if not dry_run:
             record = await _submit_job_work_item(request, route, item, manifest_entry_id=manifest_entry_id)
             if record is not None:

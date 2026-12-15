@@ -39,7 +39,18 @@ MAX_SIDECAR_TTL_S = 3600.0
 
 
 def validate_sidecar_ttl(ttl_s: float) -> float:
-    """Validate a lifetime before the store allocates a persistent entry."""
+    """Validate a lifetime before the store allocates a persistent entry.
+
+    Args:
+        ttl_s: Requested lifetime in seconds, convertible to a float.
+
+    Returns:
+        A finite lifetime greater than zero and at most 3600 seconds.
+
+    Raises:
+        ValueError: If the value is not numeric, finite, positive, or within
+            the maximum allowed lifetime.
+    """
     try:
         ttl = float(ttl_s)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -220,14 +231,29 @@ class SidecarStore:
             return True
 
     def commit(self, entry: SidecarEntry) -> None:
-        """Release the slot of a reserved single-use sidecar after admission."""
+        """Release the slot of a reserved single-use sidecar after admission.
+
+        Args:
+            entry: Entry previously consumed with ``reserve=True``.
+
+        Returns:
+            None. Missing or already released reservations are unchanged.
+        """
         with self._lock:
             if entry.sidecar_id in self._reserved and self._entries.get(entry.sidecar_id) is entry:
                 self._entries.pop(entry.sidecar_id, None)
                 self._reserved.discard(entry.sidecar_id)
 
     def restore(self, entry: SidecarEntry) -> bool:
-        """Roll back a reservation, or restore a consumed entry if space remains."""
+        """Roll back a reservation, or restore a consumed entry if space remains.
+
+        Args:
+            entry: Previously consumed entry to make available again.
+
+        Returns:
+            True if the entry is available again, or False if it expired or
+            an unreserved restore would exceed the store's capacity.
+        """
         now = time.time()
         with self._lock:
             self._evict_expired_locked(now)

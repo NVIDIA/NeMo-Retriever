@@ -5,6 +5,7 @@
 """Sidecar lifetime and capacity remain bounded through failed admission."""
 
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 
@@ -12,7 +13,13 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from nemo_retriever.service.config import PipelinePoolConfig, ServiceConfig, WorkQueueConfig
+from nemo_retriever.service.config import (
+    PipelineOverridesConfig,
+    PipelinePoolConfig,
+    ServiceConfig,
+    SinksConfig,
+    WorkQueueConfig,
+)
 from nemo_retriever.service.routers import ingest
 from nemo_retriever.service.services.job_tracker import JobTracker
 from nemo_retriever.service.services.pipeline_pool import PoolType, WorkItem
@@ -61,6 +68,48 @@ def test_restore_never_exceeds_capacity_even_for_unreserved_consumption():
     assert store.restore(original) is False
     assert store.stats()["entries"] == 1
     assert store.get(replacement.sidecar_id) is replacement
+
+
+@pytest.mark.parametrize("mode", ["gateway", "standalone"])
+def test_whole_document_dry_run_keeps_sidecar_available(monkeypatch, mode):
+    from nemo_retriever.service.services import sidecar_store
+
+    store = SidecarStore(max_entries=1)
+    entry = _put(store)
+    tracker = JobTracker()
+    tracker.register_job("job", expected_documents=1)
+    monkeypatch.setattr(sidecar_store, "get_sidecar_store", lambda: store)
+    monkeypatch.setattr(ingest, "get_job_tracker", lambda: tracker)
+    app = FastAPI()
+    app.state.config = ServiceConfig(
+        mode=mode,
+        pipeline_overrides=PipelineOverridesConfig(sinks=SinksConfig(vdb_uri_schemes=["s3://"])),
+    )
+    app.include_router(ingest.router, prefix="/v1")
+    metadata = {
+        "pipeline": {
+            "vdb_upload_params": {
+                "vdb_op": "lancedb",
+                "vdb_kwargs": {"uri": "s3://corpus/db"},
+                "meta_dataframe_id": entry.sidecar_id,
+                "meta_source_field": "source",
+                "meta_fields": ["title"],
+            }
+        }
+    }
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.post(
+                "/v1/ingest/job/job/whole",
+                headers={"X-Nemo-Dry-Run": "true"},
+                files={"file": ("document.txt", b"text", "text/plain")},
+                data={"metadata": json.dumps(metadata)},
+            )
+            assert response.status_code == 202, response.text
+            assert store.get(entry.sidecar_id) is entry
+            assert tracker.get_job("job").document_ids == []
+        assert store.delete(entry.sidecar_id)
+        assert _put(store)
 
 
 @pytest.mark.parametrize("outcome", ["success", "rejected", "cancelled", "duplicate", "registration_error"])
