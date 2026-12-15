@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from ray.exceptions import RayActorError
+from ray.exceptions import ActorDiedError, ActorUnavailableError, RayActorError
 
 REQ = "_req"
 Method = Literal["run", "passages", "queries"]
@@ -66,7 +66,7 @@ class Stage:
         self._waiting: dict[object, deque[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]]] = {}
         self._ready: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[None]] = []
-        self._lost: set[Any] = set()  # actors Ray stopped restarting, until one answers again
+        self._lost: set[Any] = set()  # actors Ray could not restart, until one answers again
         self.calls = self.rows = 0
 
     async def __call__(self, frame: pd.DataFrame, request: object = None) -> pd.DataFrame:
@@ -117,16 +117,28 @@ class Stage:
             out = await getattr(actor, self._method).remote(merged)
         except Exception as error:
             out = error
-        if isinstance(out, RayActorError):  # raised only after Ray's restarts and retries are spent
+        if isinstance(out, ActorDiedError):  # not raised for a crash Ray restarts the actor from
             self._lost.add(actor)
         else:
             self._lost.discard(actor)
+        if isinstance(out, RayActorError):
+            await _restarted(actor)  # so the retries, one request at a time, run on the new process
+        self.calls, self.rows = self.calls + 1, self.rows + len(merged)
         if isinstance(out, Exception):
             return out
-        self.calls, self.rows = self.calls + 1, self.rows + len(merged)
         if REQ not in out and not out.empty:
             return RuntimeError(f"{self._method} returned rows without the {REQ} column")
         return out
+
+
+async def _restarted(actor: Any) -> None:
+    while True:
+        try:
+            return await actor.__ray_ready__.remote()
+        except ActorUnavailableError:
+            await asyncio.sleep(0.1)
+        except ActorDiedError:
+            return
 
 
 def _deliver(waiting: list[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]], out: pd.DataFrame | Exception) -> None:
@@ -174,11 +186,11 @@ class Live:
         return frame
 
     def healthy(self) -> bool:
-        """False once Ray stops restarting an actor, or a stage's serving task exits (only if its loop closed)."""
+        """False once Ray cannot restart an actor, or a stage's serving task exits (only if its loop closed)."""
         return all(stage.healthy() for stage in [*self.stages, self.passages, self.queries])
 
     def stats(self) -> dict[str, tuple[int, int]]:
-        """Calls and rows each stage has run, for tests and diagnostics."""
+        """Calls, failed ones included, and rows each stage has run, for tests and diagnostics."""
         return {name: (s.calls, s.rows) for name, s in zip(self.names, self.stages)}
 
 
@@ -191,8 +203,10 @@ def _start(ray: Any, plan: StagePlan) -> list[Any]:
         num_cpus=plan.num_cpus,
         num_gpus=plan.num_gpus,
         max_concurrency=_threads(plan),
-        max_restarts=3,
-        max_task_retries=3,
+        # A call that crashes the actor fails instead of crashing it again; the stage then retries each
+        # request in that call alone, so only the one that crashes it fails.
+        max_restarts=-1,
+        max_task_retries=0,
     )
     return [remote.remote(plan.operator_class, plan.operator_kwargs) for _ in range(plan.actors)]
 
