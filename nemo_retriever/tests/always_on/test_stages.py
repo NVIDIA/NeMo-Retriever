@@ -85,6 +85,17 @@ def test_a_request_that_crashes_its_actor_fails_alone_and_the_actor_restarts(clu
     assert live.stats()["Upper"] == (4, 6)
 
 
+def test_a_request_queued_behind_a_crashing_call_on_the_same_actor_succeeds(cluster):
+    live = Live(cluster, [plan(Upper, 1)])
+
+    async def main():
+        frames = [pd.DataFrame({"text": [t]}) for t in ("exit", "ok")]
+        return await asyncio.gather(*(live.run(f) for f in frames), return_exceptions=True)
+
+    crashed, ok = asyncio.run(main())
+    assert isinstance(crashed, Exception) and ok["text"].tolist() == ["OK"]
+
+
 def test_text_uses_the_embed_actors_for_passages_and_queries(cluster):
     live = Live(cluster, [plan(Split, 8), plan(Upper, 8)])
 
