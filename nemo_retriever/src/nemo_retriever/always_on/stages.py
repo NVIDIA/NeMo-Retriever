@@ -23,6 +23,7 @@ REQ = "_req"
 Method = Literal["run", "passages", "queries"]
 # Calls each actor holds beyond those it is running, so it never waits for the driver.
 _QUEUED_PER_ACTOR = 1
+_RESTART_TIMEOUT_S = 600  # loading the models again on a restarted actor
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,8 @@ class _Actor:
 
 class Stage:
     """One method on a pool of actors. Each free slot takes waiting rows round-robin across requests, up to
-    ``batch_rows``, so a large document cannot hold a small one behind all of its pages."""
+    ``batch_rows``, so a large document cannot hold a small one behind all of its pages. (Text from one save
+    is a single frame of up to 64 rows, taken whole.)"""
 
     def __init__(self, actors: list[Any], threads: int, method: Method, batch_rows: int) -> None:
         self._actors, self._method, self.batch_rows = actors, method, batch_rows
@@ -67,6 +69,7 @@ class Stage:
         self._ready: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._lost: set[Any] = set()  # actors Ray could not restart, until one answers again
+        self._isolating = asyncio.Lock()
         self.calls = self.rows = 0
 
     async def __call__(self, frame: pd.DataFrame, request: object = None) -> pd.DataFrame:
@@ -105,9 +108,11 @@ class Stage:
             if not waiting:
                 continue
             out = await self._call(actor, waiting)
-            if isinstance(out, Exception) and len(waiting) > 1:
-                for one in waiting:  # alone, so one bad document fails only its own request
-                    _deliver([one], await self._call(actor, [one]))
+            # A crash also fails the call queued behind it on the same actor, so a lone request is retried too.
+            if isinstance(out, Exception) and (len(waiting) > 1 or isinstance(out, RayActorError)):
+                async with self._isolating:  # one at a time, so only a request's own crash can fail its retry
+                    for one in waiting:
+                        _deliver([one], await self._call(actor, [one]))
             else:
                 _deliver(waiting, out)
 
@@ -122,7 +127,10 @@ class Stage:
         else:
             self._lost.discard(actor)
         if isinstance(out, RayActorError):
-            await _restarted(actor)  # so the retries, one request at a time, run on the new process
+            try:  # so the retries, one request at a time, run on the new process
+                await asyncio.wait_for(_restarted(actor), _RESTART_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                self._lost.add(actor)
         self.calls, self.rows = self.calls + 1, self.rows + len(merged)
         if isinstance(out, Exception):
             return out
