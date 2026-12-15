@@ -1,26 +1,22 @@
 # Always-on NRL (experimental)
 
-One long-lived process keeps NRL's default PDF graph and its local HF/vLLM models resident on the GPU, and
-serves many concurrent sessions over REST and MCP. No NIM is required. This is a draft for design review, not a
-supported API.
+One long-lived process keeps NRL's default PDF graph and its local HF/vLLM models resident on the GPU and serves
+many concurrent sessions over REST and MCP. No NIM is required.
+
+Experimental: the package is not exported, its API may change, and it runs as one process per data root on one GPU.
 
 ## Design
 
-- **One Ray actor pool per graph stage** (`stages.py`), started once at server start and sized by the same
-  planner batch mode uses (`plan_pdf_stages`). Each actor constructs NRL's unchanged operator once.
-- **Continuous batching at every stage.** A free actor slot takes rows waiting at that stage round-robin
-  across requests, up to the stage's batch size, tags the rows with their request (`_req`), and splits the
-  result back. A large document cannot hold a small one behind all of its pages. There is no wait timer, no
-  lock around a request, and no per-request planning.
-- **Chunked requests.** A request's rows move in batch-sized chunks, so the pages of one PDF occupy every stage
-  at once.
-- **Text skips extraction** and goes to the embed stage's actors (`Live.passages`, `Live.queries`), so every
-  model is loaded once.
-- **Typed front door** (`server.py`): a Pydantic discriminated union of `text` and `document` items, one LanceDB
-  table per (owner, store), synchronous idempotent writes keyed by `key`, compaction every 100 writes, and an
-  immediate `429` when `--max-inflight` requests are already running. A document that is not valid base64 or
-  cannot be opened as a PDF is rejected with `422` before it takes pipeline capacity, and nothing from that
-  request is stored. A body over `--max-request-bytes` (default 256 MiB) gets `413` before it is buffered.
+- **One Ray actor pool per graph stage** (`stages.py`). Pools start once at server start, sized by the planner that
+  batch mode uses (`plan_pdf_stages`). Each actor constructs NRL's operator once.
+- **Continuous batching at every stage.** A free actor slot takes rows waiting at that stage, round-robin across
+  requests, up to the stage's batch size. It tags them with their request (`_req`) and splits the result back. A
+  large document cannot hold a small one behind all of its pages.
+- **Chunked requests.** A request's rows move in batch-sized chunks, so the pages of one PDF occupy every stage at
+  once.
+- **Text skips extraction** and goes straight to the embed stage's actors (`Live.passages`, `Live.queries`).
+- **Storage** (`server.py`): one LanceDB table per (owner, store). Writes are synchronous and idempotent by `key`,
+  and each table is compacted every 100 writes.
 - **Not a `GraphIngestor` run mode.** NRL core is unchanged.
 
 ## Run
@@ -38,13 +34,33 @@ curl -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
   -d '{"query": "when is the invoice due"}' localhost:8080/v1/stores/chat1/search
 ```
 
-MCP clients connect to `/mcp` with the bearer token and an `X-Store` header and get `save` and `search` tools.
+The server binds `127.0.0.1` by default. Expose it through a TLS-terminating proxy, not directly.
 
-## Status
+## Routes
 
-Measured on one GPU against the PR #2878 live run mode with the same stage plan: 64 PDFs (3,777 pages), 0
-errors, and the same rows per document. Benchmarks that warm every arm before timing are in progress; earlier
-numbers included #2878's lazy actor start and are not quoted here.
+| Route | Body | Returns |
+|---|---|---|
+| `POST /v1/stores/{store}/items` | `items`: 1–64 of `{"type": "text", "text", "key"?}` or `{"type": "document", "filename", "data_b64"}` | `keys` saved. Text without a `key` is keyed by its hash; document pages are keyed `filename#i`. |
+| `POST /v1/stores/{store}/search` | `query`, `top_k` (1–50, default 10), `extra_stores` (other stores of the same owner) | Hits, nearest first |
+| `DELETE /v1/stores/{store}` | — | `204` |
+| `/mcp` | Streamable HTTP. Send the bearer token and an `X-Store` header. | `save` and `search` tools |
+| `GET /health` | — | `200`, or `503` once a stage has stopped serving. No token needed. |
 
-Known gaps: one GPU only, no actor restart policy beyond Ray's `max_restarts`, and the row-explode stage
-makes one call per page.
+Saving an existing `key` replaces that row. Uploading a document again with the same filename replaces its
+`filename#i` rows. If the new version has fewer pages, its trailing rows from the old version remain.
+
+## Status codes
+
+| Code | When |
+|---|---|
+| `401` | Missing or unknown bearer token. Sent before the body is read or an MCP session opens. |
+| `413` | The body is over `--max-request-bytes` (default 256 MiB, about 190 MB of PDF after base64). Sent before the body is buffered, with or without `Content-Length`. |
+| `422` | Malformed body, or a document that is not valid base64 or not a readable PDF. Nothing from that request is stored. |
+| `429` | `--max-inflight` requests (default 256) are already running. Sent at once with `Retry-After: 1`; the request is not queued. |
+
+## Known gaps
+
+- One GPU and one process per data root. Store locks and open tables live in that process.
+- Ray restarts a dead actor up to 3 times. Requests in flight on it fail, and the client retries.
+- Pages that fail extraction are dropped from the document's rows without being reported.
+- Admission counts requests, not bytes.
