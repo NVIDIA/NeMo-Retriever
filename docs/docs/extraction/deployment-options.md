@@ -15,6 +15,22 @@ Use the sections below to pick documentation and deployment options that match y
 
 Build and run the NeMo Retriever service image with the [Docker service image guide](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/docker.md). Use this for local service-container validation; use Helm for multi-service Kubernetes deployments.
 
+Internal service routes under `/v1/internal/` require the dedicated
+`vectordb.internal_api_token`, sent in `X-NRL-Internal-Token`.
+Public bearer tokens do not authorize these routes, and requests are rejected
+with HTTP `401` when no internal token is configured, even if public
+authentication is disabled.
+Standalone workers update job state directly and do not need an HTTP callback.
+
+With public authentication enabled, ingest metrics snapshots and individual
+job, document, and page lookups are restricted to your authorized scope.
+Snapshots include only retained records associated with jobs still tracked in
+that scope; their counts summarize those visible records.
+Service-wide request counts, error counts, and throughput are omitted.
+Individual lookups outside your scope, or without a tracked scope owner, return
+HTTP `404`.
+With public authentication disabled, metrics snapshots retain their global view.
+
 ### I want a Kubernetes / Helm deployment
 
 1. [Pre-Requisites & Support Matrix](prerequisites-support-matrix.md)
@@ -30,11 +46,10 @@ In split topology, the realtime and batch init containers reach `/v1/live`
 through the chart's internal gateway startup Service
 (`<release>-nemo-retriever-gateway-startup`) so a clean install is not blocked
 by that readiness gate. Refer to the Helm chart [health probe guidance](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#health-probes).
-In split topology, the gateway authenticates public requests. When internal
-service authentication is configured, the gateway uses it for restricted worker
-handoffs instead of forwarding public credentials. Without internal service
-authentication, the gateway forwards the configured public authentication header
-to workers, which must share the same public-authentication configuration.
+In split topology, the gateway authenticates public requests.
+Configure the same dedicated `vectordb.internal_api_token` on the gateway and workers
+for internal work claims, result retrieval, and completion callbacks.
+Public bearer authentication remains independent of that internal credential.
 
 If you use `ServiceIngestor.vdb_upload()` sidecar metadata in split topology,
 upload and reference the metadata while the singleton gateway remains running.
