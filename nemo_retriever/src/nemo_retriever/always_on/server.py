@@ -168,7 +168,7 @@ def create_app(  # noqa: C901 - mccabe counts the route closures
         if size > max_request_bytes:
             raise HTTPException(413, f"Request body is over {max_request_bytes} bytes.")
         if held + size > max_inflight_bytes:
-            raise HTTPException(429, "Server is at capacity; retry later.", {"Retry-After": "1"})
+            raise HTTPException(503, "Server is at capacity; retry later.", {"Retry-After": "1"})
         held += size
         try:
             yield await request.body()
