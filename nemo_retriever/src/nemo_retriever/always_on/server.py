@@ -141,16 +141,20 @@ def _pages(pdf: Pdf, frame: pd.DataFrame) -> list[Row]:
     return [(f"{pdf.filename}#{i}", str(text), vector) for i, (text, vector) in enumerate(pages) if np.ndim(vector)]
 
 
-def create_app(  # noqa: C901 - mccabe counts the route closures
+def create_app(
     graph: Live,
     root: Path,
     tokens: dict[str, str],  # bearer token -> owner
     max_request_bytes: int = 256 << 20,  # a 190 MB PDF after base64
     max_inflight_bytes: int = 4 << 30,
+    max_requests: int = 256,
 ) -> FastAPI:
+    if max_request_bytes > max_inflight_bytes:
+        msg = "max_request_bytes must not exceed max_inflight_bytes, or every large request would get 503."
+        raise ValueError(msg)
     app = FastAPI(title="NeMo Retriever, always-on (experimental)")
     stores = Stores(root, graph.dim)
-    held = 0
+    held = active = 0  # body bytes and requests in flight
 
     def owner(request: Request) -> str:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -161,19 +165,19 @@ def create_app(  # noqa: C901 - mccabe counts the route closures
 
     async def body(request: Request, _: Annotated[str, Depends(owner)]) -> AsyncIterator[bytes]:
         """Read only after the token checks out and the body fits; it counts against the budget until the reply."""
-        nonlocal held
+        nonlocal held, active
         size = int(request.headers.get("content-length", -1))  # the HTTP parser rejects a malformed one
         if size < 0:
             raise HTTPException(411, "Send a Content-Length header.")
         if size > max_request_bytes:
             raise HTTPException(413, f"Request body is over {max_request_bytes} bytes.")
-        if held + size > max_inflight_bytes:
+        if held + size > max_inflight_bytes or active >= max_requests:
             raise HTTPException(503, "Server is at capacity; retry later.", {"Retry-After": "1"})
-        held += size
+        held, active = held + size, active + 1
         try:
             yield await request.body()
         finally:
-            held -= size
+            held, active = held - size, active - 1
 
     @app.post("/v1/stores/{store}/items")
     async def add(store: Name, who: Annotated[str, Depends(owner)], raw: Annotated[bytes, Depends(body)]) -> list[str]:
@@ -210,25 +214,26 @@ def create_app(  # noqa: C901 - mccabe counts the route closures
     return app
 
 
-def main(  # noqa: PLR0913, PLR0917 - every option is a server setting, set by typer
+def main(
     root: Path,
     tokens: Path,
     embed_model: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8080,
-    max_connections: int = 256,
+    max_requests: int = 256,
     max_request_bytes: int = 256 << 20,
     max_inflight_bytes: int = 4 << 30,
 ) -> None:
     """Serve stores under ROOT to the bearer tokens in TOKENS, a JSON file of {"<token>": "<owner>"}.
 
-    Past --max-connections, new requests get 503. --embed-model is a Hugging Face id; NRL's default if omitted.
+    Past --max-requests in flight, new requests get 503; /health always answers.
+    --embed-model is a Hugging Face id; NRL's default if omitted.
     """
     ensure_local_ray_runtime()
     graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model)))
-    app = create_app(graph, root, json.loads(tokens.read_text()), max_request_bytes, max_inflight_bytes)
+    app = create_app(graph, root, json.loads(tokens.read_text()), max_request_bytes, max_inflight_bytes, max_requests)
     # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
-    uvicorn.run(app, host=host, port=port, limit_concurrency=max_connections, timeout_keep_alive=75)
+    uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
 
 
 if __name__ == "__main__":
