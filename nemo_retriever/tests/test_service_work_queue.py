@@ -402,7 +402,8 @@ def test_gateway_upload_claim_payload_and_callback_lifecycle(tmp_path, monkeypat
     # fails with 409 purely because the host was slow.
     monkeypatch.setattr(WorkBroker, "_expire_locked", lambda self, pool: None)
 
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         created = client.post("/v1/ingest/job", json={"expected_documents": 1})
         assert created.status_code == 201
         job_id = created.json()["job_id"]
@@ -503,7 +504,8 @@ def test_gateway_callback_treats_stale_acknowledge_as_idempotent(tmp_path, monke
         work_queue=_config(tmp_path / "spool", gateway_url="http://testserver"),
     )
 
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         created = client.post("/v1/ingest/job", json={"expected_documents": 1})
         assert created.status_code == 201
         job_id = created.json()["job_id"]
@@ -548,7 +550,7 @@ def test_gateway_callback_treats_stale_acknowledge_as_idempotent(tmp_path, monke
         assert completed.json()["status"] == "completed"
 
 
-def test_internal_work_endpoints_require_configured_service_auth(tmp_path):
+def test_internal_work_endpoints_require_dedicated_internal_auth(tmp_path):
     config = ServiceConfig(
         mode="gateway",
         logging=LoggingConfig(file=str(tmp_path / "service.log")),
@@ -556,14 +558,19 @@ def test_internal_work_endpoints_require_configured_service_auth(tmp_path):
         auth=AuthConfig(enabled=True, api_token="secret"),
         work_queue=_config(tmp_path / "spool", gateway_url="http://testserver"),
     )
+    config.vectordb.internal_api_token = "internal-test-token"
     with TestClient(create_app(config)) as client:
         body = {"pool": "batch", "worker_uid": "pod-uid"}
         assert client.post("/v1/internal/work/claim", json=body).status_code == 401
         assert (
+            client.post("/v1/internal/work/claim", json=body, headers={"Authorization": "Bearer secret"}).status_code
+            == 401
+        )
+        assert (
             client.post(
                 "/v1/internal/work/claim",
                 json=body,
-                headers={"Authorization": "Bearer secret"},
+                headers={"X-NRL-Internal-Token": "internal-test-token"},
             ).status_code
             == 204
         )
@@ -601,7 +608,8 @@ def test_gateway_dry_run_does_not_register_or_enqueue_work(tmp_path, monkeypatch
         work_queue=_config(tmp_path / "spool", gateway_url="http://testserver"),
     )
 
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         created = client.post("/v1/ingest/job", json={"expected_documents": 2})
         assert created.status_code == 201
         job_id = created.json()["job_id"]
@@ -674,7 +682,8 @@ def test_gateway_restart_is_explicit_loss_boundary(tmp_path, monkeypatch):
         work_queue=_config(spool, gateway_url="http://testserver"),
     )
 
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         created = client.post("/v1/ingest/job", json={"expected_documents": 1})
         job_id = created.json()["job_id"]
         accepted = client.post(
@@ -691,7 +700,7 @@ def test_gateway_restart_is_explicit_loss_boundary(tmp_path, monkeypatch):
 
     assert not list(spool.glob("*.payload"))
 
-    with TestClient(create_app(config)) as replacement:
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as replacement:
         broker = get_work_broker()
         assert broker is not None
         assert not broker.has_record(document_id)
