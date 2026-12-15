@@ -30,7 +30,7 @@ import pypdfium2 as pdfium
 import pyarrow as pa
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
 from nemo_retriever.always_on.stages import Live, plan_pdf_stages
 
@@ -56,6 +56,13 @@ Item = Annotated[TextItem | DocumentItem, Field(discriminator="type")]
 class AddRequest(BaseModel):
     items: Annotated[list[Item], Field(min_length=1, max_length=64)]
 
+    @model_validator(mode="after")
+    def _distinct_filenames(self) -> AddRequest:
+        names = [item.filename for item in self.items if isinstance(item, DocumentItem)]
+        if len(names) != len(set(names)):
+            raise ValueError("Each document in a request needs its own filename; its pages are keyed filename#i.")
+        return self
+
 
 class AddResponse(BaseModel):
     keys: list[str]
@@ -64,12 +71,9 @@ class AddResponse(BaseModel):
 class SearchRequest(BaseModel):
     query: Annotated[str, StringConstraints(min_length=1, max_length=8_192)]
     top_k: Annotated[int, Field(ge=1, le=50)] = 10
-    # Other stores of the same owner to search together with the one in the path.
-    extra_stores: Annotated[list[StoreId], Field(max_length=16)] = []
 
 
 class Hit(BaseModel):
-    store: str
     key: str
     text: str
     source: str
@@ -99,6 +103,7 @@ class Settings:
     tokens: dict[str, str]  # bearer token -> owner
     max_inflight: int = 256
     max_request_bytes: int = 256 << 20  # base64 adds a third, so ~190 MB of PDF
+    max_inflight_bytes: int = 4 << 30  # bodies held at once, received or being served
 
 
 def _schema(dim: int) -> pa.Schema:
@@ -160,18 +165,13 @@ class Stores:
         if compact:
             table.optimize(cleanup_older_than=self.KEEP_VERSIONS_FOR)
 
-    async def search(self, owner: str, stores: list[str], vector: np.ndarray, top_k: int) -> list[Hit]:
-        return await asyncio.to_thread(self._search, owner, stores, vector, top_k)
+    async def search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[Hit]:
+        return await asyncio.to_thread(self._search, owner, store, vector, top_k)
 
-    def _search(self, owner: str, stores: list[str], vector: np.ndarray, top_k: int) -> list[Hit]:
-        tables = [(store, self._table(owner, store, create=False)) for store in stores]
-        hits = [
-            Hit(store=store, distance=row["_distance"], **{k: row[k] for k in ("key", "text", "source")})
-            for store, table in tables
-            if table is not None
-            for row in table.search(vector).limit(top_k).select(["key", "text", "source"]).to_list()
-        ]
-        return sorted(hits, key=lambda hit: hit.distance)[:top_k]
+    def _search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[Hit]:
+        table = self._table(owner, store, create=False)
+        rows = [] if table is None else table.search(vector).limit(top_k).select(["key", "text", "source"]).to_list()
+        return [Hit(distance=row["_distance"], **{k: row[k] for k in ("key", "text", "source")}) for row in rows]
 
     async def delete(self, owner: str, store: str) -> None:
         name = (owner, store)
@@ -203,10 +203,11 @@ def _owner(tokens: dict[str, str], authorization: str) -> str | None:
 
 
 class _Gate:
-    """401 and 413 before any body is read or an MCP session opens; only /health is open."""
+    """401, 413, and 429 past the byte budget, before any body is read or an MCP session opens. /health is open."""
 
-    def __init__(self, app: Callable[..., Awaitable[None]], tokens: dict[str, str], limit: int) -> None:
-        self._app, self._tokens, self._limit = app, tokens, limit
+    def __init__(self, app: Callable[..., Awaitable[None]], tokens: dict[str, str], limit: int, budget: int) -> None:
+        self._app, self._tokens, self._limit, self._budget = app, tokens, limit, budget
+        self._held = 0
 
     async def __call__(
         self, scope: dict, receive: Callable[[], Awaitable[dict]], send: Callable[..., Awaitable[None]]
@@ -217,8 +218,13 @@ class _Gate:
         if _owner(self._tokens, headers.get(b"authorization", b"").decode("latin-1")) is None:
             return await JSONResponse({"detail": "Missing or unknown bearer token."}, 401)(scope, receive, send)
         too_big = JSONResponse({"detail": f"Request body is over {self._limit} bytes."}, 413)
-        if int(headers.get(b"content-length", 0)) > self._limit:
+        length = int(headers.get(b"content-length", 0))  # the HTTP server already rejected a malformed one
+        if length > self._limit:
             return await too_big(scope, receive, send)
+        held = self._limit if b"transfer-encoding" in headers else length  # a chunked body may grow to the limit
+        if self._held + held > self._budget:
+            busy = JSONResponse({"detail": "Server is at capacity; retry later."}, 429, {"Retry-After": "1"})
+            return await busy(scope, receive, send)
         seen = 0
 
         async def counted() -> dict:
@@ -229,7 +235,11 @@ class _Gate:
                 raise HTTPException(413, too_big.body.decode())
             return message
 
-        await self._app(scope, counted, send)
+        self._held += held
+        try:
+            await self._app(scope, counted, send)
+        finally:
+            self._held -= held
 
 
 def create_app(settings: Settings, models: Models) -> FastAPI:
@@ -243,7 +253,9 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
     mcp = FastMCP("nemo-retriever")
     mcp_app = mcp.http_app(path="/mcp")
     app = FastAPI(title="NeMo Retriever", lifespan=lifespan)
-    app.add_middleware(_Gate, tokens=settings.tokens, limit=settings.max_request_bytes)
+    app.add_middleware(
+        _Gate, tokens=settings.tokens, limit=settings.max_request_bytes, budget=settings.max_inflight_bytes
+    )
     stores = Stores(settings.root, models.dim)
 
     def owner_of(authorization: str) -> str:
@@ -293,7 +305,7 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
 
     async def search(who: str, store: str, body: SearchRequest) -> list[Hit]:
         (vector,) = await embed([body.query], query=True)
-        return await stores.search(who, [store, *body.extra_stores], vector, body.top_k)
+        return await stores.search(who, store, vector, body.top_k)
 
     @app.post("/v1/stores/{store}/items")
     async def add_route(store: StoreId, body: AddRequest, who: str = Depends(owner)) -> AddResponse:
@@ -308,7 +320,7 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
         await stores.delete(who, store)
 
     async def tool(call: Callable[[str, str], Awaitable[R]]) -> R:
-        # MCP clients name their store with the X-Store header so the tool signatures match `retriever memory serve`.
+        # MCP clients name their store with the X-Store header, so each tool takes only the text or query.
         headers = get_http_headers(include={"authorization"})
         try:
             store = TypeAdapter(StoreId).validate_python(headers.get("x-store", ""))
@@ -361,6 +373,7 @@ def main() -> None:
     parser.add_argument("--tokens", type=Path, required=True, help='JSON file {"<token>": "<owner>"}.')
     parser.add_argument("--max-inflight", type=int, default=256)
     parser.add_argument("--max-request-bytes", type=int, default=Settings.max_request_bytes)
+    parser.add_argument("--max-inflight-bytes", type=int, default=Settings.max_inflight_bytes)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
@@ -369,6 +382,7 @@ def main() -> None:
         tokens=json.loads(args.tokens.read_text()),
         max_inflight=args.max_inflight,
         max_request_bytes=args.max_request_bytes,
+        max_inflight_bytes=args.max_inflight_bytes,
     )
     models = load_models(args.embed_model)
     # uvicorn's 5 s keep-alive closes connections whose next request the loop has not read yet under load.
