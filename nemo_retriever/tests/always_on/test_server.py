@@ -16,6 +16,7 @@ import httpx
 import numpy as np
 import pandas as pd
 import pypdfium2 as pdfium
+import pytest
 import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -42,6 +43,9 @@ class FakeGraph:
         texts = [f"page {i}" for i in range(len(pdfium.PdfDocument(frame["bytes"][0])))]
         return pd.DataFrame({"text": texts, "embedding": [_vec(t) for t in texts]})
 
+    def healthy(self) -> bool:
+        return True
+
 
 def _pdf(pages: int) -> str:
     doc = pdfium.PdfDocument.new()
@@ -52,29 +56,40 @@ def _pdf(pages: int) -> str:
     return base64.b64encode(out.getvalue()).decode()
 
 
-def _serve(tmp_path: Path, max_inflight: int = 256, max_request_bytes: int = 1 << 20) -> str:
-    settings = Settings(
-        root=tmp_path,
-        tokens={"tokA": "alice", "tokB": "bob"},
-        max_inflight=max_inflight,
-        max_request_bytes=max_request_bytes,
-    )
-    app = create_app(settings, Models(graph=FakeGraph(), dim=DIM))
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.01)
-    return f"http://127.0.0.1:{port}"
+@pytest.fixture
+def serve(tmp_path: Path):
+    running = []
+
+    def start(max_inflight: int = 256, max_request_bytes: int = 1 << 20) -> str:
+        settings = Settings(
+            root=tmp_path,
+            tokens={"tokA": "alice", "tokB": "bob"},
+            max_inflight=max_inflight,
+            max_request_bytes=max_request_bytes,
+        )
+        app = create_app(settings, Models(graph=FakeGraph(), dim=DIM))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        running.append((server, thread))
+        while not server.started:
+            time.sleep(0.01)
+        return f"http://127.0.0.1:{port}"
+
+    yield start
+    for server, thread in running:
+        server.should_exit = True
+        thread.join(5)
 
 
 A, B = {"authorization": "Bearer tokA"}, {"authorization": "Bearer tokB"}
 
 
-def test_rest_isolation_upsert_documents_delete(tmp_path):
-    url = _serve(tmp_path)
+def test_rest_isolation_upsert_documents_delete(serve):
+    url = serve()
     with httpx.Client(base_url=url) as c:
         add = c.post(
             "/v1/stores/s1/items",
@@ -98,7 +113,8 @@ def test_rest_isolation_upsert_documents_delete(tmp_path):
         hits = c.post("/v1/stores/s1/search", headers=A, json={"query": "cat mat"}).json()
         assert hits[0]["text"] == "the cat sat on the mat" and all("bob" not in h["text"] for h in hits)
         stores = {
-            h["store"] for h in c.post("/v1/stores/s1/search", headers=A, json={"query": "dogs", "also": ["s2"]}).json()
+            h["store"]
+            for h in c.post("/v1/stores/s1/search", headers=A, json={"query": "dogs", "extra_stores": ["s2"]}).json()
         }
         assert stores == {"s1", "s2"}
 
@@ -116,6 +132,7 @@ def test_rest_isolation_upsert_documents_delete(tmp_path):
         assert [h["text"] for h in hits] == ["second draft"]
 
         assert c.post("/v1/stores/s1/search", json={"query": "x"}).status_code == 401
+        assert c.get("/health").json() == {"status": "ok"}
         assert (
             c.post("/v1/stores/s1/items", headers=A, json={"items": [{"type": "pdf", "text": "x"}]}).status_code == 422
         )
@@ -141,8 +158,8 @@ def test_rest_isolation_upsert_documents_delete(tmp_path):
         ]
 
 
-def test_overload_is_429_not_queueing(tmp_path):
-    url = _serve(tmp_path, max_inflight=4)
+def test_overload_is_429_not_queueing(serve):
+    url = serve(max_inflight=4)
 
     async def burst():
         async with httpx.AsyncClient(base_url=url) as c:
@@ -154,20 +171,22 @@ def test_overload_is_429_not_queueing(tmp_path):
     assert set(codes) == {200, 429} and codes.count(200) >= 4
 
 
-def test_oversized_body_is_413_with_or_without_content_length(tmp_path):
-    url = _serve(tmp_path, max_request_bytes=4096)
+def test_oversized_body_is_413_with_or_without_content_length(serve):
+    url = serve(max_request_bytes=4096)
     body = json.dumps({"items": [{"type": "document", "filename": "big.pdf", "data_b64": _pdf(40)}]}).encode()
     assert len(body) > 4096
     headers = A | {"content-type": "application/json"}
     with httpx.Client(base_url=url) as c:
         assert c.post("/v1/stores/s1/items", headers=headers, content=body).status_code == 413
+        unknown = {"authorization": "Bearer nope", "content-type": "application/json"}
+        assert c.post("/v1/stores/s1/items", headers=unknown, content=body).status_code == 401
         chunked = c.post("/v1/stores/s1/items", headers=headers, content=iter([body[:3000], body[3000:]]))
         assert chunked.status_code == 413
         assert c.post("/v1/stores/s1/search", headers=A, json={"query": "x"}).status_code == 200
 
 
-def test_mcp_save_search_isolation(tmp_path):
-    url = _serve(tmp_path)
+def test_mcp_save_search_isolation(serve):
+    url = serve()
 
     def client(token, store):
         headers = {"Authorization": f"Bearer {token}", "X-Store": store}
@@ -182,7 +201,7 @@ def test_mcp_save_search_isolation(tmp_path):
             assert [h["text"] for h in hits] == ["INC-4821 assignee is Lee"]
         async with client("tokA", "chat2") as c:
             assert (await c.call_tool("search", {"query": "INC-4821"})).structured_content["result"] == []
-        async with client("nope", "chat1") as c:
-            assert (await c.call_tool("search", {"query": "x"}, raise_on_error=False)).is_error
 
     asyncio.run(main())
+    refused = httpx.post(f"{url}/mcp", headers={"authorization": "Bearer nope"}, json={})
+    assert refused.status_code == 401  # before an MCP session opens

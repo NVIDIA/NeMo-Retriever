@@ -151,6 +151,11 @@ class Live:
             frame = await self.stages[i](frame, request)
         return frame
 
+    def healthy(self) -> bool:
+        """False once any stage's serving task has exited; it only should if the loop it ran on closed."""
+        stages = [*self.stages, self.passages, self.queries]
+        return all(not task.done() for stage in stages for task in stage._tasks)
+
     def stats(self) -> dict[str, tuple[int, int]]:
         return {name: (s.calls, s.rows) for name, s in zip(self.names, self.stages)}
 
