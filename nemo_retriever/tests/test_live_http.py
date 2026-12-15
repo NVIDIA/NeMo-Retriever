@@ -103,3 +103,308 @@ def test_shutdown_closes_pipeline_even_after_a_failed_call(monkeypatch):
         assert "private endpoint details" not in failure.text
         assert server.post("/v1/ingest", data={"texts": "ok"}, headers=headers).json()["rows"] == [{"text": "ok"}]
     close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("max_pending_requests", 0),
+        ("max_batch_size", -1),
+        ("batch_wait_ms", -1),
+        ("max_file_bytes", 0),
+        ("max_request_bytes", 2.5),
+    ],
+)
+def test_invalid_limits_fail_at_deployment(option, value):
+    with pytest.raises(ValueError, match=option):
+        create_app(create_ingestor(run_mode="live"), api_key="key", **{option: value})
+
+
+def test_batched_calls_restore_source_for_every_chunk_and_isolate_failures(monkeypatch):
+    pipeline = create_ingestor(run_mode="live").extract().embed(embedding_endpoint="http://test.invalid/v1")
+    groups = []
+
+    def run(self, *, return_failures):
+        assert return_failures
+        groups.append(self._inline_texts)
+        records = []
+        failures = []
+        for text, path, original in self._ray_input().itertuples(index=False):
+            if text == "bad":
+                failures.append((path, "private endpoint details"))
+            elif text != "empty":
+                for i in range(2):
+                    records.append(
+                        {"text": text, "path": path, "metadata": {"source_path": original}, "embedding": [i]}
+                    )
+        return pd.DataFrame(records[::-1]), failures
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    app = create_app(pipeline, api_key="key", max_batch_size=4, batch_wait_ms=1000)
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
+
+        def submit(text):
+            return server.post("/v1/ingest", data={"texts": text})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            one, two, empty, bad = pool.map(submit, ("first", "second", "empty", "bad"))
+        assert len(groups) == 1
+        for response, text in [(one, "first"), (two, "second")]:
+            rows = response.json()["rows"]
+            assert [row["text"] for row in rows] == [text, text]
+            assert [row["embedding"] for row in rows] == [[1], [0]]
+            assert all(row["path"] == row["metadata"]["source_path"] == "inline://00000000" for row in rows)
+        assert empty.json()["rows"] == [] and "text" in empty.json()["columns"]
+        assert bad.status_code == 500 and "private" not in bad.text
+
+
+@pytest.mark.parametrize("stage", ["store", "webhook", "vdb_upload", "dedup"])
+def test_requests_that_must_run_alone_are_never_combined(stage, monkeypatch):
+    pipeline = getattr(create_ingestor(run_mode="live").extract(), stage)()
+    calls = []
+
+    def run(self):
+        calls.append(self._inline_texts)
+        return self._ray_input()
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    with TestClient(create_app(pipeline, api_key="key"), headers={"Authorization": "Bearer key"}) as server:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda text: server.post("/v1/ingest", data={"texts": text}), ["a", "b"]))
+        assert all(r.status_code == 200 for r in responses)
+        assert sorted(calls) == [["a"], ["b"]]
+
+
+def test_overload_rejects_before_form_parsing_and_releases_capacity(monkeypatch):
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def run(self):
+        entered.set()
+        assert release.wait(timeout=5)
+        return self._ray_input()
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    pipeline = create_ingestor(run_mode="live").extract()
+    app = create_app(pipeline, api_key="key", max_pending_requests=1)
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server, ThreadPoolExecutor() as pool:
+        active = pool.submit(server.post, "/v1/ingest", data={"texts": "busy"})
+        try:
+            assert entered.wait(timeout=5)
+            assert server.get("/v1/health").status_code == 200
+            assert server.post("/v1/ingest", headers={"Authorization": "wrong"}).status_code == 401
+            rejected = server.post("/v1/ingest", headers={"Content-Type": "multipart/form-data"})
+            assert rejected.status_code == 503
+            assert rejected.headers["Retry-After"] == "1"
+        finally:
+            release.set()
+        assert active.result().status_code == 200
+        assert server.post("/v1/ingest", data={"texts": "after"}).status_code == 200
+
+
+def test_reject_oversize_file_and_total_before_materializing_uploads(monkeypatch):
+    from tempfile import SpooledTemporaryFile
+
+    pipeline = create_ingestor(run_mode="live").extract()
+    monkeypatch.setattr(GraphIngestor, "ingest", lambda self: self._ray_input().drop(columns="bytes"))
+    app = create_app(pipeline, api_key="key", max_file_bytes=256, max_request_bytes=700)
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
+        with monkeypatch.context() as patch:
+            patch.setattr(SpooledTemporaryFile, "read", lambda *_: pytest.fail("Oversize upload was read"))
+            assert server.post("/v1/ingest", files={"files": ("a.txt", b"x" * 257)}).status_code == 413
+            files = [("files", (name, b"x" * 256)) for name in ("a.txt", "b.txt")]
+            assert server.post("/v1/ingest", files=files).status_code == 413
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            chunks = iter([b"texts=", b"x" * 695])
+            assert server.post("/v1/ingest", headers=headers, content=chunks).status_code == 413
+        valid = server.post("/v1/ingest", files={"files": ("ok.txt", b"x" * 256)})
+        assert valid.json()["rows"] == [{"path": "upload://ok.txt"}]
+
+
+def test_cancelled_client_keeps_slot_until_worker_finishes(monkeypatch):
+    import asyncio
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def run(self):
+        entered.set()
+        assert release.wait(timeout=10)
+        return self._ray_input()
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    app = create_app(create_ingestor(run_mode="live").extract(), api_key="key", max_pending_requests=1)
+
+    async def exercise():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"Authorization": "Bearer key"},
+        ) as client:
+            started = asyncio.create_task(client.post("/v1/ingest", data={"texts": "started"}))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                started.cancel()
+                await asyncio.sleep(0)
+                response = await client.post("/v1/ingest", data={"texts": "busy"})
+                assert response.status_code == 503
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await started
+            assert (await client.post("/v1/ingest", data={"texts": "after"})).status_code == 200
+
+    asyncio.run(exercise())
+
+
+def test_unknown_batch_source_fails_closed_and_worker_recovers(monkeypatch):
+    pipeline = create_ingestor(run_mode="live").extract()
+    run = Mock(side_effect=[pd.DataFrame({"path": ["unknown"], "text": ["private"]}), pd.DataFrame({"text": ["ok"]})])
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    app = create_app(pipeline, api_key="key", max_batch_size=2, batch_wait_ms=1000)
+    with TestClient(app, headers={"Authorization": "Bearer key"}, raise_server_exceptions=False) as server:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda text: server.post("/v1/ingest", data={"texts": text}), ["a", "b"]))
+        assert all(r.status_code == 500 and "private" not in r.text for r in responses)
+        assert server.post("/v1/ingest", data={"texts": ["x", "y"]}).json()["rows"] == [{"text": "ok"}]
+
+
+@pytest.mark.parametrize(
+    "second_name,size,expected_groups",
+    [("b.pdf", 30, 1), ("a.pdf", 30, 2), ("b.pdf", 400, 2), ("b.txt", 30, 2)],
+)
+def test_only_distinct_pdfs_within_one_byte_budget_share_a_call(monkeypatch, second_name, size, expected_groups):
+    groups = []
+
+    def run(self):
+        frame = self._ray_input()
+        groups.append(frame.path.tolist())
+        return frame.assign(text=frame.pop("bytes").str.decode("ascii")).iloc[::-1]
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    pipeline = create_ingestor(run_mode="live").extract()
+    app = create_app(pipeline, api_key="key", max_batch_size=2, batch_wait_ms=150, max_request_bytes=700)
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
+
+        def upload(pair):
+            return server.post("/v1/ingest", files={"files": pair}).json()["rows"]
+
+        pairs = [("a.pdf", b"a" * size), (second_name, b"b" * size)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(upload, pairs))
+        for (name, data), rows in zip(pairs, results, strict=True):
+            assert rows == [{"path": f"upload://{name}", "text": data.decode()}]
+        assert len(groups) == expected_groups
+
+
+def test_pdf_actor_batch_failure_cannot_be_mistaken_for_an_empty_document(monkeypatch):
+    def run(self):
+        path = self._buffers[0][0]
+        return pd.DataFrame([{"path": path, "metadata": {"error": {"stage": "actor_call", "message": "private"}}}])
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    app = create_app(create_ingestor(run_mode="live").extract(), api_key="key", max_batch_size=2, batch_wait_ms=1000)
+    with TestClient(app, headers={"Authorization": "Bearer key"}, raise_server_exceptions=False) as server:
+
+        def submit(name):
+            return server.post("/v1/ingest", files={"files": (name, b"input")})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(submit, ["first.pdf", "second.pdf"]))
+        assert all(response.status_code == 500 and "private" not in response.text for response in responses)
+
+
+def test_malformed_pdf_returns_stage_error_without_server_traceback(monkeypatch):
+    from nemo_retriever.operators.extract.pdf.extract import pdf_extraction
+    from nemo_retriever.operators.extract.pdf.split import split_pdf_batch
+
+    def run(self):
+        return pdf_extraction(split_pdf_batch(self._ray_input())).assign(error=[[0.5]])
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    # A custom embedding column must not hide a nested operator error with the same name.
+    app = create_app(create_ingestor(run_mode="live").extract().embed(output_column="error"), api_key="key")
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
+        response = server.post("/v1/ingest", files={"files": ("broken.pdf", b"not a PDF")})
+
+    assert response.status_code == 200
+    [row] = response.json()["rows"]
+    assert row["path"] == "upload://broken.pdf"
+    assert row["error"] == [0.5]
+    error = row["metadata"]["error"]
+    assert error["stage"] == "page_processing"
+    assert error["type"]
+    assert "traceback" not in error
+
+
+def test_collected_errors_keep_numeric_stage_counts(deployment, monkeypatch):
+    _, server = deployment
+    counts = {"unembedded": 1, "failed": 1}
+    output = pd.DataFrame([{"embedding_error": "private details", "embedding_v1_counts_by_label": counts}])
+    monkeypatch.setattr(GraphIngestor, "ingest", lambda self: output)
+    response = server.post("/v1/ingest", data={"texts": "input"}, headers={"Authorization": "Bearer test-key"})
+    assert "private details" not in response.text
+    assert response.json()["rows"][0]["embedding_v1_counts_by_label"] == counts
+
+
+def test_shared_detector_error_does_not_expose_other_uploads(monkeypatch):
+    from nemo_retriever.operators.extract.page_elements.cpu_actor import PageElementDetectionCPUActor
+
+    # The detector attaches the same error to every row when a whole batch fails.
+    detector = PageElementDetectionCPUActor()
+    fail = Mock(side_effect=RuntimeError("private details from upload://first.pdf"))
+    monkeypatch.setattr(detector, "run", fail)
+    monkeypatch.setattr(GraphIngestor, "ingest", lambda self: detector(self._ray_input()[["path"]]))
+    app = create_app(create_ingestor(run_mode="live").extract(), api_key="key", max_batch_size=2, batch_wait_ms=1000)
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
+
+        def submit(name):
+            return server.post("/v1/ingest", files={"files": (name, b"input")})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(submit, ("first.pdf", "second.pdf"))
+
+    fail.assert_called_once()
+    assert first.status_code == second.status_code == 200
+    [row] = second.json()["rows"]
+    assert row["path"] == "upload://second.pdf"
+    assert row["page_elements_v3"]["error"]["stage"] == "cpu_actor_call"
+    assert "first.pdf" not in second.text
+    assert "private details" not in first.text
+
+
+def test_embedding_split_ids_use_the_callers_original_source(monkeypatch, tmp_path):
+    from tokenizers import Tokenizer, models
+
+    from nemo_retriever.common.params import TextChunkParams
+    from nemo_retriever.models.inference.embedding_input import _parent_id
+    from nemo_retriever.operators.extract.txt.ray_data import TxtSplitCPUActor
+
+    Tokenizer(models.WordLevel({"first": 0, "second": 1})).save(str(tmp_path / "tokenizer.json"))
+    splitter = TxtSplitCPUActor(params=TextChunkParams(tokenizer_model_id=str(tmp_path)))
+    calls = []
+
+    def run(self):
+        calls.append(self._inline_texts)
+        frame = splitter(self._ray_input())
+        for row in frame.to_dict("records"):
+            row["metadata"]["embedding_split"] = {"parent_id": _parent_id(row, row["text"])}
+        return frame
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    app = create_app(
+        create_ingestor(run_mode="live").extract().embed(), api_key="key", max_batch_size=2, batch_wait_ms=1000
+    )
+    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
+
+        def submit(text):
+            return server.post("/v1/ingest", data={"texts": text}).json()["rows"][0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, ["first", "second"]))
+        assert len(calls) == 1
+        for row, text in zip(results, ["first", "second"], strict=True):
+            assert row["text"] == text
+            original = splitter(pd.DataFrame([{"path": "inline://00000000", "text": text}])).iloc[0].to_dict()
+            assert row["metadata"]["embedding_split"]["parent_id"] == _parent_id(original, text)

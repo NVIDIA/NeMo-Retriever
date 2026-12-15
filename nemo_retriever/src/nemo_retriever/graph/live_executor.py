@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -47,11 +47,15 @@ _ACTOR_START_TIMEOUT_SECONDS = 900.0
 # How long a new stage waits for the CPUs and GPUs of actors that were just stopped.
 _RELEASE_WAIT_SECONDS = 10.0
 
-LiveInput = pd.DataFrame | str | list[str]
+_LiveInput = pd.DataFrame | str | list[str]
 
 
 class LiveInputError(ValueError):
-    """An input cannot run on the configured live pipeline."""
+    """Raised when the input requires a graph that live mode cannot execute.
+
+    Submit inputs that share one extraction graph, or use batch mode for
+    mixed inputs and operations that require the entire dataset.
+    """
 
 
 class _StageActor:
@@ -108,7 +112,7 @@ def _comparable(value: object) -> object:
     return value
 
 
-def sets_gpu_share(node_overrides: dict[str, dict[str, Any]], *params: object) -> bool:
+def _sets_gpu_share(node_overrides: dict[str, dict[str, Any]], *params: object) -> bool:
     """Whether the caller set a stage's GPU share through node overrides or a params model's ``batch_tuning``."""
     if any("num_gpus" in override for override in node_overrides.values()):
         return True
@@ -135,17 +139,83 @@ def _fits(ray: ModuleType, specs: list[_StageSpec], wait_seconds: float) -> bool
         time.sleep(0.1)
 
 
-class LiveActorPools:
-    """Stage actors shared by every ``LiveExecutor`` given this object, so models load once."""
+class _LiveActorPools:
+    """Stage actors retained between calls on one live ingestor."""
 
     def __init__(self) -> None:
         self.stages: list[_Stage] = []
-        # Both GraphIngestor and direct LiveExecutor callers serialize access to these workers.
-        self.lock = threading.RLock()
+        self.lock = threading.Condition()
+        self._requests = 0  # Shared calls, including planning and result handling.
+        self._leases = 0  # Calls currently using actors.
+        self._waiting = 0
+        self._reset = False
+
+    def _drain(self, *, requests: bool) -> None:
+        """Pause new shared calls so an eviction or close cannot starve."""
+        self._waiting += 1
+        try:
+            self.lock.wait_for(lambda: not self._leases and (not requests or not self._requests))
+        finally:
+            self._waiting -= 1
+            self.lock.notify_all()
+
+    @contextmanager
+    def _request(self, *, shared: bool) -> Iterator[None]:
+        """Only independent read-only deployment requests may overlap."""
+        with self.lock:
+            if not shared:
+                self._drain(requests=True)
+                yield
+                return
+            self.lock.wait_for(lambda: not self._waiting)
+            self._requests += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._requests -= 1
+                self.lock.notify_all()
+
+    @contextmanager
+    def _lease(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> Iterator[list[_Stage]]:
+        """Share warm stages. Only change the actor set when nobody is using it."""
+        with self.lock:
+            reused = self._reuse([spec for spec, _ in wanted], any_size=True) if self._leases else []
+            if reused and all(reused) and not self._reset:
+                stages = [stage for stage in reused if stage is not None]
+            else:
+                self._drain(requests=False)
+                stages = self._acquire(ray, wanted)
+            self._leases += 1
+        try:
+            yield stages
+        except ray.exceptions.RayActorError:
+            # A dead actor must be replaced, but other requests may still be draining their work.
+            with self.lock:
+                self._reset = True
+            raise
+        finally:
+            with self.lock:
+                self._leases -= 1
+                if not self._leases:
+                    self.lock.notify_all()
+                    if self._reset:
+                        self._reset = False
+                        self._stop(self.stages)
 
     def close(self) -> None:
-        """Stop every actor and release its CPU, GPU, and model memory, after a running ``ingest`` call finishes."""
-        with self.lock:
+        """Wait for active ingestion and stop all workers owned by this pool.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        ray.exceptions.RayError
+            If Ray cannot stop a worker.
+        """
+        with self._request(shared=False):
             self._stop(self.stages)
 
     def _stop(self, stages: list[_Stage]) -> None:
@@ -200,7 +270,7 @@ class LiveActorPools:
             f"{[spec.name for spec in missing]}. Reduce the requested workers or free cluster resources."
         )
 
-    def acquire(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> list[_Stage]:
+    def _acquire(self, ray: ModuleType, wanted: list[tuple[_StageSpec, Node]]) -> list[_Stage]:
         """Return one stage per node while the caller holds the pool lock."""
         reused = self._admit(ray, [spec for spec, _ in wanted])
         # Ray returns handles before placement or initialization. Submit all stages together,
@@ -244,7 +314,7 @@ class LiveActorPools:
         return _Stage(spec, actors, threads)
 
 
-class LiveExecutor(RayDataExecutor):
+class _LiveExecutor(RayDataExecutor):
     """Run a graph on long-lived Ray actors instead of a Ray Data pipeline.
 
     Actor counts, CPU and GPU reservations, and batch sizes come from the same
@@ -253,7 +323,7 @@ class LiveExecutor(RayDataExecutor):
     ``REQUIRES_GLOBAL_BATCH`` are rejected. Result row order is not preserved.
     """
 
-    def __init__(self, graph: Graph, *, pools: LiveActorPools, gpu_share_set: bool = False, **kwargs: Any) -> None:
+    def __init__(self, graph: Graph, *, pools: _LiveActorPools, gpu_share_set: bool = False, **kwargs: Any) -> None:
         super().__init__(graph, **kwargs)
         self._pools = pools
         # Live starts explicit pools at their maximum. Reserve that capacity before the
@@ -266,13 +336,13 @@ class LiveExecutor(RayDataExecutor):
         self._planner_sized_nodes: Collection[str] = () if gpu_share_set else self._auto_concurrency_nodes
 
     @staticmethod
-    def plan_resources(ray: ModuleType) -> ClusterResources:
+    def _plan_resources(ray: ModuleType) -> ClusterResources:
         """Cluster totals, so the actors this executor keeps loaded do not shrink the next plan."""
         cluster = gather_cluster_resources(ray)
         return cluster.model_copy(update={"available_resources": cluster.total_resources})
 
     def _specs(self, nodes: list[Node], cluster: ClusterResources) -> list[_StageSpec]:
-        # Sizes automatically planned pools; acquire() checks the result against free resources.
+        # Size automatic pools first. Admission checks the plan against free resources.
         self._preflight_resources(nodes, cluster.total_cpu_count(), cluster.total_gpu_count())
         specs = []
         for node in nodes:
@@ -293,13 +363,14 @@ class LiveExecutor(RayDataExecutor):
 
     def _ingest_graph(
         self,
-        data: LiveInput,
+        data: _LiveInput,
         *,
         return_results: bool,
         validate_batch: Callable[[pd.DataFrame], None] | None = None,
     ) -> pd.DataFrame:
-        ray = ensure_local_ray_runtime(self._ray_address)
-        cluster = self.plan_resources(ray)
+        with self._pools.lock:
+            ray = ensure_local_ray_runtime(self._ray_address)
+        cluster = self._plan_resources(ray)
         nodes = self._linearize(resolve_graph(self.graph, cluster))
         # Publish only validated output. A webhook can also be the only sink.
         split = next(
@@ -324,8 +395,8 @@ class LiveExecutor(RayDataExecutor):
             raise ValueError("return_results=False requires a terminal VDB that supports streaming")
 
         running: list[Iterator[pd.DataFrame]] = []
-        with self._pools.lock:
-            stages = self._pools.acquire(ray, list(zip(self._specs(nodes, cluster), nodes, strict=True)))
+        wanted = list(zip(self._specs(nodes, cluster), nodes, strict=True))
+        with self._pools._lease(ray, wanted) as stages:
             try:
                 frames = self._source_frames(data)
                 for stage in stages:
@@ -335,17 +406,13 @@ class LiveExecutor(RayDataExecutor):
                 for operator in driver_ops:
                     result = operator.run(result)
                 return result
-            except ray.exceptions.RayActorError:
-                # An actor is out of restarts: stop every actor so the next call starts new ones.
-                self._pools.close()
-                raise
             finally:
                 # After a failure, cancel what the stages still have running, last stage first.
                 for stage_frames in reversed(running):
                     stage_frames.close()
 
     @staticmethod
-    def _source_frames(data: LiveInput) -> Iterator[pd.DataFrame]:
+    def _source_frames(data: _LiveInput) -> Iterator[pd.DataFrame]:
         if isinstance(data, pd.DataFrame):
             yield data
             return

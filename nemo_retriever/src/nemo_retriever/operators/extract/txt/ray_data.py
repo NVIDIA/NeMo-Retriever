@@ -112,7 +112,9 @@ class TxtSplitCPUActor(AbstractOperator, CPUOperator):
                 if isinstance(raw, (bytes, bytearray)):
                     chunk_df = txt_bytes_to_chunks_df(bytes(raw), path_str, params=params)
                 elif isinstance(text, str):
-                    chunk_df = text_to_chunks_df(text, path_str, params=params)
+                    chunk_df = text_to_chunks_df(text, row.get("_source_path", path_str), params=params)
+                    if "_source_path" in row:
+                        chunk_df["path"] = path_str
                 else:
                     continue
                 if not chunk_df.empty:

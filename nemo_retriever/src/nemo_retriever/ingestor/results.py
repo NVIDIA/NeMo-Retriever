@@ -14,6 +14,7 @@ can opt into the future compact result schema with ``result_schema="compact"``.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Literal
 
 import numpy as np
@@ -70,6 +71,9 @@ def sanitize_cell_value(val: Any) -> Any:
 
 def _sanitize_returned_payload(val: Any) -> Any:
     """Convert explicitly requested bulky payloads without size summarization."""
+    # Avoid a pandas null check for every coordinate of a returned embedding.
+    if type(val) is float:
+        return None if math.isnan(val) else val
     if _is_missing(val):
         return None
     if isinstance(val, (np.integer,)):

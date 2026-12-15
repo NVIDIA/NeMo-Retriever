@@ -4,15 +4,21 @@
 
 """Live actor planning and admission without starting a Ray cluster."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock, call
 
 import pytest
 import ray
 
+from nemo_retriever.common.params import BatchTuningParams, ExtractParams
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources, Resources
-from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor
+from nemo_retriever.graph.executor import RayDataExecutor
+from nemo_retriever.graph.ingestor_runtime import batch_tuning_to_node_overrides
+from nemo_retriever.graph.live_executor import _LiveActorPools, _LiveExecutor
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Graph, Node
+from nemo_retriever.ingestor.branch_extraction import merge_node_overrides
 from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor
 from nemo_retriever.operators.graph_ops.custom_operator import UDFOperator
 
@@ -23,28 +29,31 @@ def _plan(pools, overrides, *, auto=None):
     graph = Graph()
     for name in overrides:
         graph >> Node(UDFOperator(str), name=name)
-    executor = LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes=auto)
+    executor = _LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes=auto)
     nodes = executor._linearize(graph)
     return list(zip(executor._specs(nodes, cluster), nodes, strict=True))
 
 
-@pytest.mark.parametrize("override, expected", [({}, 64), ({"batch_size": 7}, 7)])
-def test_live_parse_uses_stage_size_before_general_batch_default(override, expected):
+@pytest.mark.parametrize("tuned, override, expected", [(None, {}, 64), (11, {}, 11), (11, {"batch_size": 7}, 7)])
+def test_live_and_batch_honor_parse_tuning_and_node_overrides(tuned, override, expected):
     resources = Resources(cpu_count=4, gpu_count=1)
     cluster = ClusterResources(total_resources=resources, available_resources=resources)
     graph = Graph() >> NemotronParseActor()
-    executor = LiveExecutor(
-        graph, pools=LiveActorPools(), batch_size=6, node_overrides={"NemotronParseActor": override}
-    )
-    [stage] = executor._specs(executor._linearize(resolve_graph(graph, cluster)), cluster)
-    assert stage.batch_size == expected
+    params = ExtractParams(method="nemotron_parse", batch_tuning=BatchTuningParams(nemotron_parse_batch_size=tuned))
+    derived = batch_tuning_to_node_overrides(params, None, cluster_resources=cluster, extraction_mode="pdf")
+    settings = merge_node_overrides(derived, {"NemotronParseActor": override})
+    live = _LiveExecutor(graph, pools=_LiveActorPools(), batch_size=6, node_overrides=settings)
+    batch = RayDataExecutor(graph, batch_size=6, node_overrides=settings)
+    [node] = live._linearize(resolve_graph(graph, cluster))
+    [stage] = live._specs([node], cluster)
+    assert batch._node_batch_size(node, settings[node.name]) == stage.batch_size == expected
 
 
 @pytest.mark.parametrize("concurrency", [(1, 2), (1, 2, 1)])
 def test_live_reserves_the_explicit_maximum_before_sizing_auto_stages(concurrency):
     overrides = {"fixed": {"concurrency": concurrency}, "auto": {"concurrency": 4}}
 
-    plan = _plan(LiveActorPools(), overrides, auto={"auto"})
+    plan = _plan(_LiveActorPools(), overrides, auto={"auto"})
 
     assert [spec.actors for spec, _ in plan] == [2, 2]
     assert overrides == {"fixed": {"concurrency": concurrency}, "auto": {"concurrency": 4}}
@@ -60,9 +69,9 @@ def test_failed_start_releases_only_new_actors_and_leaves_warm_stage_usable(fail
     warm, first, second = Mock(), Mock(), Mock()
     create = runtime.remote.return_value.options.return_value.remote
     create.side_effect = [warm, first, RuntimeError("submission failed") if failure == "submission" else second]
-    pools = LiveActorPools()
+    pools = _LiveActorPools()
     original = _plan(pools, {"warm": {}})
-    pools.acquire(runtime, original)
+    _shared_call(pools, runtime, original)
     runtime.get.reset_mock()
 
     if failure == "timeout":
@@ -71,7 +80,7 @@ def test_failed_start_releases_only_new_actors_and_leaves_warm_stage_usable(fail
         runtime.get.side_effect = ray.exceptions.RayActorError(error_msg="constructor failed", actor_init_failed=True)
     expanded = _plan(pools, {"warm": {}, "new": {"concurrency": 2}})
     with pytest.raises(expected, match=failure):
-        pools.acquire(runtime, expanded)
+        _shared_call(pools, runtime, expanded)
 
     created = [first] if failure == "submission" else [first, second]
     runtime.kill.assert_has_calls([call(actor, no_restart=True) for actor in created], any_order=True)
@@ -81,5 +90,82 @@ def test_failed_start_releases_only_new_actors_and_leaves_warm_stage_usable(fail
         assert runtime.get.call_args.kwargs["timeout"] > 0
     runtime.get.reset_mock()
     assert [stage.spec.name for stage in pools.stages] == ["warm"]
-    assert pools.acquire(runtime, original)[0].actors == [warm]
+    assert _shared_call(pools, runtime, original)[0].actors == [warm]
     runtime.get.assert_not_called()
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    runtime = Mock(exceptions=ray.exceptions)
+    runtime.available_resources.return_value = {"CPU": 4}
+    runtime.remote.return_value.options.return_value.remote.side_effect = lambda *args: Mock()
+    monkeypatch.setattr(ray, "kill", runtime.kill)
+    pools = _LiveActorPools()
+    # Observe a real wait before checking that the operation has not completed.
+    waiting = Event()
+    wait = pools.lock.wait
+
+    def observed_wait(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(pools.lock, "wait", observed_wait)
+    return pools, runtime, waiting
+
+
+def _shared_call(pools, runtime, plan):
+    with pools._request(shared=True), pools._lease(runtime, plan) as stages:
+        return stages
+
+
+def test_shared_request_uses_a_warm_subset_while_another_call_is_running(workers):
+    pools, runtime, _ = workers
+    plan = _plan(pools, {"extract": {}, "embed": {}})
+    with ThreadPoolExecutor() as threads:
+        with pools._request(shared=True), pools._lease(runtime, plan) as active:
+            other = threads.submit(_shared_call, pools, runtime, plan[1:])
+            assert other.result(timeout=5) == active[1:]
+            runtime.get.assert_called_once()
+            runtime.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["new", "resize", "dead"])
+def test_changing_the_pool_waits_for_the_last_active_lease(workers, change):
+    pools, runtime, waiting = workers
+    plan = _plan(pools, {"extract": {}})
+    with ThreadPoolExecutor() as threads:
+        with pools._request(shared=True), pools._lease(runtime, plan) as active:
+            if change == "dead":
+                with pytest.raises(ray.exceptions.RayActorError), pools._lease(runtime, plan):
+                    raise ray.exceptions.RayActorError(error_msg="dead")
+            elif change == "resize":
+                plan = _plan(pools, {"extract": {"concurrency": 2}})
+            else:
+                plan = _plan(pools, {"extract": {}, "embed": {}})
+            next_call = threads.submit(_shared_call, pools, runtime, plan)
+            assert waiting.wait(timeout=5)
+            assert not next_call.done()
+            runtime.kill.assert_not_called()
+        loaded = next_call.result(timeout=5)
+        if change == "new":
+            assert loaded[:1] == active and len(loaded) == 2
+            runtime.kill.assert_not_called()
+        else:
+            assert loaded != active
+            runtime.kill.assert_called_once_with(active[0].actors[0], no_restart=True)
+        assert _shared_call(pools, runtime, plan) == loaded
+
+
+def test_close_waits_for_result_handling_after_actor_work_finishes(workers):
+    pools, runtime, waiting = workers
+    plan = _plan(pools, {"extract": {}})
+    with ThreadPoolExecutor() as threads:
+        with pools._request(shared=True):
+            with pools._lease(runtime, plan) as active:
+                actor = active[0].actors[0]
+            closed = threads.submit(pools.close)
+            assert waiting.wait(timeout=5)
+            runtime.kill.assert_not_called()
+        closed.result(timeout=5)
+        runtime.kill.assert_called_once_with(actor, no_restart=True)
+        assert _shared_call(pools, runtime, plan) != active

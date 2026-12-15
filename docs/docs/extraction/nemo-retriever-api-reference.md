@@ -34,6 +34,10 @@ configure at least one input source by calling `.files()`, `.urls()`,
 `.texts()`, or `.buffers()` with a nonempty value. Omitting input configuration
 or passing an empty collection raises `ValueError` before pipeline execution.
 
+In [live mode](#live-run-mode), use only one of `.files()`, `.texts()`, or
+`.buffers()` per call. For a [live HTTP deployment](#live-deployment), leave
+the server pipeline inputs empty. Clients send the inputs with each request.
+
 A configured source can legitimately produce blank text or an empty result.
 For example, OCR can find no text on an image-only page. This outcome does not
 raise the missing-input error.
@@ -860,7 +864,7 @@ When you reuse a live ingestor, the following limits apply.
 
 - Choose one of `files()`, `texts()`, or `buffers()` per call. Submit files that require different extraction graphs in separate calls. Live mode rejects `urls()`.
 - Live mode rejects video graphs that deduplicate frame text or fuse audio with frames.
-- Each ingestor processes one call at a time. Wait for the call to finish before changing inputs or stages. Results list rows in completion order.
+- Direct `.ingest()` calls on the same ingestor run one at a time. Wait for the call to finish before changing inputs or stages. Results list rows in completion order.
 - With `error_policy="raise"` and `return_failures=False`, live mode checks for [remote stage errors](#what-the-raise-error-policy-covers) before uploading each batch. If a later batch fails, earlier writes remain in the vector database.
 - Workers reserve resources between calls. PyTorch can retain freed GPU memory in its cache. `close()` waits for active ingestion and stops the workers. A later call starts new workers.
 
@@ -870,8 +874,8 @@ fixed during a call. Changing stage parameters or explicit tuning restarts
 the affected workers.
 
 Batch and live modes use the same stage batch sizes. For example, set
-`node_overrides={"NemotronParseActor": {"batch_size": 7}}` to send seven
-rows per call to Parse. The general `GraphIngestor(batch_size=...)` value
+`node_overrides={"NemotronParseActor": {"batch_size": 7}}` to send up to
+7 rows per call to Parse. The general `GraphIngestor(batch_size=...)` value
 is a fallback. Parse has its own stage default.
 
 Automatically sized stages can keep their worker count and GPU share across
@@ -931,9 +935,9 @@ configuration and raises `ValueError` otherwise.
 ### Deploy a live pipeline over HTTP { #live-deployment }
 
 Use `create_app()` when several clients need the same ingestion pipeline.
-The server owns the [live ingestor](#live-run-mode), runs requests one at
-a time, and closes its workers at shutdown. Each request supplies its own
-inputs. All clients share the pipeline settings and any configured storage.
+The server owns the [live ingestor](#live-run-mode) and closes its workers
+at shutdown. Each client supplies its own inputs and receives only its own
+results. All clients share the pipeline settings and any configured storage.
 For a LanceDB pipeline that accumulates writes, use
 `vdb_upload(vdb_kwargs={"overwrite": False})`. By default, a new upload
 replaces the table.
@@ -976,7 +980,8 @@ print(result["text"].tolist())
 To upload a local file, call `client.ingest(files=["./example.pdf"])`.
 The client sends file contents, so the server does not need access to
 your file system. Send text and files in separate requests. Use distinct
-filenames within each request. Uploaded files use source identifiers such
+filenames within each request. If files require different extraction graphs,
+send them in separate requests. Uploaded files use source identifiers such
 as `upload://example.pdf`.
 
 `LiveClient` uses a 900-second HTTP timeout by default. To allow more
@@ -986,7 +991,7 @@ can leave a write running. Check the destination before retrying.
 
 You can also use the HTTP endpoints directly.
 
-- `GET /v1/health` checks that the server responds. Workers and models load on demand.
+- `GET /v1/health` checks that the HTTP server responds. It can return HTTP `200` before workers load or while the server is at capacity. To check pipeline readiness, submit a representative input and verify the result.
 - `POST /v1/ingest` accepts repeated `texts` form fields or `files` uploads. Send the key in the `Authorization: Bearer <key>` header.
 
 The JSON response contains column names in `columns` and result objects
@@ -994,6 +999,52 @@ in `rows`. The client reconstructs a DataFrame with the
 [pipeline's default result](#return-ingest-results), including a summary
 for eligible vector database uploads. Extracted rows include available
 embeddings and omit raw image payloads.
+
+Check the returned rows for [stage errors](#row-level-error-payloads) even
+when the server returns HTTP `200`. For structured errors, the live HTTP
+response retains `stage` and `type` when available. It omits worker exception
+messages and tracebacks.
+
+#### Configure request limits and batching
+
+The server can combine consecutive requests into a single pipeline call
+for the following inputs.
+
+- **One nonblank text per request.** Use the default extraction mode or `extraction_mode="text"`. Each response uses `inline://00000000` as the source identifier for its text.
+- **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. The server starts a new batch if a filename repeats or the combined file size would exceed `max_request_bytes`.
+
+The server keeps text and PDF batches separate. Each client waits for its
+whole batch to finish, so one large document can delay smaller requests.
+
+For automatic batching, use `.extract()` with optional `.embed()`,
+`error_policy="raise"`, and no source mappings. Keep `text_column="text"`
+and avoid `path` or `metadata` as the embedding output column.
+
+Up to four batches can run concurrently when all required stages have
+workers ready to use. Before adding or replacing workers, the server waits
+for active work to finish. This can delay later requests.
+
+The server processes all other requests one at a time. This includes
+requests with multiple inputs or other file types and pipelines with
+additional stages such as storage writes or webhooks.
+
+Pass the following keyword arguments to `create_app()` to tune the deployment.
+Use positive integers for these settings. Only `batch_wait_ms` also accepts
+`0`. Request batching is independent of [stage batch sizes](#live-run-mode).
+
+| Argument | Default | Behavior |
+| --- | --- | --- |
+| `max_pending_requests` | `32` | Limits concurrent ingest requests, including requests still uploading, queued, or running. |
+| `max_batch_size` | `8` | Limits the number of requests per pipeline call. Set to `1` to process requests one at a time. |
+| `batch_wait_ms` | `5` | Sets the maximum wait in milliseconds after the first eligible request. The wait ends when the batch fills. Set to `0` to skip the wait. |
+| `max_file_bytes` | `64 * 1024 * 1024` | Limits each uploaded file to 64 MiB by default. |
+| `max_request_bytes` | `128 * 1024 * 1024` | Limits the entire request body, including form encoding, to 128 MiB by default. |
+
+When the server reaches `max_pending_requests`, it rejects additional ingest
+requests with HTTP `503` and `Retry-After: 1`. Wait at least 1 second before
+retrying. If a file or request exceeds its size limit, the server returns
+HTTP `413`. Reduce the file size or split the inputs into smaller requests.
+`LiveClient.ingest()` raises `httpx.HTTPStatusError` for both responses.
 
 ::: nemo_retriever.live.create_app
     options:

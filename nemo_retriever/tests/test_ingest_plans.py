@@ -912,7 +912,7 @@ def test_graph_ingestor_autodetects_no_gpu_for_batch_overrides(monkeypatch) -> N
             self.graph = graph
 
         @staticmethod
-        def plan_resources(ray):
+        def _plan_resources(ray):
             return cluster
 
         def ingest(self, data, *, return_results):

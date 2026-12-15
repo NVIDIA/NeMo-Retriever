@@ -48,8 +48,28 @@ def create_ingestor(
     params: IngestorCreateParams | None = None,
     **kwargs: Any,
 ) -> "Ingestor":
-    """
-    Graph-only ingestion factory.
+    """Create an ingestor for a local graph or the job service.
+
+    Parameters
+    ----------
+    run_mode
+        Use ``inprocess`` for local execution, ``batch`` for Ray Data, or
+        ``live`` to keep Ray actors between calls. Use ``service`` to connect
+        to the job API. For an HTTP live deployment use ``LiveClient``.
+    params
+        Initial sources and runtime options.
+    **kwargs
+        Overrides for the supplied creation parameters.
+
+    Returns
+    -------
+    Ingestor
+        A ``GraphIngestor`` or, for ``service``, a ``ServiceIngestor``.
+
+    Raises
+    ------
+    ValueError
+        If the run mode or creation parameters are invalid.
     """
     merged = _merge_params(params, kwargs)
     if isinstance(merged, IngestorCreateParams):

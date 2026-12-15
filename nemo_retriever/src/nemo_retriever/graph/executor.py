@@ -647,7 +647,7 @@ class RayDataExecutor(AbstractExecutor):
         self._resources_preflight_complete = False
 
     @staticmethod
-    def plan_resources(ray: Any) -> ClusterResources:
+    def _plan_resources(ray: Any) -> ClusterResources:
         """Cluster resources that size this executor's stages."""
         return gather_cluster_resources(ray)
 
@@ -963,13 +963,22 @@ class RayDataExecutor(AbstractExecutor):
         Parameters
         ----------
         data
-            Input to ``ray.data.read_binary_files`` (a path or list of glob patterns)
-            **or** an already-constructed ``ray.data.Dataset``.
+            A path or list of glob patterns for ``ray.data.read_binary_files``,
+            a pandas DataFrame of input rows, or an existing ``ray.data.Dataset``.
 
         Returns
         -------
         ray.data.Dataset
             The lazy Ray dataset with all graph stages appended.
+
+        Raises
+        ------
+        TypeError
+            If the input type or keyword arguments are unsupported.
+        ValueError
+            If the graph or resource plan cannot run on the cluster.
+        FileNotFoundError
+            If an explicit file path does not exist.
         """
         if kwargs:
             unsupported = ", ".join(sorted(kwargs))

@@ -347,3 +347,9 @@ def test_concat_ingest_results_follows_document_order() -> None:
     )
     assert combined["path"].tolist() == ["/a.pdf", "/b.pdf"]
     assert list(combined.columns) == ["path", "page_number", "text"]
+
+
+def test_returned_vectors_preserve_coordinates_and_nulls():
+    frame = pd.DataFrame({"embedding": [np.array([0.25, np.nan, -0.125]), [None, 2.5]]})
+    rows = dataframe_to_transport_records(frame, return_embeddings=True)
+    assert [row["embedding"] for row in rows] == [[0.25, None, -0.125], [None, 2.5]]

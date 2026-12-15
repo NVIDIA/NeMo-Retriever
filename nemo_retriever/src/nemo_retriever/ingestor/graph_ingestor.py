@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Tuple, Union
 
 from nemo_retriever.graph import InprocessExecutor, RayDataExecutor
-from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, LiveInputError, sets_gpu_share
+from nemo_retriever.graph.live_executor import LiveInputError, _LiveActorPools, _LiveExecutor, _sets_gpu_share
 from nemo_retriever.graph.executor import (
     arrow_table_to_pandas,
     call_pandas_function_on_arrow,
@@ -489,16 +490,24 @@ class GraphIngestor(ingestor):
         ``"inprocess"`` (single-process pandas, default), ``"batch"`` (Ray
         Data), or ``"live"`` (the batch plan on Ray actors that stay loaded
         between ``ingest()`` calls until :meth:`close`).
+    documents
+        Initial file paths, glob patterns, or directories.
     ray_address
         Ray cluster address. ``None`` starts a local cluster.
+    ray_log_to_driver
+        Forward worker logs to the driver when initializing Ray.
+    debug
+        Log the extraction branches selected for the input sources.
+    allow_no_gpu
+        Allow the batch or live resource planner to run without GPUs.
     batch_size
         Fallback batch size in batch and live modes. Stage settings take
         precedence. For example, set ``node_overrides={"NemotronParseActor":
         {"batch_size": 7}}`` to override the Parse batch size.
     num_cpus
-        Default CPU resources per operator node (batch mode).
+        Default CPU resources per operator node in batch and live modes.
     num_gpus
-        Default GPU resources per operator node (batch mode).
+        Default GPU resources per operator node in batch and live modes.
     node_overrides
         Per-node resource/batching overrides forwarded to
         :class:`~nemo_retriever.graph.RayDataExecutor`.  Keys are node names
@@ -510,6 +519,13 @@ class GraphIngestor(ingestor):
         ``"raise"`` raises when explicitly configured remote NIM stages report
         row-level errors. ``"collect"`` returns partial results with the stage
         error payloads preserved.
+
+    Raises
+    ------
+    ValueError
+        If the run mode or error policy is unsupported.
+    FileNotFoundError
+        If an input directory contains no supported files.
     """
 
     RUN_MODE = "graph"
@@ -548,7 +564,8 @@ class GraphIngestor(ingestor):
         self._show_progress = show_progress
         self._error_policy = error_policy
         self._rd_dataset: Any = None
-        self._live_pools = LiveActorPools() if run_mode == "live" else None
+        self._live_pools = _LiveActorPools() if run_mode == "live" else None
+        self._shared_live_request = False
         self._fetched_urls: list[FetchedUrl] = []
         self._url_failures: list[UrlFetchFailure] = []
         self._url_source_map: dict[str, str] = {}
@@ -626,8 +643,23 @@ class GraphIngestor(ingestor):
         Each string is one logical source document. It receives a deterministic
         ``inline://`` identifier and flows through the normal text splitter,
         embedding, and sink stages without being written to a temporary file.
-        Inline text may be combined with file or buffer inputs; the manifest
-        planner routes each source through its matching extraction branch.
+        In live mode, use one input method per call. Other modes can route
+        inline text and file or buffer inputs through separate branches.
+
+        Parameters
+        ----------
+        texts
+            One document or a sequence of documents.
+
+        Returns
+        -------
+        GraphIngestor
+            This ingestor for fluent chaining.
+
+        Raises
+        ------
+        TypeError
+            If the input is neither a string nor a sequence of strings.
         """
         self._inline_texts = normalize_inline_texts(texts)
         return self
@@ -638,11 +670,23 @@ class GraphIngestor(ingestor):
     ) -> "GraphIngestor":
         """Set in-memory buffers for processing.
 
-        Each buffer is a ``(name, BytesIO)`` pair where *name* carries the
-        original filename (including extension) so downstream operators can
-        detect file type.  Accepts a single tuple or a list of tuples.
+        In batch and live modes, submit buffers and files in separate calls.
 
-        With ``run_mode='batch'`` or ``run_mode='live'``, pass buffers and files in separate ``ingest()`` calls.
+        Parameters
+        ----------
+        buffers
+            A ``(name, BytesIO)`` pair or a list of pairs. Include the
+            filename extension so the pipeline can detect the file type.
+
+        Returns
+        -------
+        GraphIngestor
+            This ingestor for fluent chaining.
+
+        Raises
+        ------
+        TypeError
+            If ``buffers`` is not iterable.
         """
         if isinstance(buffers, tuple) and len(buffers) == 2 and isinstance(buffers[0], str):
             self._buffers = [buffers]
@@ -900,6 +944,11 @@ class GraphIngestor(ingestor):
         deduplication passes. Fetched URL payloads are removed after execution,
         including when graph construction or execution fails.
 
+        Live mode accepts files, inline text, or buffers for one extraction
+        graph per call. It rejects URLs before fetching them. Calls on the
+        same live ingestor run one at a time. Wait for a call to finish
+        before modifying its inputs or stages.
+
         Parameters
         ----------
         params
@@ -920,13 +969,13 @@ class GraphIngestor(ingestor):
             extracted records. Requires a terminal streaming VDB upload,
             ``error_policy='raise'``, and ``return_failures=False``. Submitted
             records are counted before any backend filtering. Omitted values
-            and ``None`` select this summary for eligible batch graphs and
+            and ``None`` select this summary for eligible batch or live graphs and
             full records otherwise. Set ``True`` to retain extracted rows.
 
         Returns
         -------
         pandas.DataFrame
-            Extracted rows, or summary counts for an eligible batch VDB upload.
+            Extracted rows, or summary counts for an eligible batch or live VDB upload.
         tuple[pandas.DataFrame, list[tuple[str, str]]]
             ``(result, failures)`` when ``return_failures=True``. Failures use
             service-style ``(source, error)`` tuples.
@@ -938,6 +987,8 @@ class GraphIngestor(ingestor):
             are invalid or incompatible.
         FileNotFoundError
             If a configured local input cannot be read.
+        TimeoutError
+            If new live workers do not finish startup within 15 minutes.
         GraphIngestionError
             If URL fetching or a collected graph stage fails and
             ``return_failures`` is false.
@@ -961,9 +1012,8 @@ class GraphIngestor(ingestor):
         if self._live_pools is not None:
             if self._urls:
                 raise ValueError("run_mode='live' does not support URLs. Upload files or use run_mode='batch'.")
-            # Serialize planning and result handling too. A concurrent close must
-            # not return while this call is still preparing to start workers.
-            with self._live_pools.lock:
+            # A concurrent close waits for planning and result handling as well as actor calls.
+            with self._live_pools._request(shared=self._shared_live_request):
                 return self._ingest_prepared(return_failures=return_failures, return_results=return_results)
         self._prepare_url_inputs()
         try:
@@ -1135,10 +1185,10 @@ class GraphIngestor(ingestor):
         )
         executor: RayDataExecutor
         if self._live_pools is not None:
-            executor = LiveExecutor(
+            executor = _LiveExecutor(
                 graph,
                 pools=self._live_pools,
-                gpu_share_set=sets_gpu_share(
+                gpu_share_set=_sets_gpu_share(
                     self._node_overrides, effective_extraction.extract_params, self._embed_params
                 ),
                 **executor_kwargs,
@@ -1263,9 +1313,11 @@ class GraphIngestor(ingestor):
             self._live_pools.close()
 
     def _ensure_batch_runtime(self) -> tuple[Any, Any]:
-        ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
-        executor_class = LiveExecutor if self._run_mode == "live" else RayDataExecutor
-        return ray, executor_class.plan_resources(ray)
+        # Ray startup temporarily changes the driver's environment.
+        with self._live_pools.lock if self._live_pools is not None else nullcontext():
+            ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
+        executor_class = _LiveExecutor if self._run_mode == "live" else RayDataExecutor
+        return ray, executor_class._plan_resources(ray)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1304,7 +1356,12 @@ class GraphIngestor(ingestor):
     def _inline_text_dataframe(self) -> Any:
         import pandas as pd
 
-        return pd.DataFrame(self._inline_text_rows(), columns=["text", "path"])
+        frame = pd.DataFrame(self._inline_text_rows(), columns=["text", "path"])
+        if self._shared_live_request and len(frame) > 1:
+            # Each client submitted one document. Keep its source identity for
+            # chunk IDs while path still identifies the row within this call.
+            frame["_source_path"] = inline_text_source_id(0)
+        return frame
 
     def _ray_input(self) -> Any:
         """File paths, or one frame of in-memory rows, for the Ray executors."""
