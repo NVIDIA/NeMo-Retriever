@@ -329,7 +329,6 @@ def load_models(embed_model: str | None) -> Models:
     from nemo_retriever.common.params.models import EmbedParams, ExtractParams
     from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 
-
     ray = ensure_local_ray_runtime()
     live = Live(ray, plan_pdf_stages(ray, ExtractParams(), EmbedParams(model_name=embed_model)))
     return Models(graph=live, dim=live.embedding_dim(ray))
