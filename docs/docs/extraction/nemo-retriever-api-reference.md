@@ -928,15 +928,8 @@ even on HTTP `200`. `GET /v1/health` checks only that the server responds.
 
 With the example pipeline, the server can process single PDFs concurrently
 and batch requests that each contain one nonblank text. Each client receives
-only its own results. Pass these options to `create_app()` to adjust the defaults.
-
-| Option | Default | Behavior |
-| --- | --- | --- |
-| `max_batch_size` | `8` | Limits text requests per batch. Set to `1` to disable batching. |
-| `batch_wait_ms` | `5` | Limits the wait for a text batch to fill, in milliseconds. |
-| `max_pending_requests` | `32` | Counts requests that are uploading, waiting, or running. |
-| `max_file_bytes` | `64 * 1024 * 1024` | Limits each file to 64 MiB by default. |
-| `max_request_bytes` | `128 * 1024 * 1024` | Limits the request body, including form encoding, to 128 MiB by default. |
+only its own results. Use `create_app()` to adjust the limits. By default,
+the server accepts up to 64 MiB per file and 128 MiB per request.
 
 At capacity, the server returns HTTP `503` with `Retry-After: 1`. Wait at
 least 1 second before retrying. For HTTP `413`, reduce the upload size.
@@ -956,6 +949,13 @@ timeout. Check the table before retrying.
 ::: nemo_retriever.live.LiveClient
     options:
       heading_level: 4
+      docstring_style: numpy
+      show_docstring_description: false
+      members: false
+
+::: nemo_retriever.live.LiveClient.ingest
+    options:
+      heading_level: 5
       docstring_style: numpy
       show_docstring_description: false
 

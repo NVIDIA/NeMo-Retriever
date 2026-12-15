@@ -268,9 +268,36 @@ def create_app(
 ) -> FastAPI:
     """Serve an input-free batch pipeline in one ASGI worker.
 
-    Settings are copied at creation. Redeploy to change them. The pending limit
-    includes uploads and work in progress. The batch size and wait apply only
-    to compatible single-text requests. Invalid deployment settings raise ValueError.
+    Parameters
+    ----------
+    pipeline
+        Batch ingestor with no inputs. The app copies its settings once.
+        Create a new app and redeploy to change them.
+    api_key
+        Bearer token required for ingestion.
+    max_pending_requests
+        Capacity across uploads, queued requests, and active calls.
+        Further requests receive HTTP 503.
+    max_batch_size
+        Maximum compatible single-text requests per batch. Set to 1 to disable batching.
+    batch_wait_ms
+        Milliseconds to wait for a text batch to fill.
+    max_file_bytes
+        Maximum bytes per uploaded file.
+    max_request_bytes
+        Maximum bytes for the entire form, including encoding overhead.
+        Exceeding either byte limit returns HTTP 413.
+
+    Returns
+    -------
+    FastAPI
+        App that shares Ray workers until its ASGI lifespan ends.
+
+    Raises
+    ------
+    ValueError
+        If the pipeline has inputs, uses another run mode, or sets a fixed
+        LanceDB stream operation ID. Also raised for a blank key or invalid limits.
     """
     if not isinstance(pipeline, GraphIngestor) or pipeline._run_mode != "batch":
         raise ValueError("Configure the deployment with create_ingestor(run_mode='batch').")
@@ -293,7 +320,17 @@ def create_app(
 
 
 class LiveClient:
-    """Submit inputs to a live deployment without starting Ray on the client."""
+    """Submit documents without starting Ray on the client.
+
+    Parameters
+    ----------
+    base_url
+        Deployment URL, including any mount prefix.
+    api_key
+        Bearer token configured on the server.
+    timeout
+        HTTPX timeout in seconds. Allow for model startup on the first call.
+    """
 
     def __init__(self, base_url: str, *, api_key: str, timeout: float = 900) -> None:
         self._url = f"{base_url.rstrip('/')}/v1/ingest"
@@ -309,8 +346,26 @@ class LiveClient:
     def ingest(self, *, texts: str | Sequence[str] | None = None, files: _Paths | None = None) -> pd.DataFrame:
         """Send either inline texts or local files and return the rows or write summary.
 
-        Raises ValueError for missing or mixed inputs, OSError for unreadable files,
-        and httpx.HTTPError for failed requests.
+        Parameters
+        ----------
+        texts
+            One text document or a sequence of documents.
+        files
+            Local paths with distinct filenames. Only names and contents are sent.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Extracted rows or the configured pipeline's upload summary.
+
+        Raises
+        ------
+        ValueError
+            If both input types or neither are supplied.
+        OSError
+            If a local file cannot be opened.
+        httpx.HTTPError
+            If the request fails or the server returns an error.
         """
         documents = normalize_inline_texts(texts) if texts is not None else []
         paths = [files] if isinstance(files, (str, Path)) else files or []
