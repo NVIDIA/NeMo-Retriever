@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from ray.exceptions import RayActorError
 
 REQ = "_req"
 Method = Literal["run", "passages", "queries"]
@@ -65,6 +66,7 @@ class Stage:
         self._waiting: dict[object, deque[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]]] = {}
         self._ready: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[None]] = []
+        self._lost: set[Any] = set()  # actors Ray stopped restarting, until one answers again
         self.calls = self.rows = 0
 
     async def __call__(self, frame: pd.DataFrame, request: object = None) -> pd.DataFrame:
@@ -77,17 +79,21 @@ class Stage:
         self._ready.set()
         return await future
 
+    def healthy(self) -> bool:
+        return not self._lost and not any(task.done() for task in self._tasks)
+
     def _take(self) -> list[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]]:
         taken, rows = [], 0
-        while self._waiting and rows < self.batch_rows:
-            for request in list(self._waiting):
-                if rows >= self.batch_rows:
-                    break
-                queue = self._waiting.pop(request)
-                taken.append(queue.popleft())
-                rows += len(taken[-1][0])
-                if queue:
-                    self._waiting[request] = queue  # back of the line: the next request goes first
+        while self._waiting:
+            request = next(iter(self._waiting))  # the request whose turn is oldest
+            queue = self._waiting[request]
+            if taken and rows + len(queue[0][0]) > self.batch_rows:
+                break
+            del self._waiting[request]
+            taken.append(queue.popleft())
+            rows += len(taken[-1][0])
+            if queue:
+                self._waiting[request] = queue  # back of the line: the next request goes first
         if not self._waiting:
             self._ready.clear()
         return taken
@@ -98,25 +104,41 @@ class Stage:
             waiting = self._take()
             if not waiting:
                 continue
-            merged = pd.concat([f.assign(**{REQ: i}) for i, (f, _) in enumerate(waiting)], ignore_index=True)
-            try:
-                out = await getattr(actor, self._method).remote(merged)
-            except Exception as error:
-                out = error
-            if isinstance(out, pd.DataFrame) and REQ not in out and not out.empty:
-                out = RuntimeError(f"{self._method} returned rows without the {REQ} column")
-            if isinstance(out, Exception):  # every request in a failed call sees its error
-                for _, future in waiting:
-                    if not future.done():  # a cancelled caller no longer waits for it
-                        future.set_exception(out)
-                continue
-            self.calls, self.rows = self.calls + 1, self.rows + len(merged)
-            # An operator can return a bare empty frame, e.g. a zero-page PDF from the split stage.
-            parts = dict(tuple(out.groupby(REQ, sort=False))) if REQ in out else {}
-            for i, (_, future) in enumerate(waiting):
-                if not future.done():
-                    part = parts.get(i, out.iloc[0:0])
-                    future.set_result(part.drop(columns=REQ, errors="ignore").reset_index(drop=True))
+            out = await self._call(actor, waiting)
+            if isinstance(out, Exception) and len(waiting) > 1:
+                for one in waiting:  # alone, so one bad document fails only its own request
+                    _deliver([one], await self._call(actor, [one]))
+            else:
+                _deliver(waiting, out)
+
+    async def _call(self, actor: Any, waiting: list[tuple[pd.DataFrame, Any]]) -> pd.DataFrame | Exception:
+        merged = pd.concat([f.assign(**{REQ: i}) for i, (f, _) in enumerate(waiting)], ignore_index=True)
+        try:
+            out = await getattr(actor, self._method).remote(merged)
+        except Exception as error:
+            out = error
+        if isinstance(out, RayActorError):  # raised only after Ray's restarts and retries are spent
+            self._lost.add(actor)
+        else:
+            self._lost.discard(actor)
+        if isinstance(out, Exception):
+            return out
+        self.calls, self.rows = self.calls + 1, self.rows + len(merged)
+        if REQ not in out and not out.empty:
+            return RuntimeError(f"{self._method} returned rows without the {REQ} column")
+        return out
+
+
+def _deliver(waiting: list[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]], out: pd.DataFrame | Exception) -> None:
+    # An operator can return a bare empty frame with no REQ column, e.g. a zero-page PDF from the split stage.
+    parts = dict(tuple(out.groupby(REQ, sort=False))) if isinstance(out, pd.DataFrame) and REQ in out else {}
+    for i, (_, future) in enumerate(waiting):
+        if future.done():  # a cancelled caller no longer waits for it
+            continue
+        if isinstance(out, Exception):
+            future.set_exception(out)
+        else:
+            future.set_result(parts.get(i, out.iloc[0:0]).drop(columns=REQ, errors="ignore").reset_index(drop=True))
 
 
 class Live:
@@ -152,11 +174,11 @@ class Live:
         return frame
 
     def healthy(self) -> bool:
-        """False once any stage's serving task has exited; it only should if the loop it ran on closed."""
-        stages = [*self.stages, self.passages, self.queries]
-        return all(not task.done() for stage in stages for task in stage._tasks)
+        """False once Ray stops restarting an actor, or a stage's serving task exits (only if its loop closed)."""
+        return all(stage.healthy() for stage in [*self.stages, self.passages, self.queries])
 
     def stats(self) -> dict[str, tuple[int, int]]:
+        """Calls and rows each stage has run, for tests and diagnostics."""
         return {name: (s.calls, s.rows) for name, s in zip(self.names, self.stages)}
 
 

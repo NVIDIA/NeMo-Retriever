@@ -48,8 +48,8 @@ def test_one_request_is_chunked_through_the_stages_in_order(cluster):
     assert live.stats()["Upper"][0] >= 4
 
 
-def test_a_failed_call_fails_only_the_requests_in_it(cluster):
-    live = Live(cluster, [plan(Upper, 1)])
+def test_a_bad_request_fails_alone_when_batched_with_others(cluster):
+    live = Live(cluster, [plan(Upper, 8)])
 
     async def main():
         frames = [pd.DataFrame({"text": [t]}) for t in ("ok", "boom", "fine")]
@@ -58,6 +58,28 @@ def test_a_failed_call_fails_only_the_requests_in_it(cluster):
     ok, boom, fine = asyncio.run(main())
     assert ok["text"].tolist() == ["OK"] and fine["text"].tolist() == ["FINE"]
     assert "boom" in str(boom)
+
+
+def test_a_call_never_merges_past_the_stage_batch_size(cluster):
+    live = Live(cluster, [plan(Upper, 4)])
+
+    async def main():
+        return await asyncio.gather(*(live.run(pd.DataFrame({"text": list("abc")})) for _ in range(3)))
+
+    assert all(out["text"].tolist() == list("ABC") for out in asyncio.run(main()))
+    assert live.stats()["Upper"] == (3, 9)  # 3 + 3 rows would pass 4
+
+
+def test_health_fails_once_ray_stops_restarting_an_actor(cluster):
+    live = Live(cluster, [plan(Upper, 1)])
+
+    async def main():
+        assert live.healthy()
+        with pytest.raises(Exception):
+            await live.run(pd.DataFrame({"text": ["exit"]}))
+        return live.healthy()
+
+    assert asyncio.run(main()) is False
 
 
 def test_text_uses_the_embed_actors_for_passages_and_queries(cluster):
