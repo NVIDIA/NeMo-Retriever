@@ -110,6 +110,11 @@ def test_rest_isolation_upsert_documents_delete(tmp_path):
         texts = [h["text"] for h in c.post("/v1/stores/s1/search", headers=A, json={"query": "invoice 42"}).json()]
         assert "invoice 42 paid" in texts and "invoice 42 due friday" not in texts
 
+        twice = [{"type": "text", "text": t, "key": "dup"} for t in ("first draft", "second draft")]
+        c.post("/v1/stores/s4/items", headers=A, json={"items": twice})
+        hits = c.post("/v1/stores/s4/search", headers=A, json={"query": "draft"}).json()
+        assert [h["text"] for h in hits] == ["second draft"]
+
         assert c.post("/v1/stores/s1/search", json={"query": "x"}).status_code == 401
         assert (
             c.post("/v1/stores/s1/items", headers=A, json={"items": [{"type": "pdf", "text": "x"}]}).status_code == 422

@@ -128,6 +128,7 @@ class Stores:
 
     async def add(self, owner: str, store: str, rows: list[dict[str, object]]) -> None:
         name = (owner, store)
+        rows = list({row["key"]: row for row in rows}.values())  # merge_insert inserts every repeat of a new key
         async with self._locks.setdefault(name, asyncio.Lock()):
             self._writes[name] = self._writes.get(name, 0) + 1
             compact = self._writes[name] % self.COMPACT_EVERY == 0
