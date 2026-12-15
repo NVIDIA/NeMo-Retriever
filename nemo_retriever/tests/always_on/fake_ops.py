@@ -32,6 +32,8 @@ class Empty(AbstractOperator):
         return data
 
     def process(self, data, **kwargs):
+        if (data["text"] == "untagged").any():
+            return pd.DataFrame({"text": ["error row"]})
         return pd.DataFrame()
 
     def postprocess(self, data, **kwargs):

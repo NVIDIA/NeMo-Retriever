@@ -101,10 +101,14 @@ class Stage:
             merged = pd.concat([f.assign(**{REQ: i}) for i, (f, _) in enumerate(waiting)], ignore_index=True)
             try:
                 out = await getattr(actor, self._method).remote(merged)
-            except Exception as error:  # every request in a failed call sees its error
+            except Exception as error:
+                out = error
+            if isinstance(out, pd.DataFrame) and REQ not in out and not out.empty:
+                out = RuntimeError(f"{self._method} returned rows without the {REQ} column")
+            if isinstance(out, Exception):  # every request in a failed call sees its error
                 for _, future in waiting:
                     if not future.done():  # a cancelled caller no longer waits for it
-                        future.set_exception(error)
+                        future.set_exception(out)
                 continue
             self.calls, self.rows = self.calls + 1, self.rows + len(merged)
             # An operator can return a bare empty frame, e.g. a zero-page PDF from the split stage.
