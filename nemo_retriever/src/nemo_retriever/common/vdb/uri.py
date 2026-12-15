@@ -14,6 +14,19 @@ def normalize_vdb_upload_kwargs(vdb_kwargs: dict[str, Any] | None) -> dict[str, 
 
     Service requests must never rely on a backend's implicit local default.
     ``lancedb_uri`` is accepted as a compatibility alias for ``uri``.
+
+    Args:
+        vdb_kwargs: Backend keyword arguments containing an explicit ``uri``
+            or ``lancedb_uri``. When both are present, their values must match.
+
+    Returns:
+        A copy of the backend arguments with the destination stored as ``uri``
+        and the compatibility alias removed. Other arguments are preserved.
+
+    Raises:
+        ValueError: If the arguments are not an object, no destination is
+            supplied, a destination is not a non-empty string, or the two
+            destination fields conflict. URI scheme policy is checked separately.
     """
     if vdb_kwargs is not None and not isinstance(vdb_kwargs, dict):
         raise ValueError("vdb_upload_params.vdb_kwargs must be an object.")
