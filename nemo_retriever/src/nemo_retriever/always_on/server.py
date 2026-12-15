@@ -2,17 +2,20 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Always-on NeMo Retriever over HTTP: one resident NRL graph for every session, one LanceDB table per store."""
+"""Always-on NeMo Retriever over REST and MCP: one resident NRL graph for every session, one LanceDB table per store."""
 
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
 import json
+import re
 from collections import defaultdict
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, Self, TypeVar
 
@@ -25,15 +28,21 @@ import typer
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_http_request
 from lancedb.db import LanceDBConnection
 from pydantic import BaseModel, Field, StringConstraints, ValidationError, model_validator
+from starlette.types import Receive, Scope, Send
 
 from nemo_retriever.always_on.stages import Live, plan_pdf_stages
 from nemo_retriever.common.params.models import EmbedParams, ExtractParams
 from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 
-Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+NAME = r"^[A-Za-z0-9_-]{1,64}$"
+Name = Annotated[str, StringConstraints(pattern=NAME)]
 Key = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+Body = Annotated[str, StringConstraints(min_length=1, max_length=32_768)]
+Query = Annotated[str, StringConstraints(min_length=1, max_length=8_192)]
 Row = tuple[str, str, np.ndarray]
 M = TypeVar("M", bound=BaseModel)
 COMPACT_EVERY = 100  # each write adds a fragment, and search slows with every fragment until compaction
@@ -42,7 +51,7 @@ COMPACT_EVERY = 100  # each write adds a fragment, and search slows with every f
 class Text(BaseModel):
     type: Literal["text"]
     key: Key
-    text: Annotated[str, StringConstraints(min_length=1, max_length=32_768)]
+    text: Body
 
 
 class Pdf(BaseModel):
@@ -64,13 +73,15 @@ class Add(BaseModel):
 
 
 class Search(BaseModel):
-    query: Annotated[str, StringConstraints(min_length=1, max_length=8_192)]
+    query: Query
     top_k: Annotated[int, Field(ge=1, le=50)] = 10
 
 
 class Hit(BaseModel):
     key: str
     text: str
+    saved_at: str  # ISO 8601, UTC
+    seq: int  # the store's write number; when hits disagree, the higher one is newer
     distance: float
 
 
@@ -89,22 +100,32 @@ class Stores:
     def _table(self, owner: str, store: str) -> lancedb.table.Table:
         if (owner, store) not in self._tables:
             vector = pa.list_(pa.float32(), self.dim)
-            schema = pa.schema([("key", pa.string()), ("text", pa.string()), ("vector", vector)])
+            columns = [("key", pa.string()), ("text", pa.string()), ("saved_at", pa.string()), ("seq", pa.int64())]
+            schema = pa.schema([*columns, ("vector", vector)])
             self._tables[owner, store] = self._db(owner).create_table(store, schema=schema, exist_ok=True)
         return self._tables[owner, store]
 
     def _add(self, owner: str, store: str, rows: list[Row]) -> None:
         keys, texts, vectors = zip(*rows, strict=True)
         flat = pa.array(np.asarray(vectors, dtype=np.float32).reshape(-1))
-        data = pa.table({"key": keys, "text": texts, "vector": pa.FixedSizeListArray.from_arrays(flat, self.dim)})
         table = self._table(owner, store)
+        now = datetime.now(UTC).isoformat(timespec="milliseconds")
+        data = pa.table(
+            {
+                "key": keys,
+                "text": texts,
+                "saved_at": [now] * len(rows),
+                "seq": [table.version] * len(rows),  # grows with every write, under the store's lock
+                "vector": pa.FixedSizeListArray.from_arrays(flat, self.dim),
+            }
+        )
         table.merge_insert("key").when_matched_update_all().when_not_matched_insert_all().execute(data)
         if table.version % COMPACT_EVERY == 0:
             table.optimize(cleanup_older_than=timedelta(minutes=1))  # readers keep a minute-old version
 
     def _search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[Hit]:
-        found = self._table(owner, store).search(vector).limit(top_k).select(["key", "text", "_distance"]).to_list()
-        return [Hit(key=row["key"], text=row["text"], distance=row["_distance"]) for row in found]
+        found = self._table(owner, store).search(vector).limit(top_k).to_list()
+        return [Hit.model_validate({**row, "distance": row["_distance"]}) for row in found]
 
     async def add(self, owner: str, store: str, rows: list[Row]) -> None:
         async with self._locks[owner, store]:
@@ -136,9 +157,52 @@ def _decode(pdf: Pdf) -> bytes:
     return data
 
 
-def _pages(pdf: Pdf, frame: pd.DataFrame) -> list[Row]:
+async def _extract(graph: Live, pdf: Pdf) -> list[Row]:
+    data = await asyncio.to_thread(_decode, pdf)
+    frame = await graph.run(pd.DataFrame({"bytes": [data], "path": [pdf.filename]}))
     pages = zip(frame["text"], frame["embedding"], strict=True)
     return [(f"{pdf.filename}#{i}", str(text), vector) for i, (text, vector) in enumerate(pages) if np.ndim(vector)]
+
+
+def _mcp(graph: Live, stores: Stores) -> FastMCP:
+    """``save`` and ``search`` keep ``retriever memory serve``'s contract, so an agent can switch by URL alone."""
+    mcp = FastMCP("nemo-retriever-always-on")
+
+    def where() -> tuple[str, str]:
+        request = get_http_request()
+        return request.state.owner, request.path_params["store"]
+
+    @mcp.tool
+    async def save(text: Body, key: Key | None = None) -> dict[str, str]:
+        """Save one self-contained fact to memory.
+
+        Pass a short stable key, such as INC-4821.assignee, for a fact that can change:
+        saving again with the same key replaces the old version.
+        Without a key, saving the same text again keeps a single copy of the fact.
+        """
+        key = key or hashlib.sha256(text.encode()).hexdigest()[:16]
+        (vector,) = await graph.embed([text], "passages")
+        await stores.add(*where(), [(key, text, vector)])
+        return {"key": key}
+
+    @mcp.tool
+    async def add_pdf(filename: Key, data_b64: str) -> list[str]:
+        """Extract a base64 PDF and save each page as filename#0, filename#1, ...; returns the page keys."""
+        rows = await _extract(graph, Pdf(type="pdf", filename=filename, data_b64=data_b64))
+        if rows:
+            await stores.add(*where(), rows)
+        return [key for key, _, _ in rows]
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def search(query: Query, top_k: Annotated[int, Field(ge=1)] = 10) -> list[Hit]:
+        """Search the saved facts for ones relevant to the query, best first. Lower distance is closer.
+
+        top_k is at most 20. When hits disagree, the one with the later saved_at, then the higher seq, is newer.
+        """
+        (vector,) = await graph.embed([query], "queries")
+        return await stores.search(*where(), vector, min(top_k, 20))
+
+    return mcp
 
 
 def create_app(
@@ -148,23 +212,29 @@ def create_app(
     max_request_bytes: int = 256 << 20,  # a 190 MB PDF after base64
     max_inflight_bytes: int = 4 << 30,
     max_requests: int = 256,
+    open_owner: str | None = None,  # requests without an Authorization header act as this owner
 ) -> FastAPI:
     if max_request_bytes > max_inflight_bytes:
         msg = "max_request_bytes must not exceed max_inflight_bytes, or every large request would get 503."
         raise ValueError(msg)
-    app = FastAPI(title="NeMo Retriever, always-on (experimental)")
     stores = Stores(root, graph.dim)
+    mcp = _mcp(graph, stores).http_app(path="/mcp", stateless_http=True, json_response=True)
+    app = FastAPI(title="NeMo Retriever, always-on (experimental)", lifespan=mcp.lifespan)
     held = active = 0  # body bytes and requests in flight
 
     def owner(request: Request) -> str:
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        header = request.headers.get("authorization")
+        if header is None and open_owner:
+            return open_owner
+        scheme, _, token = (header or "").partition(" ")
         owners = [name for known, name in tokens.items() if hmac.compare_digest(token, known)]
         if scheme.lower() != "bearer" or not owners:
             raise HTTPException(401, "Missing or unknown bearer token.")
         return owners[0]
 
-    async def body(request: Request, _: Annotated[str, Depends(owner)]) -> AsyncIterator[bytes]:
-        """Read only after the token checks out and the body fits; it counts against the budget until the reply."""
+    @asynccontextmanager
+    async def admitted(request: Request) -> AsyncIterator[None]:
+        """Admit a body only if it fits; it counts against the budget until the reply."""
         nonlocal held, active
         size = int(request.headers.get("content-length", -1))  # the HTTP parser rejects a malformed one
         if size < 0:
@@ -175,22 +245,31 @@ def create_app(
             raise HTTPException(503, "Server is at capacity; retry later.", {"Retry-After": "1"})
         held, active = held + size, active + 1
         try:
-            yield await request.body()
+            yield
         finally:
             held, active = held - size, active - 1
+
+    async def body(request: Request, _: Annotated[str, Depends(owner)]) -> AsyncIterator[bytes]:
+        async with admitted(request):
+            yield await request.body()
+
+    async def gated_mcp(scope: Scope, receive: Receive, send: Send) -> None:
+        """The REST checks, in the same order, before the MCP app reads anything."""
+        request = Request(scope, receive)
+        request.state.owner = owner(request)
+        if not re.fullmatch(NAME, request.path_params["store"]):
+            raise HTTPException(422, f"Store names match {NAME}.")
+        async with admitted(request):
+            await mcp(scope, receive, send)
 
     @app.post("/v1/stores/{store}/items")
     async def add(store: Name, who: Annotated[str, Depends(owner)], raw: Annotated[bytes, Depends(body)]) -> list[str]:
         items = _parse(Add, raw).items
         texts = [item for item in items if isinstance(item, Text)]
-        pdfs = [item for item in items if isinstance(item, Pdf)]
-        data = await asyncio.gather(*(asyncio.to_thread(_decode, pdf) for pdf in pdfs))
-        frames = [pd.DataFrame({"bytes": [one], "path": [pdf.filename]}) for pdf, one in zip(pdfs, data, strict=True)]
-        vectors, extracted = await asyncio.gather(
-            graph.embed([text.text for text in texts], "passages"), asyncio.gather(*map(graph.run, frames))
-        )
+        pdfs = [_extract(graph, item) for item in items if isinstance(item, Pdf)]
+        vectors, *pages = await asyncio.gather(graph.embed([text.text for text in texts], "passages"), *pdfs)
         rows = [(text.key, text.text, vector) for text, vector in zip(texts, vectors, strict=True)]
-        rows += [row for pdf, frame in zip(pdfs, extracted, strict=True) for row in _pages(pdf, frame)]
+        rows += [row for rows_of_one in pages for row in rows_of_one]
         if rows:
             await stores.add(who, store, rows)
         return [key for key, _, _ in rows]
@@ -211,6 +290,7 @@ def create_app(
     async def health() -> Response:
         return Response(status_code=200 if graph.healthy() else 503)
 
+    app.mount("/v1/stores/{store}", gated_mcp)  # after the routes, so /items and /search match first
     return app
 
 
@@ -223,15 +303,18 @@ def main(
     max_requests: int = 256,
     max_request_bytes: int = 256 << 20,
     max_inflight_bytes: int = 4 << 30,
+    open_owner: str | None = None,
 ) -> None:
     """Serve stores under ROOT to the bearer tokens in TOKENS, a JSON file of {"<token>": "<owner>"}.
 
     Past --max-requests in flight, new requests get 503; /health always answers.
-    --embed-model is a Hugging Face id; NRL's default if omitted.
+    --embed-model is a Hugging Face id; NRL's default if omitted. With --open-owner, requests without an
+    Authorization header act as that owner: only for a server that just one private network can reach.
     """
     ensure_local_ray_runtime()
     graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model)))
-    app = create_app(graph, root, json.loads(tokens.read_text()), max_request_bytes, max_inflight_bytes, max_requests)
+    owners = json.loads(tokens.read_text())
+    app = create_app(graph, root, owners, max_request_bytes, max_inflight_bytes, max_requests, open_owner)
     # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
     uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
 
