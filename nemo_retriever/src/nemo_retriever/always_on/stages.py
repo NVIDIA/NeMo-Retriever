@@ -1,0 +1,180 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Always-on NRL: every graph stage is a pool of Ray actors, loaded once and shared by all requests.
+
+Rows waiting at a stage, from any request, go out together in the next call (continuous batching).
+A request's rows move in batch-sized chunks, so one document's pages occupy every stage at once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import pandas as pd
+
+REQ = "_req"
+Method = Literal["run", "passages", "queries"]
+# Calls each actor holds beyond those it is running, so it never waits for the driver.
+_QUEUED_PER_ACTOR = 1
+
+
+@dataclass(frozen=True)
+class StagePlan:
+    name: str
+    operator_class: type
+    operator_kwargs: dict[str, Any]
+    actors: int
+    num_cpus: float
+    num_gpus: float
+    batch_rows: int
+
+
+class _Actor:
+    def __init__(self, cls: type, kwargs: dict[str, Any]) -> None:
+        self._operator = cls(**kwargs)
+
+    def run(self, frame: pd.DataFrame) -> pd.DataFrame:
+        out = self._operator(frame)
+        return out if isinstance(out, pd.DataFrame) else pd.DataFrame(out)  # extraction returns error records
+
+    def passages(self, frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.assign(vector=list(self._operator._model.embed(frame["text"].tolist())))
+
+    def queries(self, frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.assign(vector=list(self._operator._model.embed_queries(frame["text"].tolist())))
+
+
+class Stage:
+    """One method on a pool of actors. Each free slot takes every row waiting, up to ``batch_rows``."""
+
+    def __init__(self, actors: list[Any], threads: int, method: Method, batch_rows: int) -> None:
+        self._actors, self._method, self.batch_rows = actors, method, batch_rows
+        self._slots = len(actors) * (threads + _QUEUED_PER_ACTOR)
+        self._queue: asyncio.Queue[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]] = asyncio.Queue()
+        self._tasks: list[asyncio.Task[None]] = []
+        self.calls = self.rows = 0
+
+    async def __call__(self, frame: pd.DataFrame) -> pd.DataFrame:
+        if not self._tasks:
+            actors = self._actors
+            self._tasks = [asyncio.create_task(self._serve(actors[i % len(actors)])) for i in range(self._slots)]
+        future: asyncio.Future[pd.DataFrame] = asyncio.get_running_loop().create_future()
+        self._queue.put_nowait((frame, future))
+        return await future
+
+    async def _serve(self, actor: Any) -> None:
+        while True:
+            waiting = [await self._queue.get()]
+            rows = len(waiting[0][0])
+            while rows < self.batch_rows and not self._queue.empty():
+                waiting.append(self._queue.get_nowait())
+                rows += len(waiting[-1][0])
+            merged = pd.concat([f.assign(**{REQ: i}) for i, (f, _) in enumerate(waiting)], ignore_index=True)
+            try:
+                out = await getattr(actor, self._method).remote(merged)
+            except Exception as error:  # every request in a failed call sees its error
+                for _, future in waiting:
+                    future.set_exception(error)
+                continue
+            self.calls, self.rows = self.calls + 1, self.rows + len(merged)
+            parts = dict(tuple(out.groupby(REQ, sort=False)))
+            for i, (_, future) in enumerate(waiting):
+                future.set_result(parts.get(i, out.iloc[0:0]).drop(columns=REQ).reset_index(drop=True))
+
+
+class Live:
+    """A linear NRL graph on resident actors. ``run`` may be awaited by any number of requests at once."""
+
+    def __init__(self, ray: Any, plans: list[StagePlan]) -> None:
+        self.names = [plan.name for plan in plans]
+        self._actors = [_start(ray, plan) for plan in plans]
+        self.stages = [
+            Stage(actors, _threads(plan), "run", plan.batch_rows) for plan, actors in zip(plans, self._actors)
+        ]
+        embed, threads, rows = self._actors[-1], _threads(plans[-1]), plans[-1].batch_rows
+        self.passages = Stage(embed, threads, "passages", rows)
+        self.queries = Stage(embed, threads, "queries", rows)
+        ray.get([actor.__ray_ready__.remote() for actors in self._actors for actor in actors])  # models load now
+
+    def embedding_dim(self, ray: Any) -> int:
+        """Embed once outside any event loop: warms the engine and gives the table schema its width."""
+        frame = ray.get(self._actors[-1][0].passages.remote(pd.DataFrame({"text": ["warmup"]})))
+        return len(frame["vector"][0])
+
+    async def run(self, frame: pd.DataFrame, start: int = 0) -> pd.DataFrame:
+        for i in range(start, len(self.stages)):
+            if frame.empty:
+                break
+            n = self.stages[i].batch_rows
+            if len(frame) > n:
+                chunks = [frame.iloc[j : j + n] for j in range(0, len(frame), n)]
+                return pd.concat(await asyncio.gather(*(self.run(c, i) for c in chunks)), ignore_index=True)
+            frame = await self.stages[i](frame)
+        return frame
+
+    def stats(self) -> dict[str, tuple[int, int]]:
+        return {name: (s.calls, s.rows) for name, s in zip(self.names, self.stages)}
+
+
+def _threads(plan: StagePlan) -> int:
+    return int(getattr(plan.operator_class, "UDF_THREADS", 1))
+
+
+def _start(ray: Any, plan: StagePlan) -> list[Any]:
+    remote = ray.remote(_Actor).options(
+        num_cpus=plan.num_cpus,
+        num_gpus=plan.num_gpus,
+        max_concurrency=_threads(plan),
+        max_restarts=3,
+        max_task_retries=3,
+    )
+    return [remote.remote(plan.operator_class, plan.operator_kwargs) for _ in range(plan.actors)]
+
+
+def plan_pdf_stages(ray: Any, extract_params: Any, embed_params: Any) -> list[StagePlan]:
+    """The default PDF graph, sized by the planner batch mode uses on this cluster."""
+    from nemo_retriever.common.ray_resource_hueristics import gather_cluster_resources
+    from nemo_retriever.graph import RayDataExecutor
+    from nemo_retriever.graph.executor import _concurrency_target
+    from nemo_retriever.graph.ingestor_runtime import (
+        batch_tuning_to_node_overrides,
+        build_graph,
+        default_concurrency_node_names,
+    )
+    from nemo_retriever.graph.operator_resolution import resolve_graph
+    from nemo_retriever.ingestor.plans import resolve_effective_extract_params
+
+    extract_params = resolve_effective_extract_params(
+        extract_params, caption_params=None, dedup_params=None, store_params=None
+    )
+    cluster = gather_cluster_resources(ray)
+    graph = build_graph(extraction_mode="pdf", extract_params=extract_params, embed_params=embed_params)
+    executor = RayDataExecutor(
+        graph,
+        node_overrides=batch_tuning_to_node_overrides(
+            extract_params, embed_params, cluster_resources=cluster, extraction_mode="pdf"
+        ),
+        auto_concurrency_nodes=default_concurrency_node_names(extract_params, embed_params, None, None),
+    )
+    nodes = RayDataExecutor._linearize(resolve_graph(graph, cluster))
+    cpus, gpus = cluster.total_cpu_count(), cluster.total_gpu_count()
+    executor._preflight_resources(nodes, cpus, gpus)
+    plans = []
+    for node in nodes:
+        o = executor._node_overrides.get(node.name, {})
+        plans.append(
+            StagePlan(
+                name=node.name,
+                operator_class=node.operator_class,
+                operator_kwargs=node.operator_kwargs,
+                actors=_concurrency_target(o.get("concurrency", 1)),
+                num_cpus=float(o.get("num_cpus", 1)),
+                num_gpus=executor._scheduled_num_gpus(node, o, gpus),
+                batch_rows=int(o.get("batch_size", 1)),
+            )
+        )
+    return plans

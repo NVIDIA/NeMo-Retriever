@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import base64
+import hashlib
+import socket
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pandas as pd
+import uvicorn
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+
+from nemo_retriever.always_on.server import Models, Settings, create_app
+
+DIM = 64
+
+
+def _vec(text: str) -> list[float]:
+    v = np.zeros(DIM, dtype=np.float32)
+    for word in text.lower().split():
+        v[int(hashlib.md5(word.encode()).hexdigest(), 16) % DIM] += 1.0
+    return (v / (np.linalg.norm(v) or 1.0)).tolist()
+
+
+class FakeGraph:
+    async def passages(self, frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.assign(vector=[_vec(t) for t in frame["text"]])
+
+    queries = passages
+
+    async def run(self, frame: pd.DataFrame) -> pd.DataFrame:
+        text = frame["bytes"][0].decode()
+        return pd.DataFrame({"text": text.split("|"), "embedding": [_vec(t) for t in text.split("|")]})
+
+
+def _serve(tmp_path: Path, max_inflight: int = 256) -> str:
+    settings = Settings(root=tmp_path, tokens={"tokA": "alice", "tokB": "bob"}, max_inflight=max_inflight)
+    app = create_app(settings, Models(graph=FakeGraph(), dim=DIM))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.01)
+    return f"http://127.0.0.1:{port}"
+
+
+A, B = {"authorization": "Bearer tokA"}, {"authorization": "Bearer tokB"}
+
+
+def test_rest_isolation_upsert_documents_delete(tmp_path):
+    url = _serve(tmp_path)
+    with httpx.Client(base_url=url) as c:
+        add = c.post(
+            "/v1/stores/s1/items",
+            headers=A,
+            json={
+                "items": [
+                    {"type": "text", "text": "the cat sat on the mat"},
+                    {"type": "text", "text": "invoice 42 due friday", "key": "inv42"},
+                    {
+                        "type": "document",
+                        "filename": "a.pdf",
+                        "data_b64": base64.b64encode(b"page one|page two").decode(),
+                    },
+                ]
+            },
+        )
+        assert add.status_code == 200 and add.json()["keys"][1:] == ["inv42", "a.pdf#0", "a.pdf#1"]
+        c.post("/v1/stores/s2/items", headers=A, json={"items": [{"type": "text", "text": "dogs bark at night"}]})
+        c.post("/v1/stores/s1/items", headers=B, json={"items": [{"type": "text", "text": "bob secret cat"}]})
+
+        hits = c.post("/v1/stores/s1/search", headers=A, json={"query": "cat mat"}).json()
+        assert hits[0]["text"] == "the cat sat on the mat" and all("bob" not in h["text"] for h in hits)
+        stores = {
+            h["store"] for h in c.post("/v1/stores/s1/search", headers=A, json={"query": "dogs", "also": ["s2"]}).json()
+        }
+        assert stores == {"s1", "s2"}
+
+        c.post(
+            "/v1/stores/s1/items",
+            headers=A,
+            json={"items": [{"type": "text", "text": "invoice 42 paid", "key": "inv42"}]},
+        )
+        texts = [h["text"] for h in c.post("/v1/stores/s1/search", headers=A, json={"query": "invoice 42"}).json()]
+        assert "invoice 42 paid" in texts and "invoice 42 due friday" not in texts
+
+        assert c.post("/v1/stores/s1/search", json={"query": "x"}).status_code == 401
+        assert (
+            c.post("/v1/stores/s1/items", headers=A, json={"items": [{"type": "pdf", "text": "x"}]}).status_code == 422
+        )
+        assert c.post("/v1/stores/bad%2Fname/search", headers=A, json={"query": "x"}).status_code in (404, 422)
+
+        assert c.delete("/v1/stores/s1", headers=A).status_code == 204
+        assert c.post("/v1/stores/s1/search", headers=A, json={"query": "cat"}).json() == []
+        assert [h["text"] for h in c.post("/v1/stores/s1/search", headers=B, json={"query": "cat"}).json()] == [
+            "bob secret cat"
+        ]
+
+
+def test_overload_is_429_not_queueing(tmp_path):
+    url = _serve(tmp_path, max_inflight=4)
+
+    async def burst():
+        async with httpx.AsyncClient(base_url=url) as c:
+            return await asyncio.gather(
+                *(c.post("/v1/stores/s1/search", headers=A, json={"query": "x"}) for _ in range(50))
+            )
+
+    codes = [r.status_code for r in asyncio.run(burst())]
+    assert set(codes) == {200, 429} and codes.count(200) >= 4
+
+
+def test_mcp_save_search_isolation(tmp_path):
+    url = _serve(tmp_path)
+
+    def client(token, store):
+        headers = {"Authorization": f"Bearer {token}", "X-Store": store}
+        return Client(StreamableHttpTransport(f"{url}/mcp", headers=headers))
+
+    async def main():
+        async with client("tokA", "chat1") as c:
+            assert sorted(t.name for t in await c.list_tools()) == ["save", "search"]
+            await c.call_tool("save", {"text": "INC-4821 assignee is Dana", "key": "INC-4821.assignee"})
+            await c.call_tool("save", {"text": "INC-4821 assignee is Lee", "key": "INC-4821.assignee"})
+            hits = (await c.call_tool("search", {"query": "INC-4821 assignee"})).structured_content["result"]
+            assert [h["text"] for h in hits] == ["INC-4821 assignee is Lee"]
+        async with client("tokA", "chat2") as c:
+            assert (await c.call_tool("search", {"query": "INC-4821"})).structured_content["result"] == []
+        async with client("nope", "chat1") as c:
+            assert (await c.call_tool("search", {"query": "x"}, raise_on_error=False)).is_error
+
+    asyncio.run(main())

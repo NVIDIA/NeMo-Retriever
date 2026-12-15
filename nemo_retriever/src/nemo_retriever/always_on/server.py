@@ -1,0 +1,299 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Always-on NeMo Retriever: one resident NRL graph on Ray actors shared by all sessions, one table per store."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Annotated, Literal, Protocol, TypeVar
+
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_headers
+import lancedb
+import pandas as pd
+import pyarrow as pa
+from fastapi import Depends, FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError
+
+StoreId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+R = TypeVar("R")
+
+
+class TextItem(BaseModel):
+    type: Literal["text"]
+    text: Annotated[str, StringConstraints(min_length=1, max_length=32_768)]
+    key: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+
+
+class DocumentItem(BaseModel):
+    type: Literal["document"]
+    filename: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    data_b64: str
+
+
+Item = Annotated[TextItem | DocumentItem, Field(discriminator="type")]
+
+
+class AddRequest(BaseModel):
+    items: Annotated[list[Item], Field(min_length=1, max_length=64)]
+
+
+class AddResponse(BaseModel):
+    keys: list[str]
+
+
+class SearchRequest(BaseModel):
+    query: Annotated[str, StringConstraints(min_length=1, max_length=8_192)]
+    top_k: Annotated[int, Field(ge=1, le=50)] = 10
+    # Other stores of the same owner to search together with the one in the path.
+    also: Annotated[list[StoreId], Field(max_length=16)] = []
+
+
+class Hit(BaseModel):
+    store: str
+    key: str
+    text: str
+    source: str
+    distance: float
+
+
+class Graph(Protocol):
+    """The resident graph: documents run every stage; text uses only the embed stage's actors."""
+
+    passages: Callable[[pd.DataFrame], Awaitable[pd.DataFrame]]
+    queries: Callable[[pd.DataFrame], Awaitable[pd.DataFrame]]
+
+    async def run(self, frame: pd.DataFrame) -> pd.DataFrame: ...
+
+
+@dataclass(frozen=True)
+class Models:
+    graph: Graph
+    dim: int
+
+
+@dataclass(frozen=True)
+class Settings:
+    root: Path
+    tokens: dict[str, str]  # bearer token -> owner
+    max_inflight: int = 256
+
+
+def _schema(dim: int) -> pa.Schema:
+    return pa.schema(
+        [
+            ("key", pa.string()),
+            ("text", pa.string()),
+            ("source", pa.string()),
+            ("saved_at", pa.float64()),
+            ("vector", pa.list_(pa.float32(), dim)),
+        ]
+    )
+
+
+class Stores:
+    """One LanceDB directory per owner, one table per store; writes to a store run one at a time."""
+
+    # Each small merge adds a fragment; search slows linearly until the table is compacted.
+    COMPACT_EVERY = 100
+    # Compaction frees disk only once old versions are pruned; keep a minute for searches still reading them.
+    KEEP_VERSIONS_FOR = timedelta(minutes=1)
+
+    def __init__(self, root: Path, dim: int) -> None:
+        self._root, self._schema = root, _schema(dim)
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._writes: dict[tuple[str, str], int] = {}
+
+    def _db(self, owner: str) -> lancedb.DBConnection:
+        return lancedb.connect(self._root / owner)
+
+    async def add(self, owner: str, store: str, rows: list[dict[str, object]]) -> None:
+        name = (owner, store)
+        async with self._locks.setdefault(name, asyncio.Lock()):
+            self._writes[name] = self._writes.get(name, 0) + 1
+            compact = self._writes[name] % self.COMPACT_EVERY == 0
+            await asyncio.to_thread(self._add, owner, store, rows, compact)
+
+    def _add(self, owner: str, store: str, rows: list[dict[str, object]], compact: bool) -> None:
+        table = self._db(owner).create_table(store, schema=self._schema, exist_ok=True)
+        table.merge_insert("key").when_matched_update_all().when_not_matched_insert_all().execute(
+            pa.Table.from_pylist(rows, self._schema)
+        )
+        if compact:
+            table.optimize(cleanup_older_than=self.KEEP_VERSIONS_FOR)
+
+    async def search(self, owner: str, stores: list[str], vector: list[float], top_k: int) -> list[Hit]:
+        return await asyncio.to_thread(self._search, owner, stores, vector, top_k)
+
+    def _search(self, owner: str, stores: list[str], vector: list[float], top_k: int) -> list[Hit]:
+        db = self._db(owner)
+        existing = set(db.list_tables().tables)
+        hits = [
+            Hit(store=store, distance=row["_distance"], **{k: row[k] for k in ("key", "text", "source")})
+            for store in stores
+            if store in existing
+            for row in db.open_table(store).search(vector).limit(top_k).to_list()
+        ]
+        return sorted(hits, key=lambda hit: hit.distance)[:top_k]
+
+    async def delete(self, owner: str, store: str) -> None:
+        self._writes.pop((owner, store), None)
+        async with self._locks.pop((owner, store), asyncio.Lock()):
+            await asyncio.to_thread(self._db(owner).drop_table, store, ignore_missing=True)
+
+
+def _key(item: TextItem) -> str:
+    return item.key or hashlib.sha256(item.text.encode()).hexdigest()[:16]
+
+
+def create_app(settings: Settings, models: Models) -> FastAPI:
+    slots = asyncio.Semaphore(settings.max_inflight)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with mcp_app.lifespan(mcp_app):
+            yield
+
+    mcp = FastMCP("nemo-retriever")
+    mcp_app = mcp.http_app(path="/mcp")
+    app = FastAPI(title="NeMo Retriever", lifespan=lifespan)
+    stores = Stores(settings.root, models.dim)
+
+    def owner_of(authorization: str) -> str:
+        scheme, _, token = authorization.partition(" ")
+        for known, name in settings.tokens.items():
+            if scheme.lower() == "bearer" and hmac.compare_digest(token, known):
+                return name
+        raise HTTPException(401, "Missing or unknown bearer token.")
+
+    def owner(request: Request) -> str:
+        return owner_of(request.headers.get("authorization", ""))
+
+    async def admitted(call: Awaitable[R]) -> R:
+        # Reject instead of queueing so a full GPU shows up as 429 at once, not as rising latency.
+        if slots.locked():
+            call.close()
+            raise HTTPException(429, "Server is at capacity; retry later.", {"Retry-After": "1"})
+        async with slots:
+            return await call
+
+    async def embed(texts: list[str], *, query: bool) -> list[list[float]]:
+        out = await (models.graph.queries if query else models.graph.passages)(pd.DataFrame({"text": texts}))
+        return [[float(x) for x in vector] for vector in out["vector"]]
+
+    async def extract(item: DocumentItem) -> pd.DataFrame:
+        frame = pd.DataFrame([{"bytes": base64.b64decode(item.data_b64), "path": item.filename}])
+        return await models.graph.run(frame)
+
+    async def add(who: str, store: str, body: AddRequest) -> AddResponse:
+        texts = [item for item in body.items if isinstance(item, TextItem)]
+        vectors = await embed([item.text for item in texts], query=False) if texts else []
+        now = time.time()
+        rows: list[dict[str, object]] = [
+            {"key": _key(item), "text": item.text, "source": "text", "saved_at": now, "vector": vector}
+            for item, vector in zip(texts, vectors)
+        ]
+        documents = [item for item in body.items if isinstance(item, DocumentItem)]
+        for item, frame in zip(documents, await asyncio.gather(*(extract(item) for item in documents))):
+            rows += [
+                {"key": f"{item.filename}#{i}", "text": str(text), "source": item.filename, "saved_at": now}
+                | {"vector": list(vector)}
+                for i, (text, vector) in enumerate(zip(frame["text"], frame["embedding"]))
+                if hasattr(vector, "__len__")  # rows the embedder skipped, e.g. empty text, carry no vector
+            ]
+        await stores.add(who, store, rows)
+        return AddResponse(keys=[str(row["key"]) for row in rows])
+
+    async def search(who: str, store: str, body: SearchRequest) -> list[Hit]:
+        (vector,) = await embed([body.query], query=True)
+        return await stores.search(who, [store, *body.also], vector, body.top_k)
+
+    @app.post("/v1/stores/{store}/items")
+    async def add_route(store: StoreId, body: AddRequest, who: str = Depends(owner)) -> AddResponse:
+        return await admitted(add(who, store, body))
+
+    @app.post("/v1/stores/{store}/search")
+    async def search_route(store: StoreId, body: SearchRequest, who: str = Depends(owner)) -> list[Hit]:
+        return await admitted(search(who, store, body))
+
+    @app.delete("/v1/stores/{store}", status_code=204)
+    async def delete_route(store: StoreId, who: str = Depends(owner)) -> None:
+        await stores.delete(who, store)
+
+    async def tool(call: Callable[[str, str], Awaitable[R]]) -> R:
+        # MCP clients name their store with the X-Store header so the tool signatures match `retriever memory serve`.
+        headers = get_http_headers(include={"authorization"})
+        try:
+            store = TypeAdapter(StoreId).validate_python(headers.get("x-store", ""))
+            return await admitted(call(owner_of(headers.get("authorization", "")), store))
+        except ValidationError:
+            raise ToolError("Set the X-Store header to a store id of 1-64 letters, digits, '_' or '-'.") from None
+        except HTTPException as error:
+            raise ToolError(str(error.detail)) from None
+
+    @mcp.tool
+    async def save(text: str, key: str | None = None) -> dict[str, str]:
+        """Save one self-contained fact. Saving again with the same key replaces it."""
+        body = AddRequest(items=[TextItem(type="text", text=text, key=key)])
+        response = await tool(lambda who, store: add(who, store, body))
+        return {"key": response.keys[0]}
+
+    @mcp.tool(name="search", annotations={"readOnlyHint": True})
+    async def search_tool(query: str, top_k: int = 10) -> list[Hit]:
+        """Search saved facts for ones relevant to the query, best first. Lower distance is closer."""
+        body = SearchRequest(query=query, top_k=max(1, min(top_k, 50)))
+        return await tool(lambda who, store: search(who, store, body))
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.mount("/", mcp_app)
+    return app
+
+
+def load_models(embed_model: str | None) -> Models:
+    """Start one actor pool per stage of the default PDF graph, sized as batch mode sizes it."""
+    from nemo_retriever.common.params.models import EmbedParams, ExtractParams
+    from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
+
+    from nemo_retriever.always_on.stages import Live, plan_pdf_stages
+
+    ray = ensure_local_ray_runtime()
+    live = Live(ray, plan_pdf_stages(ray, ExtractParams(), EmbedParams(model_name=embed_model)))
+    return Models(graph=live, dim=live.embedding_dim(ray))
+
+
+def main() -> None:
+    import argparse
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--embed-model", help="HF id of the local embedding model; NRL's default if omitted.")
+    parser.add_argument("--tokens", type=Path, required=True, help='JSON file {"<token>": "<owner>"}.')
+    parser.add_argument("--max-inflight", type=int, default=256)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    settings = Settings(root=args.root, tokens=json.loads(args.tokens.read_text()), max_inflight=args.max_inflight)
+    models = load_models(args.embed_model)
+    uvicorn.run(create_app(settings, models), host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

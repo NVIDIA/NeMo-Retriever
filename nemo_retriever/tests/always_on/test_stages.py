@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import ray
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from fake_ops import Split, Upper  # noqa: E402
+from nemo_retriever.always_on.stages import Live, StagePlan  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    os.environ["PYTHONPATH"] = f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"
+    ray.init(num_cpus=4, include_dashboard=False)
+    yield ray
+    ray.shutdown()
+
+
+def plan(cls, batch_rows, actors=1):
+    return StagePlan(cls.__name__, cls, {}, actors, 0.5, 0, batch_rows)
+
+
+def test_concurrent_requests_share_calls_and_get_their_own_rows(cluster):
+    live = Live(cluster, [plan(Split, 64), plan(Upper, 64)])
+
+    async def main():
+        return await asyncio.gather(*(live.run(pd.DataFrame({"text": [f"a{i} b{i}"]})) for i in range(32)))
+
+    outs = asyncio.run(main())
+    assert [o["text"].tolist() for o in outs] == [[f"A{i}", f"B{i}"] for i in range(32)]
+    calls, rows = live.stats()["Upper"]
+    assert rows == 64 and calls < 32
+
+
+def test_one_request_is_chunked_through_the_stages_in_order(cluster):
+    live = Live(cluster, [plan(Split, 1), plan(Upper, 2)])
+    out = asyncio.run(live.run(pd.DataFrame({"text": ["a b c d e f g h"]})))
+    assert out["text"].tolist() == list("ABCDEFGH")
+    assert live.stats()["Upper"][0] >= 4
+
+
+def test_a_failed_call_fails_only_the_requests_in_it(cluster):
+    live = Live(cluster, [plan(Upper, 1)])
+
+    async def main():
+        frames = [pd.DataFrame({"text": [t]}) for t in ("ok", "boom", "fine")]
+        return await asyncio.gather(*(live.run(f) for f in frames), return_exceptions=True)
+
+    ok, boom, fine = asyncio.run(main())
+    assert ok["text"].tolist() == ["OK"] and fine["text"].tolist() == ["FINE"]
+    assert "boom" in str(boom)
+
+
+def test_text_uses_the_embed_actors_for_passages_and_queries(cluster):
+    live = Live(cluster, [plan(Split, 8), plan(Upper, 8)])
+
+    async def main():
+        passage = await live.passages(pd.DataFrame({"text": ["abc"]}))
+        query = await live.queries(pd.DataFrame({"text": ["abcd"]}))
+        return passage["vector"][0].tolist(), query["vector"][0].tolist()
+
+    assert asyncio.run(main()) == ([3.0, 0.0], [4.0, 1.0])
+
+
+def test_requests_from_a_later_event_loop_after_warmup(cluster):
+    live = Live(cluster, [plan(Upper, 8)])
+    assert live.embedding_dim(cluster) == 2
+    out = asyncio.run(live.passages(pd.DataFrame({"text": ["abc"]})))
+    assert out["vector"][0].tolist() == [3.0, 0.0]
