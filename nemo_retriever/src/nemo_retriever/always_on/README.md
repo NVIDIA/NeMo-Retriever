@@ -61,5 +61,5 @@ Saving an existing `key` replaces that row. Uploading a document again with the 
 ## Known gaps
 
 - One GPU and one process per data root. Store locks and open tables live in that process.
-- A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and does not retry the crashing call. Each such crash reloads that stage's model, so repeated crashing uploads slow every session down.
+- A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and does not retry the crashing call. Each such crash reloads that stage's model, so repeated crashing uploads slow every session down. Two different crashing documents on one actor at the same moment can still fail a third request.
 - Pages that fail extraction are dropped from the document's rows without being reported.

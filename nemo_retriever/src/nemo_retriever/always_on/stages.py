@@ -124,7 +124,7 @@ class Stage:
             out = error
         if isinstance(out, ActorDiedError):  # not raised for a crash Ray restarts the actor from
             self._lost.add(actor)
-        else:
+        elif not isinstance(out, Exception):
             self._lost.discard(actor)
         if isinstance(out, RayActorError):
             try:  # so the retries, one request at a time, run on the new process
