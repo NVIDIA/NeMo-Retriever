@@ -32,6 +32,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError
 
+from nemo_retriever.always_on.stages import Live, plan_pdf_stages
+
 StoreId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 R = TypeVar("R")
 
@@ -327,7 +329,6 @@ def load_models(embed_model: str | None) -> Models:
     from nemo_retriever.common.params.models import EmbedParams, ExtractParams
     from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 
-    from live import Live, plan_pdf_stages
 
     ray = ensure_local_ray_runtime()
     live = Live(ray, plan_pdf_stages(ray, ExtractParams(), EmbedParams(model_name=embed_model)))
