@@ -374,3 +374,17 @@ def test_html_actor_empty_bytes_yield_no_chunks_without_extractor():
     batch = pd.DataFrame([{"bytes": b"", "path": "https://example.test/empty.html"}])
     out = HtmlSplitCPUActor(raise_on_error=True).process(batch)
     assert out.empty
+
+
+def test_split_config_html_params_without_extractor_keep_configured_extractor():
+    from nemo_retriever.common.params import HtmlChunkParams, resolve_split_params
+    from nemo_retriever.operators.graph_ops.multi_type_extract_operator import MultiTypeExtractCPUActor
+
+    operator = MultiTypeExtractCPUActor(
+        html_params=HtmlChunkParams(extractor="pkg.mod:make"),
+        split_config=resolve_split_params({"html": {"max_tokens": 128}}),
+    )
+
+    effective = operator._effective_chunk_params("html")
+    assert effective.max_tokens == 128
+    assert effective.extractor == "pkg.mod:make"
