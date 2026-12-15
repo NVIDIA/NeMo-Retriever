@@ -93,8 +93,9 @@ class Stage:
 
     def __init__(self, actors: list[ActorHandle[_Actor]], method: Method, plan: StagePlan) -> None:
         self.batch_rows = plan.batch_rows
-        # One call queued on each actor beyond those it runs, so it never waits for the driver.
-        self._slots = [getattr(actor, method) for actor in actors for _ in range(plan.threads + 1)]
+        # One call queued on each actor beyond those it runs, so it never waits for the driver. Actors alternate,
+        # so the free slot that serves first (the longest waiting) is on an idle actor when there is one.
+        self._slots = [getattr(actor, method) for _ in range(plan.threads + 1) for actor in actors]
         self._dead = [False] * len(self._slots)
         self._waiting: dict[object, deque[Pending]] = {}
         self._changed = asyncio.Condition()

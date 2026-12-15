@@ -53,6 +53,11 @@ def test_one_request_is_chunked_through_the_stages_in_order(cluster):
     assert live.stages[1].calls == 4
 
 
+def test_an_idle_pipeline_spreads_one_request_over_every_actor(cluster):
+    live = Live([plan(Upper, 1, actors=2)])
+    assert asyncio.run(live.run(rows("pid", "pid")))["text"].nunique() == 2
+
+
 def test_a_call_never_merges_past_the_stage_batch_size(cluster):
     live = Live([plan(Upper, 4)])
     assert all(out["text"].tolist() == list("ABC") for out in run_all(live, *[rows(*"abc")] * 3))

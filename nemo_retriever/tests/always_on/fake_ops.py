@@ -65,6 +65,8 @@ class Upper(AbstractOperator, GPUOperator):
             os._exit(1)
         if (data["text"] == "boom").any():
             raise RuntimeError("boom")
+        if (data["text"] == "pid").all():
+            return data.assign(text=str(os.getpid()))
         return data.assign(text=data["text"].str.upper())
 
     def postprocess(self, data, **kwargs):
