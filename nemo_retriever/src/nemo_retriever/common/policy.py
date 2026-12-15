@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Any
 
 from nemo_retriever.common.schemas.pipeline_spec import PipelineSpec
+from nemo_retriever.common.webhook import validate_webhook_delivery, webhook_destination
 
 
 # ----------------------------------------------------------------------
@@ -293,14 +294,21 @@ class SinkUrlAllowlist:
                 "Operator must populate sinks.webhook_url_prefixes in retriever-service.yaml.",
                 status_code=403,
             )
-        if "*" in self.webhook_url_prefixes:
-            return
-        if not any(url.startswith(prefix) for prefix in self.webhook_url_prefixes):
-            raise PolicyError(
-                f"webhook_params.endpoint_url {url!r} does not match any "
-                f"allowed prefix in {self.webhook_url_prefixes!r}.",
-                status_code=403,
-            )
+        try:
+            origin, path, query = webhook_destination(url)
+            if "*" in self.webhook_url_prefixes:
+                return
+            for prefix in self.webhook_url_prefixes:
+                allowed_origin, allowed_path, allowed_query = webhook_destination(prefix)
+                descendant_prefix = allowed_path if allowed_path.endswith("/") else allowed_path + "/"
+                path_matches = path == allowed_path or path.startswith(descendant_prefix)
+                if origin == allowed_origin and path_matches and query.startswith(allowed_query):
+                    return
+        except (ValueError, UnicodeError) as exc:
+            raise PolicyError(str(exc), status_code=403) from exc
+        raise PolicyError(
+            "webhook_params.endpoint_url does not match an allowed origin and path prefix.", status_code=403
+        )
 
     def check_vdb_upload(self, params: dict[str, Any] | None) -> None:
         if params is None:
@@ -713,6 +721,10 @@ def validate_pipeline_spec(
         policy.sinks.check_storage_uri(spec.store_params.get("storage_uri"))
     if spec.webhook_params is not None:
         policy.sinks.check_webhook_url(spec.webhook_params.get("endpoint_url"))
+        try:
+            validate_webhook_delivery(spec.webhook_params)
+        except ValueError as exc:
+            raise PolicyError(str(exc), status_code=400) from exc
     if spec.vdb_upload_params is not None:
         policy.sinks.check_vdb_upload(spec.vdb_upload_params)
 

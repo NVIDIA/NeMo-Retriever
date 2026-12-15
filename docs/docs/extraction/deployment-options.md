@@ -54,6 +54,24 @@ For audio and video extraction in Kubernetes, refer to [Audio and video](audio-v
 1. [Get your API key](api-keys.md)
 2. [API reference — PDF pre-splitting](nemo-retriever-api-reference.md#pdf-pre-splitting-for-parallel-ingest) if applicable
 
+### I need service webhook notifications
+
+In service mode, `.webhook()` can POST processed rows to destinations allowed by
+`pipeline_overrides.sinks.webhook_url_prefixes` in `retriever-service.yaml`.
+The allowlist checks the URL scheme, host, effective port, and path boundary.
+For example, `/hooks` permits `/hooks` and `/hooks/results`, but not `/hooks-other`.
+URLs cannot contain user information, path traversal, or encoded path separators.
+Custom headers cannot override `Host` or `:authority`.
+
+For per-request webhook settings, `timeout_s` must be finite, greater than zero,
+and at most `30` seconds.
+`max_retries` must be an integer from `0` through `3`.
+
+Webhook delivery does not follow redirects and ignores `Retry-After` headers.
+These transport rules also apply to local webhook stages.
+Configure the final destination URL directly; the receiver cannot extend retry
+delays through response headers.
+
 ### I am tuning performance or cost
 
 1. [Evaluation and performance](evaluate-on-your-data.md)
