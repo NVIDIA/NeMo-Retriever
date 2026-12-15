@@ -14,8 +14,8 @@ Use the sections below to pick documentation and deployment options that match y
 ### I want several clients to share one ingestion pipeline
 
 [Deploy a live pipeline over HTTP](nemo-retriever-api-reference.md#live-deployment)
-to reuse loaded models across requests. Configure the pipeline on the server.
-Each client sends text or files and receives its results in the HTTP response.
+to reuse loaded models across requests. Clients send text or files and
+receive results in the HTTP response. To change the pipeline, redeploy it.
 
 ### I want a standalone Docker service container
 

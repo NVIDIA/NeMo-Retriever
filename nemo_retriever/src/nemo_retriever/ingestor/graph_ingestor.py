@@ -29,12 +29,13 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Tuple, Union
 
 from nemo_retriever.graph import InprocessExecutor, RayDataExecutor
-from nemo_retriever.graph.live_executor import LiveInputError, _LiveActorPools, _LiveExecutor, _sets_gpu_share
+from nemo_retriever.graph.live_executor import LiveInputError, _LiveActorPools, _LiveExecutor
 from nemo_retriever.graph.executor import (
     arrow_table_to_pandas,
     call_pandas_function_on_arrow,
@@ -566,6 +567,7 @@ class GraphIngestor(ingestor):
         self._rd_dataset: Any = None
         self._live_pools = _LiveActorPools() if run_mode == "live" else None
         self._shared_live_request = False
+        self._live_config: dict[str, Any] = {}
         self._fetched_urls: list[FetchedUrl] = []
         self._url_failures: list[UrlFetchFailure] = []
         self._url_source_map: dict[str, str] = {}
@@ -627,7 +629,7 @@ class GraphIngestor(ingestor):
         ValueError
             If a URL is empty, relative, or uses a non-HTTP(S) scheme.
         """
-        self._urls.extend(normalize_urls(urls))
+        self._urls = [*self._urls, *normalize_urls(urls)]
         if params is not None or kwargs:
             self._url_fetch_params = _coerce(params, kwargs, default_factory=UrlFetchParams)
         return self
@@ -728,6 +730,7 @@ class GraphIngestor(ingestor):
         configuration belongs on :class:`ASRParams` (pass ``asr_params=``
         or use :meth:`extract_audio`).
         """
+        self._check_configurable()
         unknown = set(kwargs) - set(ExtractParams.model_fields)
         if unknown:
             raise TypeError(
@@ -765,6 +768,7 @@ class GraphIngestor(ingestor):
         **kwargs: Any,
     ) -> "GraphIngestor":
         """Configure image extraction (extraction_mode='image')."""
+        self._check_configurable()
         self._extraction_mode = "image"
         self._extract_params = _resolve_api_key(_coerce(params, kwargs, default_factory=ExtractParams))
         self._apply_split_config(split_config)
@@ -773,6 +777,7 @@ class GraphIngestor(ingestor):
 
     def extract_html(self, params: Optional[HtmlChunkParams] = None, **kwargs: Any) -> "GraphIngestor":
         """Configure HTML extraction (extraction_mode='html')."""
+        self._check_configurable()
         self._extraction_mode = "html"
         self._html_params = _coerce(params, kwargs, default_factory=HtmlChunkParams)
         self._record_stage("extract")
@@ -787,6 +792,7 @@ class GraphIngestor(ingestor):
         **kwargs: Any,
     ) -> "GraphIngestor":
         """Configure audio extraction (extraction_mode='audio')."""
+        self._check_configurable()
         self._extraction_mode = "audio"
         self._audio_chunk_params = _coerce_audio_chunk_params(params, kwargs)
         self._asr_params = asr_params or default_asr_params()
@@ -823,6 +829,7 @@ class GraphIngestor(ingestor):
         video pipeline — for audio-only chunking, use :meth:`extract_audio`
         directly with that file.
         """
+        self._check_configurable()
         self._extraction_mode = "auto"
         self._audio_chunk_params = _coerce_audio_chunk_params(params, kwargs)
         self._asr_params = asr_params or default_asr_params()
@@ -866,6 +873,7 @@ class GraphIngestor(ingestor):
         ValueError
             If the supplied values do not form valid deduplication parameters.
         """
+        self._check_configurable()
         self._dedup_params = _coerce(params, kwargs, default_factory=DedupParams)
         self._record_stage("dedup")
         return self
@@ -894,18 +902,21 @@ class GraphIngestor(ingestor):
         ValueError
             If the supplied values do not form valid caption parameters.
         """
+        self._check_configurable()
         self._caption_params = _resolve_api_key(_coerce(params, kwargs, default_factory=CaptionParams))
         self._record_stage("caption")
         return self
 
     def store(self, params: Optional[StoreParams] = None, **kwargs: Any) -> "GraphIngestor":
         """Record a store stage for persisting extracted image assets to storage."""
+        self._check_configurable()
         self._store_params = _coerce(params, kwargs, default_factory=StoreParams)
         self._record_stage("store")
         return self
 
     def embed(self, params: Optional[EmbedParams] = None, **kwargs: Any) -> "GraphIngestor":
         """Record an embedding stage."""
+        self._check_configurable()
         self._embed_params = _resolve_api_key(_coerce(params, kwargs, default_factory=EmbedParams))
         self._record_stage("embed")
         return self
@@ -919,6 +930,7 @@ class GraphIngestor(ingestor):
         :func:`~nemo_retriever.graph.ingestor_runtime._append_ordered_transform_stages`.
         Plan builders that round-trip sinks use :meth:`~nemo_retriever.ingest_plans.BaseIngestPlan.record_sink`.
         """
+        self._check_configurable()
         self._vdb_upload_params = _coerce(params, kwargs, default_factory=VdbUploadParams)
         return self
 
@@ -928,6 +940,7 @@ class GraphIngestor(ingestor):
         When ``endpoint_url`` is set, processed results are HTTP-POSTed to
         that URL.  If ``endpoint_url`` is ``None`` the stage is a no-op.
         """
+        self._check_configurable()
         self._webhook_params = _coerce(params, kwargs, default_factory=WebhookParams)
         self._record_stage("webhook")
         return self
@@ -935,6 +948,23 @@ class GraphIngestor(ingestor):
     # ------------------------------------------------------------------
     # Execution
     # ------------------------------------------------------------------
+
+    def _check_configurable(self) -> None:
+        if self._live_config:
+            raise ValueError("Live pipeline settings are fixed. Create a new ingestor and redeploy to change them.")
+
+    def _freeze_live_config(self) -> None:
+        """Detach settings from caller-owned objects once, before any worker starts."""
+        # Shallow request copies share this snapshot and the worker pool, never their inputs.
+        if not self._live_config:
+            settings = {
+                key: value
+                for key, value in vars(self).items()
+                if key.endswith("_params")
+                or key in {"_extraction_mode", "_stage_order", "_split_config", "_node_overrides"}
+            }
+            self._live_config.update(deepcopy(settings))
+        vars(self).update(self._live_config)
 
     def ingest(self, params: Any = None, **kwargs: Any) -> Any:
         """Fetch configured URLs and execute the configured ingestion graph.
@@ -947,7 +977,8 @@ class GraphIngestor(ingestor):
         Live mode accepts files, inline text, or buffers for one extraction
         graph per call. It rejects URLs before fetching them. Calls on the
         same live ingestor run one at a time. Wait for a call to finish
-        before modifying its inputs or stages.
+        before replacing its inputs. Stage settings are fixed at the first
+        call or deployment. Create a new live ingestor to change them.
 
         Parameters
         ----------
@@ -1018,6 +1049,7 @@ class GraphIngestor(ingestor):
                 raise ValueError("run_mode='live' does not support URLs. Upload files or use run_mode='batch'.")
             # A concurrent close waits for planning and result handling as well as actor calls.
             with self._live_pools._request(shared=self._shared_live_request):
+                self._freeze_live_config()
                 return self._ingest_prepared(return_failures=return_failures, return_results=return_results)
         self._prepare_url_inputs()
         try:
@@ -1194,9 +1226,7 @@ class GraphIngestor(ingestor):
                 pools=self._live_pools,
                 shared=self._shared_live_request,
                 collect_failures=self._error_policy == "collect" or return_failures,
-                gpu_share_set=_sets_gpu_share(
-                    self._node_overrides, effective_extraction.extract_params, self._embed_params
-                ),
+                extraction_mode=effective_extraction.extraction_mode,
                 **executor_kwargs,
             )
         else:
@@ -1476,6 +1506,9 @@ class GraphIngestor(ingestor):
 
     def _resolve_effective_extraction_inputs(self) -> ResolvedExtractionInputs:
         extraction_mode = self._extraction_mode
+        # Inline sources have no file suffix for the auto operator to dispatch on.
+        if self._run_mode == "live" and extraction_mode == "auto" and self._inline_texts:
+            extraction_mode = "text"
         classified = self._classified_input_paths()
         if extraction_mode is not None:
             self._validate_explicit_extraction_mode_inputs(extraction_mode, classified)

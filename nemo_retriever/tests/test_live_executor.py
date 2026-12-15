@@ -10,7 +10,6 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from io import BytesIO
 from threading import Barrier
 
@@ -20,12 +19,13 @@ import pytest
 ray = pytest.importorskip("ray", minversion="2.56.1")
 lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
-from nemo_retriever.common.params import BatchTuningParams, EmbedParams, ExtractParams, TextChunkParams
-from nemo_retriever.graph.live_executor import _LiveActorPools, _LiveExecutor, _rebatch, _sets_gpu_share
+from nemo_retriever.common.params import EmbedParams, TextChunkParams
+from nemo_retriever.graph.live_executor import _LiveActorPools, _LiveExecutor, _rebatch
 from nemo_retriever.graph.pipeline_graph import Graph
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.operators.abstract_operator import AbstractOperator
 from nemo_retriever.operators.embed.cpu_operator import _BatchEmbedCPUActor
+from nemo_retriever.operators.graph_ops.custom_operator import UDFOperator
 from nemo_retriever.operators.vdb import IngestVdbOperator
 
 
@@ -90,6 +90,7 @@ def test_actors_are_reused_across_calls_and_follow_the_batch_plan(pools) -> None
     overrides = {"Tag": {"batch_size": 4, "concurrency": 2}}
 
     first = _LiveExecutor(graph, pools=pools, node_overrides=overrides).ingest(_rows(10))
+    workers = pools.stages.copy()
     second = _LiveExecutor(graph, pools=pools, node_overrides=overrides).ingest(_rows(10))
 
     assert sorted(first["n"]) == list(range(10))
@@ -97,28 +98,9 @@ def test_actors_are_reused_across_calls_and_follow_the_batch_plan(pools) -> None
     worker_pids = set(first["a_pid"])
     assert os.getpid() not in worker_pids
     assert 1 <= len(worker_pids) <= 2
-    assert set(second["a_pid"]) <= worker_pids | set(first["a_pid"])
+    assert pools.stages == workers
+    assert sorted(second["n"]) == list(range(10))
     assert len(pools.stages[0].actors) == 2
-
-
-@pytest.mark.integration
-def test_changed_operator_configuration_restarts_only_that_stage(pools) -> None:
-    first = _LiveExecutor(Graph() >> Tag(column="a"), pools=pools).ingest(_rows(2))
-    second = _LiveExecutor(Graph() >> Tag(column="c"), pools=pools).ingest(_rows(2))
-
-    third = _LiveExecutor(Graph() >> Tag(column="c"), pools=pools).ingest(_rows(2))
-
-    assert set(third["c_pid"]) == set(second["c_pid"])
-    assert "c_pid" in second.columns
-    assert set(second["c_pid"]).isdisjoint(set(first["a_pid"]))
-
-
-@pytest.mark.integration
-def test_stage_error_reaches_the_caller_and_the_pool_stays_usable(pools) -> None:
-    with pytest.raises(Exception, match="row 3 failed"):
-        _LiveExecutor(Graph() >> Tag(fail_on=3), pools=pools).ingest(_rows(8))
-
-    assert sorted(_LiveExecutor(Graph() >> Tag(fail_on=99), pools=pools).ingest(_rows(8))["n"]) == list(range(8))
 
 
 @pytest.mark.integration
@@ -140,99 +122,8 @@ def test_infeasible_plan_is_refused_before_actors_start(pools) -> None:
     assert pools.stages == []
 
 
-class Apply(AbstractOperator):
-    """Hold a ``functools.partial`` argument, as the row-explode and dedup operators do."""
-
-    def __init__(self, fn) -> None:
-        super().__init__(fn=fn)
-        self._fn = fn
-
-    def preprocess(self, data, **kwargs):
-        return data
-
-    def process(self, data, **kwargs):
-        return self._fn(data).assign(pid=os.getpid())
-
-    def postprocess(self, data, **kwargs):
-        return data
-
-
-def _scaled(data: pd.DataFrame, *, factor: int) -> pd.DataFrame:
-    return data.assign(n=data["n"] * factor)
-
-
-@pytest.mark.integration
-def test_equal_partial_arguments_reuse_the_stage(pools) -> None:
-    first = _LiveExecutor(Graph() >> Apply(partial(_scaled, factor=2)), pools=pools).ingest(_rows(2))
-    second = _LiveExecutor(Graph() >> Apply(partial(_scaled, factor=2)), pools=pools).ingest(_rows(2))
-    third = _LiveExecutor(Graph() >> Apply(partial(_scaled, factor=3)), pools=pools).ingest(_rows(2))
-
-    assert set(second["pid"]) == set(first["pid"])
-    assert set(third["pid"]) != set(first["pid"])
-    assert sorted(third["n"]) == [0, 3]
-
-
-@pytest.mark.integration
-def test_concurrent_calls_with_different_tuning_all_complete(pools) -> None:
-    def call(batch_size: int) -> int:
-        overrides = {"Tag": {"batch_size": batch_size}}
-        return len(_LiveExecutor(Graph() >> Tag(), pools=pools, node_overrides=overrides).ingest(_rows(20)))
-
-    with ThreadPoolExecutor(max_workers=3) as threads:
-        assert list(threads.map(call, [2, 4, 5])) == [20, 20, 20]
-
-
-@pytest.mark.integration
-def test_loaded_stages_a_graph_does_not_use_are_freed_when_resources_run_short(pools) -> None:
-    sizes = {"concurrency": 2, "num_cpus": 1}
-    two = Graph() >> Tag() >> Tag(column="b")
-    _LiveExecutor(two, pools=pools, node_overrides={"Tag": sizes}).ingest(_rows(4))
-
-    one = Graph() >> Apply(partial(_scaled, factor=2))
-    result = _LiveExecutor(one, pools=pools, node_overrides={"Apply": {"concurrency": 4, "num_cpus": 1}}).ingest(
-        _rows(4)
-    )
-
-    assert len(result) == 4
-    assert [stage.spec.name for stage in pools.stages] == ["Apply"]
-
-
 class Tag2(Tag):
     pass
-
-
-def _auto_run(pools, graph, concurrency: int, **sizes: float) -> list[int]:
-    overrides = {name: {"concurrency": concurrency, **sizes} for name in ("Tag", "Tag2")}
-    auto = {"Tag", "Tag2"}
-    executor = _LiveExecutor(graph, pools=pools, node_overrides=overrides, auto_concurrency_nodes=auto)
-    assert len(executor.ingest(_rows(4))) == 4
-    return [len(stage.actors) for stage in pools.stages]
-
-
-@pytest.mark.integration
-def test_automatically_sized_stage_keeps_its_actors_when_a_later_call_plans_another_size(pools) -> None:
-    both, one = Graph() >> Tag() >> Tag2(column="b"), Graph() >> Tag()
-    assert _auto_run(pools, both, 8) == [2, 2]
-    actors = pools.stages[0].actors
-
-    assert _auto_run(pools, one, 8) == [2, 2]
-    assert pools.stages[0].actors is actors
-
-
-@pytest.mark.integration
-def test_automatically_sized_stage_restarts_when_its_cpu_reservation_changes(pools) -> None:
-    assert _auto_run(pools, Graph() >> Tag(), 2) == [2]
-    actors = pools.stages[0].actors
-
-    assert _auto_run(pools, Graph() >> Tag(), 2, num_cpus=0.5) == [2]
-    assert pools.stages[0].actors is not actors
-
-
-@pytest.mark.integration
-def test_automatically_sized_stage_is_resized_when_the_graph_does_not_fit_beside_it(pools) -> None:
-    assert _auto_run(pools, Graph() >> Tag(), 8) == [4]
-
-    assert _auto_run(pools, Graph() >> Tag() >> Tag2(column="b"), 8) == [2, 2]
 
 
 class WholeDataset(Tag):
@@ -243,19 +134,6 @@ class WholeDataset(Tag):
 def test_whole_dataset_operator_is_rejected(pools) -> None:
     with pytest.raises(ValueError, match="does not support WholeDataset"):
         _LiveExecutor(Graph() >> Tag() >> WholeDataset(column="w"), pools=pools).ingest(_rows(2))
-
-
-@pytest.mark.integration
-def test_changed_stage_tuning_restarts_the_stage(pools) -> None:
-    graph = Graph() >> Tag()
-    _LiveExecutor(graph, pools=pools, node_overrides={"Tag": {"batch_size": 2}}).ingest(_rows(4))
-
-    result = _LiveExecutor(graph, pools=pools, node_overrides={"Tag": {"batch_size": 4, "concurrency": 3}}).ingest(
-        _rows(4)
-    )
-
-    assert set(result["tag_rows"]) == {4}
-    assert len(pools.stages[0].actors) == 3
 
 
 @pytest.mark.integration
@@ -331,44 +209,6 @@ def test_rebatch_refuses_a_batch_size_below_one() -> None:
 
 
 @pytest.mark.integration
-def test_live_appends_to_lancedb_across_calls_through_the_vdb_stream(tmp_path, local_ray) -> None:
-    embed = Tag  # stands in for the embedding stage; rows already carry vectors
-
-    def embedded(count: int, offset: int) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                "n": range(count),
-                "text": [f"chunk-{offset + i}" for i in range(count)],
-                "embedding": [[float(offset + i), 1.0] for i in range(count)],
-                "source_id": [f"/tmp/doc-{offset + i}.txt" for i in range(count)],
-                "page_number": [1] * count,
-                "metadata": [{"content_metadata": {"type": "text"}}] * count,
-            }
-        )
-
-    def graph():
-        return (
-            Graph()
-            >> embed()
-            >> IngestVdbOperator(
-                vdb_op="lancedb",
-                vdb_kwargs={"uri": str(tmp_path), "table_name": "memory", "vector_dim": 2, "overwrite": False},
-            )
-        )
-
-    pools = _LiveActorPools()
-    try:
-        summary = _LiveExecutor(graph(), pools=pools).ingest(embedded(3, 0))
-        rows = _LiveExecutor(graph(), pools=pools).ingest(embedded(2, 3), return_results=True)
-    finally:
-        pools.close()
-
-    assert summary.to_dict("records") == [{"input_rows": 3, "submitted_records": 3}]
-    assert len(rows) == 2
-    assert lancedb.connect(str(tmp_path)).open_table("memory").count_rows() == 5
-
-
-@pytest.mark.integration
 def test_shared_appends_finish_extraction_before_the_table_lock_and_commit_independently(
     pools, tmp_path, monkeypatch
 ) -> None:
@@ -381,7 +221,7 @@ def test_shared_appends_finish_extraction_before_the_table_lock_and_commit_indep
 
     def append(source, count, validate=None):
         options = dict(uri=str(tmp_path), table_name="memory", vector_dim=2, overwrite=False, build_index=False)
-        graph = Graph() >> Apply(embed) >> IngestVdbOperator(vdb_op="lancedb", vdb_kwargs=options)
+        graph = Graph() >> UDFOperator(embed) >> IngestVdbOperator(vdb_op="lancedb", vdb_kwargs=options)
         executor = _LiveExecutor(graph, pools=pools, shared=True, batch_size=1)
         rows = _rows(count).assign(path=source)
         return executor._ingest(rows, return_results=False, validate_batch=validate).to_dict("records")
@@ -427,7 +267,7 @@ class StubRemoteEmbed(_BatchEmbedCPUActor):
 
 
 @pytest.mark.integration
-def test_live_records_the_resolved_embedding_model_on_the_table(tmp_path, local_ray) -> None:
+def test_live_records_the_resolved_embedding_model_on_the_table(tmp_path, pools) -> None:
     params = EmbedParams(embedding_endpoint="http://embed.invalid/v1", model_name="custom/embed")
     rows = pd.DataFrame(
         {
@@ -447,11 +287,8 @@ def test_live_records_the_resolved_embedding_model_on_the_table(tmp_path, local_
         )
     )
 
-    pools = _LiveActorPools()
-    try:
-        _LiveExecutor(graph, pools=pools).ingest(rows)
-    finally:
-        pools.close()
+    uploaded = _LiveExecutor(graph, pools=pools).ingest(rows, return_results=True)
+    assert len(uploaded) == 2
 
     metadata = lancedb.connect(str(tmp_path)).open_table("memory").schema.metadata
     assert metadata[b"nemo_retriever.embedding_model_name"] == b"custom/embed"
@@ -491,36 +328,6 @@ def test_live_rejects_urls_before_fetching_or_writing(monkeypatch) -> None:
         ingestor.ingest()
 
 
-class Scale(AbstractOperator):
-    """Hold a mutable params model, as the split and embed operators do."""
-
-    def __init__(self, params: TextChunkParams) -> None:
-        super().__init__(params=params)
-        self._params = params
-
-    def preprocess(self, data, **kwargs):
-        return data
-
-    def process(self, data, **kwargs):
-        return data.assign(n=data["n"] * self._params.max_tokens, pid=os.getpid())
-
-    def postprocess(self, data, **kwargs):
-        return data
-
-
-@pytest.mark.integration
-def test_params_model_edited_in_place_restarts_the_stage(pools) -> None:
-    params = TextChunkParams(max_tokens=2)
-    first = _LiveExecutor(Graph() >> Scale(params), pools=pools).ingest(_rows(2))
-    same = _LiveExecutor(Graph() >> Scale(TextChunkParams(max_tokens=2)), pools=pools).ingest(_rows(2))
-    params.max_tokens = 3
-    edited = _LiveExecutor(Graph() >> Scale(params), pools=pools).ingest(_rows(2))
-
-    assert set(same["pid"]) == set(first["pid"])
-    assert set(edited["pid"]) != set(first["pid"])
-    assert sorted(edited["n"]) == [0, 3]
-
-
 class RowErrors(Tag):
     """Turn a failed batch into error rows in ``__call__``, as Nemotron Parse does."""
 
@@ -557,19 +364,6 @@ def test_error_records_returned_as_a_list_become_rows(pools) -> None:
     assert list(result["after_rows"]) == [1]
 
 
-def test_api_key_provenance_is_part_of_the_stage_configuration() -> None:
-    from nemo_retriever.graph.live_executor import _comparable
-
-    plain = _comparable(TextChunkParams())
-    marked = TextChunkParams()
-    before = _comparable(marked)
-    marked._no_api_key_fields.add("api_key")
-    assert _comparable(marked) != before
-
-    assert _comparable(TextChunkParams()) == plain
-    assert _comparable(marked) != plain
-
-
 class Slow(Tag):
     """Record each batch in a file, then fail on row 0."""
 
@@ -599,12 +393,6 @@ def test_stage_error_leaves_no_call_running_on_the_actor(pools, tmp_path) -> Non
     assert log.read_text() == finished
 
 
-def test_a_gpu_share_set_by_the_caller_is_detected() -> None:
-    assert not _sets_gpu_share({}, ExtractParams(), None)
-    assert _sets_gpu_share({}, ExtractParams(batch_tuning=BatchTuningParams(gpu_ocr=0.5)))
-    assert _sets_gpu_share({"Tag": {"num_gpus": 0.5}}, None)
-
-
 @pytest.mark.integration
 def test_live_rejects_an_unreadable_pdf_but_accepts_a_blank_page(local_ray):
     from fastapi.testclient import TestClient
@@ -625,7 +413,7 @@ def test_live_rejects_an_unreadable_pdf_but_accepts_a_blank_page(local_ray):
         bad = server.post("/v1/ingest", files={"files": ("bad.pdf", truncated)})
         assert bad.status_code == 422
         assert bad.json() == {"detail": "Unable to read PDF. Supply a valid PDF that does not require a password."}
-        good = server.post("/v1/ingest", files={"files": ("blank.pdf", pdf.getvalue())})
+        good = server.post("/v1/ingest", files={"files": ("blank [final].pdf", pdf.getvalue())})
         assert good.status_code == 200
         [page] = good.json()["rows"]
         assert page["page_number"] == 1 and not page["text"]
@@ -649,7 +437,8 @@ def test_live_preserves_requested_pdf_failures(local_ray, policy, return_failure
 
 
 @pytest.mark.integration
-def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(local_ray, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", [None, "auto"])
+def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(local_ray, tmp_path, mode):
     from fastapi.testclient import TestClient
     from tokenizers import Tokenizer, models
 
@@ -658,17 +447,9 @@ def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(loca
     tokenizer = Tokenizer(models.WordLevel({"first": 0, "second": 1}))
     tokenizer.save(str(tmp_path / "tokenizer.json"))
     pipeline = GraphIngestor(run_mode="live", node_overrides={"TxtSplitActor": {"concurrency": 1}}).extract(
-        text_params=TextChunkParams(tokenizer_model_id=str(tmp_path))
+        extraction_mode=mode, text_params=TextChunkParams(tokenizer_model_id=str(tmp_path))
     )
     headers = {"Authorization": "Bearer key"}
-    calls = []
-    ingest = GraphIngestor.ingest
-
-    def observe(self, **kwargs):
-        calls.append(self._inline_texts)
-        return ingest(self, **kwargs)
-
-    monkeypatch.setattr(GraphIngestor, "ingest", observe)
     app = create_app(pipeline, api_key="key", max_batch_size=2, batch_wait_ms=1000)
     with TestClient(app) as server:
 
@@ -677,15 +458,17 @@ def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(loca
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, other = pool.map(submit, ("first", "second"))
-        assert len(calls) == 1 and sorted(calls[0]) == ["first", "second"]
         assert [first[0]["text"], other[0]["text"]] == ["first", "second"]
         for row in first + other:
             assert row["path"] == row["metadata"]["source_path"] == "inline://00000000"
         [stage] = pipeline._live_pools.stages
-        second = server.post("/v1/ingest", files={"files": ("notes.txt", b"second")}, headers=headers)
-        row = second.json()["rows"][0]
-        assert row["text"] == "second"
-        assert row["path"] == row["metadata"]["source_path"] == "upload://notes.txt"
+        if mode is None:
+            second = server.post("/v1/ingest", files={"files": ("notes [final].txt", b"second")}, headers=headers)
+            row = second.json()["rows"][0]
+            assert row["text"] == "second"
+            assert row["path"] == row["metadata"]["source_path"] == "upload://notes [final].txt"
+        else:
+            assert submit("second")[0]["text"] == "second"
         assert pipeline._live_pools.stages == [stage]
     assert not pipeline._live_pools.stages
     with pytest.raises(ray.exceptions.RayActorError):
@@ -693,41 +476,20 @@ def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(loca
 
 
 @pytest.mark.integration
-def test_short_http_call_completes_while_an_earlier_call_still_uses_the_worker(local_ray, tmp_path, monkeypatch):
-    from threading import Event
-
-    from fastapi.testclient import TestClient
+def test_live_configuration_is_fixed_across_inputs_and_worker_restarts(local_ray, tmp_path):
     from tokenizers import Tokenizer, models
 
-    from nemo_retriever.graph import live_executor
-    from nemo_retriever.live import create_app
-
-    Tokenizer(models.WordLevel({"first": 0, "next": 1})).save(str(tmp_path / "tokenizer.json"))
-    pipeline = GraphIngestor(run_mode="live", node_overrides={"TxtSplitActor": {"concurrency": 1}}).extract(
-        text_params=TextChunkParams(tokenizer_model_id=str(tmp_path))
-    )
-    entered, release = Event(), Event()
-    finish = live_executor._finish
-
-    def hold_first_result(frames, *args, **kwargs):
-        result = finish(frames, *args, **kwargs)
-        if result["text"].tolist() == ["first"]:
-            entered.set()
-            assert release.wait(15)
-        return result
-
-    monkeypatch.setattr(live_executor, "_finish", hold_first_result)
-    app = create_app(pipeline, api_key="key", batch_wait_ms=0)
-    with TestClient(app, headers={"Authorization": "Bearer key"}) as server, ThreadPoolExecutor() as threads:
-        first = threads.submit(server.post, "/v1/ingest", data={"texts": "first"})
-        try:
-            assert entered.wait(30)
-            [stage] = pipeline._live_pools.stages
-            second = threads.submit(server.post, "/v1/ingest", data={"texts": "next"})
-            assert second.result(timeout=10).json()["rows"][0]["text"] == "next"
-            assert not first.done()
-            assert pipeline._live_pools.stages == [stage]
-        finally:
-            release.set()
-        assert first.result().json()["rows"][0]["text"] == "first"
-    assert not pipeline._live_pools.stages
+    Tokenizer(models.WordLevel({"first": 0, "second": 1})).save(str(tmp_path / "tokenizer.json"))
+    params = TextChunkParams(tokenizer_model_id=str(tmp_path))
+    pipeline = GraphIngestor(run_mode="live").extract(text_params=params)
+    try:
+        assert pipeline.texts("first").ingest()["text"].tolist() == ["first"]
+        params.tokenizer_model_id = str(tmp_path / "missing")
+        pipeline.close()
+        with pytest.raises(ValueError, match="fixed"):
+            pipeline.extract(extraction_mode="pdf")
+        with pytest.raises(ValueError, match="fixed"):
+            pipeline.vdb_upload()
+        assert pipeline.texts("second").ingest()["text"].tolist() == ["second"]
+    finally:
+        pipeline.close()

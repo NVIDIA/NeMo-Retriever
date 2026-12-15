@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import ExitStack, asynccontextmanager, suppress
@@ -20,20 +21,19 @@ import anyio
 import httpx
 import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.security.utils import get_authorization_scheme_param
 from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from nemo_retriever.common.inline_text import inline_text_source_id, normalize_inline_texts
-from nemo_retriever.common.input_files import _is_explicit_glob_path, input_type_for_path
+from nemo_retriever.common.input_files import input_type_for_path
 from nemo_retriever.common.params import VdbUploadParams
 from nemo_retriever.common.stage_errors import ERROR_FIELD_KEYS
 from nemo_retriever.graph.live_executor import LiveInputError
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.ingestor.results import dataframe_to_transport_records
-from nemo_retriever.service.auth import BearerAuthMiddleware
-from nemo_retriever.service.config import AuthConfig
 
 logger = logging.getLogger(__name__)
 
@@ -48,16 +48,25 @@ class _Result(BaseModel):
 
 
 class _Admission:
-    """Reserve a slot before FastAPI parses or spools the body, even for chunked uploads."""
+    """Authenticate and reserve a slot before FastAPI parses or spools the body."""
 
-    def __init__(self, app: ASGIApp, *, capacity: int, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, *, api_key: str, capacity: int, max_bytes: int) -> None:
         self.app = app
+        self.api_key = api_key.strip().encode()
         self.slots = asyncio.Semaphore(capacity)
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
             await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        scheme, token = get_authorization_scheme_param(headers.get("authorization"))
+        if scheme.lower() != "bearer" or not hmac.compare_digest(token.encode(), self.api_key):
+            response = JSONResponse(
+                {"detail": "Missing or invalid bearer token."}, 401, headers={"WWW-Authenticate": "Bearer"}
+            )
+            await response(scope, receive, send)
             return
         if self.slots.locked():
             response = JSONResponse({"detail": "Live queue full. Retry later."}, 503, headers={"Retry-After": "1"})
@@ -66,7 +75,7 @@ class _Admission:
 
         remaining = self.max_bytes
         detail = f"Reduce the request body to at most {self.max_bytes} bytes."
-        length = Headers(scope=scope).get("content-length")
+        length = headers.get("content-length")
         try:
             if length and not length.isdecimal():
                 raise ValueError
@@ -224,7 +233,6 @@ def _can_overlap_uploads(upload: VdbUploadParams | None) -> bool:
     if (
         upload.vdb_op != "lancedb"
         or options.get("overwrite") is not False
-        or options.get("stream_operation_id") is not None
         or options.get("_service_table_schema")
         or options.get("_service_index_mode") is not None
     ):
@@ -250,7 +258,8 @@ def create_app(
     ----------
     pipeline
         A live ingestor configured with stages and no inputs. The application
-        owns the ingestor and closes its workers after draining accepted calls.
+        freezes its configuration and closes its workers after draining accepted
+        calls. To change stages or settings, deploy a new pipeline.
     api_key
         Bearer token that clients must supply to submit documents.
     max_pending_requests
@@ -277,13 +286,16 @@ def create_app(
     Raises
     ------
     ValueError
-        If the pipeline has inputs, is not live, the key is empty, or the
-        limits are not positive integers. The wait can also be zero.
+        If the pipeline has inputs or a fixed LanceDB stream operation ID,
+        the mode is invalid, the key is empty, or the limits are invalid.
     """
     if not isinstance(pipeline, GraphIngestor) or pipeline._live_pools is None:
         raise ValueError("Configure the deployment with create_ingestor(run_mode='live').")
     if pipeline._documents or pipeline._inline_texts or pipeline._buffers or pipeline._urls:
         raise ValueError("Configure the pipeline without inputs. Clients supply documents with each request.")
+    upload = pipeline._vdb_upload_params
+    if upload and upload.vdb_op == "lancedb" and upload.vdb_kwargs.get("stream_operation_id") is not None:
+        raise ValueError("Remove stream_operation_id from the deployment. Each request is a separate write.")
     if not api_key.strip():
         raise ValueError("Set a non-empty api_key for the live deployment.")
     for name, value in (
@@ -297,6 +309,8 @@ def create_app(
         if type(value) is not int or value < minimum:
             raise ValueError(f"Set {name} to an integer of at least {minimum}.")
 
+    pipeline._freeze_live_config()
+    pipeline = copy(pipeline)
     max_batch_size = min(max_batch_size, max_pending_requests)
     can_share = (
         pipeline._error_policy == "raise"
@@ -327,8 +341,7 @@ def create_app(
             pipeline.close()
 
     app = FastAPI(title="NeMo Retriever Live", lifespan=lifespan)
-    app.add_middleware(_Admission, capacity=max_pending_requests, max_bytes=max_request_bytes)
-    app.add_middleware(BearerAuthMiddleware, config=AuthConfig(enabled=True, api_token=api_key))
+    app.add_middleware(_Admission, api_key=api_key, capacity=max_pending_requests, max_bytes=max_request_bytes)
 
     @app.get("/v1/health")
     async def health() -> dict[str, str]:
@@ -346,14 +359,16 @@ def create_app(
                 raise HTTPException(422, "Use distinct filenames within one request.")
             for file in files:
                 name = file.filename or ""
-                if "/" in name or "\\" in name or _is_explicit_glob_path(name) or not input_type_for_path(name):
+                if "/" in name or "\\" in name or not input_type_for_path(name):
                     raise HTTPException(422, "Upload a plain filename with a supported extension.")
                 if file.size is None or file.size > max_file_bytes:
                     raise HTTPException(413, f"Limit each file to {max_file_bytes} bytes.")
 
         loop = asyncio.get_running_loop()
         deadline = None
-        single_text = texts and len(texts) == 1 and texts[0].strip() and pipeline._extraction_mode in (None, "text")
+        single_text = (
+            texts and len(texts) == 1 and texts[0].strip() and pipeline._extraction_mode in (None, "auto", "text")
+        )
         single_pdf = (
             files
             and len(files) == 1
@@ -392,7 +407,7 @@ class LiveClient:
 
     def __init__(self, base_url: str, *, api_key: str, timeout: float = 900) -> None:
         self._url = f"{base_url.rstrip('/')}/v1/ingest"
-        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
         self._timeout = timeout
 
     def ingest(

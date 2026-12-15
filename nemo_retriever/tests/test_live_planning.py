@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 import ray
 
-from nemo_retriever.common.params import BatchTuningParams, ExtractParams
+from nemo_retriever.common.params import BatchTuningParams, EmbedParams, ExtractParams
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources, Resources
 from nemo_retriever.graph.executor import RayDataExecutor
 from nemo_retriever.graph.ingestor_runtime import batch_tuning_to_node_overrides
@@ -21,6 +21,7 @@ from nemo_retriever.graph.live_executor import _LiveActorPools, _LiveExecutor, _
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Graph, Node
 from nemo_retriever.ingestor.branch_extraction import merge_node_overrides
+from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor
 from nemo_retriever.operators.graph_ops.custom_operator import UDFOperator
 
@@ -49,6 +50,24 @@ def test_live_and_batch_honor_parse_tuning_and_node_overrides(tuned, override, e
     [node] = live._linearize(resolve_graph(graph, cluster))
     [stage] = live._specs([node], cluster)
     assert batch._node_batch_size(node, settings[node.name]) == stage.batch_size == expected
+
+
+def test_shared_embedding_cannot_drift_to_a_new_revision(monkeypatch):
+    resources = Resources(cpu_count=4, gpu_count=1)
+    cluster = ClusterResources(total_resources=resources, available_resources=resources)
+    pools = _LiveActorPools()
+    graph = Graph() >> _BatchEmbedActor(params=EmbedParams(embed_model_name="custom/embed"))
+    revisions = Mock(side_effect=["a" * 40, "a" * 40, "b" * 40])
+    monkeypatch.setattr("nemo_retriever.models.embed_model_spec.resolve_embed_model_revision", revisions)
+
+    def plan(mode):
+        executor = _LiveExecutor(graph, pools=pools, extraction_mode=mode)
+        [spec] = executor._specs(executor._linearize(resolve_graph(graph, cluster)), cluster)
+        return spec.key
+
+    assert plan("pdf") == plan("text")
+    with pytest.raises(ValueError, match="pinned revision"):
+        plan("text")
 
 
 @pytest.mark.parametrize("concurrency", [(1, 2), (1, 2, 1)])
@@ -120,17 +139,6 @@ def _shared_call(pools, runtime, plan):
         return stages
 
 
-def test_shared_request_uses_a_warm_subset_while_another_call_is_running(workers):
-    pools, runtime, _ = workers
-    plan = _plan(pools, {"extract": {}, "embed": {}})
-    with ThreadPoolExecutor() as threads:
-        with pools._request(shared=True), pools._lease(runtime, plan) as active:
-            other = threads.submit(_shared_call, pools, runtime, plan[1:])
-            assert other.result(timeout=5) == active[1:]
-            runtime.get.assert_called_once()
-            runtime.kill.assert_not_called()
-
-
 def test_new_stage_can_start_while_an_existing_request_finishes(workers):
     pools, runtime, _ = workers
     original = _plan(pools, {"embed": {}})
@@ -161,7 +169,7 @@ def test_new_stage_can_start_while_an_existing_request_finishes(workers):
         runtime.kill.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["capacity", "resize", "dead"])
+@pytest.mark.parametrize("change", ["capacity", "dead"])
 def test_changing_the_pool_waits_for_the_last_active_lease(workers, change):
     pools, runtime, waiting = workers
     plan = _plan(pools, {"extract": {}})
@@ -170,8 +178,6 @@ def test_changing_the_pool_waits_for_the_last_active_lease(workers, change):
             if change == "dead":
                 with pytest.raises(ray.exceptions.RayActorError), pools._lease(runtime, plan):
                     raise ray.exceptions.RayActorError(error_msg="dead")
-            elif change == "resize":
-                plan = _plan(pools, {"extract": {"concurrency": 2}})
             else:
                 plan = _plan(pools, {"extract": {}, "embed": {}})
                 runtime.available_resources.return_value = {"CPU": 0}
@@ -188,6 +194,15 @@ def test_changing_the_pool_waits_for_the_last_active_lease(workers, change):
             assert loaded != active
             runtime.kill.assert_called_once_with(active[0].actors[0], no_restart=True)
         assert _shared_call(pools, runtime, plan) == loaded
+
+
+def test_new_input_type_can_reclaim_idle_workers(workers):
+    pools, runtime, _ = workers
+    [warm] = _shared_call(pools, runtime, _plan(pools, {"embed": {"concurrency": 4}}))
+    combined = _plan(pools, {"extract": {"concurrency": 2}, "embed": {"concurrency": 2}})
+    runtime.available_resources.side_effect = [{"CPU": 0}, {"CPU": 4}]
+    assert [len(stage.actors) for stage in _shared_call(pools, runtime, combined)] == [2, 2]
+    runtime.kill.assert_has_calls([call(actor, no_restart=True) for actor in warm.actors])
 
 
 def test_close_waits_for_result_handling_after_actor_work_finishes(workers):

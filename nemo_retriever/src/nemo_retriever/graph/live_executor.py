@@ -6,11 +6,10 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
-from functools import partial
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 import time
@@ -18,7 +17,6 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
-from pydantic import BaseModel
 
 from nemo_retriever.common.input_files import (
     _is_explicit_glob_path,
@@ -28,9 +26,10 @@ from nemo_retriever.common.input_files import (
 )
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources, gather_cluster_resources
 from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
-from nemo_retriever.graph.executor import _RESOURCE_RELEASE_WAIT_SECONDS, RayDataExecutor, _concurrency_target
+from nemo_retriever.graph.executor import RayDataExecutor, _concurrency_target
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Graph, Node
+from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 from nemo_retriever.operators.extract.pdf.split import PDFSplitCPUActor
 from nemo_retriever.operators.graph_ops.webhook_operator import WebhookNotifyOperator
 from nemo_retriever.operators.vdb import IngestVdbOperator
@@ -79,17 +78,19 @@ class _StageActor:
 
 @dataclass(frozen=True)
 class _StageSpec:
-    """Everything that decides whether loaded actors can serve a graph node."""
+    """A stage in a fixed pipeline and its initial resource plan."""
 
     name: str
     operator_class: type
-    arguments: object
+    extraction_mode: str | None
     actors: int
     num_cpus: float
     num_gpus: float
     batch_size: int
-    # The planner chose the actor count and GPU share, so loaded actors with others can serve this node.
-    auto_sized: bool
+
+    @property
+    def key(self) -> tuple[str | None, str, type]:
+        return self.extraction_mode, self.name, self.operator_class
 
 
 @dataclass(frozen=True, eq=False)
@@ -101,35 +102,6 @@ class _Stage:
     # limit so a long document cannot fill every actor's queue.
     pending: Counter[int] = field(default_factory=Counter)
     lock: threading.Lock = field(default_factory=threading.Lock)
-
-
-def _comparable(value: object) -> object:
-    """Snapshot operator arguments so params models and ``functools.partial`` compare by content."""
-    if isinstance(value, BaseModel):
-        # Private attributes record how API keys were given, which the model fields alone do not show.
-        return (type(value), value.model_dump(), _comparable(dict(value.__pydantic_private__ or {})))
-    if isinstance(value, partial):
-        return (value.func, _comparable(value.args), _comparable(value.keywords))
-    if isinstance(value, dict):
-        return {key: _comparable(item) for key, item in value.items()}
-    if isinstance(value, set):
-        return frozenset(value)
-    if isinstance(value, (list, tuple)):
-        return [_comparable(item) for item in value]
-    return value
-
-
-def _sets_gpu_share(node_overrides: dict[str, dict[str, Any]], *params: object) -> bool:
-    """Whether the caller set a stage's GPU share through node overrides or a params model's ``batch_tuning``."""
-    if any("num_gpus" in override for override in node_overrides.values()):
-        return True
-    for model in params:
-        tuning = getattr(model, "batch_tuning", None)
-        if tuning is not None and any(
-            value is not None for name, value in tuning.model_dump().items() if name.startswith("gpu_")
-        ):
-            return True
-    return False
 
 
 def _fits(ray: ModuleType, specs: list[_StageSpec], wait_seconds: float) -> bool:
@@ -157,6 +129,7 @@ class _LiveActorPools:
         self._leases = 0  # Calls currently using actors.
         self._waiting = 0
         self._reset = False
+        self._embedding: tuple[str | None, str | None] | None = None
 
     def _drain(self, *, requests: bool) -> None:
         """Pause new shared calls so an eviction or close cannot starve."""
@@ -212,17 +185,7 @@ class _LiveActorPools:
                     self._stop(self.stages)
 
     def close(self) -> None:
-        """Wait for active ingestion and stop all workers owned by this pool.
-
-        Returns
-        -------
-        None
-
-        Raises
-        ------
-        ray.exceptions.RayError
-            If Ray cannot stop a worker.
-        """
+        """Drain requests and stop the workers owned by this pool."""
         with self._request(shared=False):
             self._stop(self.stages)
 
@@ -234,53 +197,29 @@ class _LiveActorPools:
             for actor in stage.actors:
                 ray.kill(actor, no_restart=True)
 
-    def _reuse(self, specs: list[_StageSpec], *, any_size: bool) -> list[_Stage | None]:
-        """Pair each spec with a loaded stage that can serve it; ``any_size`` lets planner-sized stages keep theirs."""
-        idle = list(self.stages)
-        reused: list[_Stage | None] = []
-        for spec in specs:
-            for stage in idle:
-                loaded = stage.spec
-                candidate = spec
-                if any_size and spec.auto_sized:
-                    candidate = replace(spec, actors=loaded.actors, num_gpus=loaded.num_gpus)
-                if loaded == candidate:
-                    idle.remove(stage)
-                    reused.append(stage)
-                    break
-            else:
-                reused.append(None)
-        return reused
-
     def _admit(self, ray: ModuleType, specs: list[_StageSpec]) -> list[_Stage | None]:
-        """Keep compatible stages, freeing idle capacity only if the new stages need it."""
-        names = {spec.name for spec in specs}
-        # A planner-sized stage keeps the size it loaded with: the plan moves with free GPU memory and the graph.
-        reused = self._reuse(specs, any_size=True)
-        stale = [stage for stage in self.stages if stage.spec.name in names and stage not in reused]
-        missing = [spec for spec, stage in zip(specs, reused, strict=True) if stage is None]
-        if self._leases:
-            # A new input type can add its own stages without evicting active ones.
-            if not self._reset and not stale and (not missing or _fits(ray, missing, 0)):
-                return reused
+        """Use the loaded workers until a new input type needs their resources."""
+        if self._reset:
             self._drain(requests=False)
-            # Another request may have invalidated the pool while we waited.
+        loaded: dict[tuple[str | None, str, type], deque[_Stage]] = defaultdict(deque)
+        for stage in self.stages:
+            loaded[stage.spec.key].append(stage)
+        reused = [loaded[s.key].popleft() if loaded[s.key] else None for s in specs]
+        missing = [s for s, stage in zip(specs, reused, strict=True) if stage is None]
+        if not missing or _fits(ray, missing, 0):
+            return reused
+        if self._leases:
+            # Active workers cannot be retired. A failed call may also reset the pool.
+            self._drain(requests=False)
             return self._admit(ray, specs)
 
-        self._stop(stale)
-        if not missing:
-            return reused
-
-        exact = self._reuse(specs, any_size=False)
-        spare = [stage for stage in self.stages if stage not in exact]
-        if _fits(ray, missing, _RESOURCE_RELEASE_WAIT_SECONDS if spare else _RELEASE_WAIT_SECONDS):
-            return reused
-        if spare:
-            # Make room by resizing automatically sized stages to this call's plan.
-            self._stop(spare)
-            missing = [spec for spec, stage in zip(specs, exact, strict=True) if stage is None]
-            if _fits(ray, missing, _RELEASE_WAIT_SECONDS):
-                return exact
+        # A shared stage (e.g. embedding) can use a different fraction of a GPU
+        # in a larger graph. Keep the workers that already fit the new plan.
+        exact = [stage if stage and stage.spec == s else None for s, stage in zip(specs, reused, strict=True)]
+        self._stop([stage for stage in self.stages if stage not in exact])
+        missing = [s for s, stage in zip(specs, exact, strict=True) if stage is None]
+        if _fits(ray, missing, _RELEASE_WAIT_SECONDS):
+            return exact
         raise ValueError(
             f"Infeasible Ray CPU/GPU plan: free resources cannot hold live stages "
             f"{[spec.name for spec in missing]}. Reduce the requested workers or free cluster resources."
@@ -344,7 +283,7 @@ class _LiveExecutor(RayDataExecutor):
         graph: Graph,
         *,
         pools: _LiveActorPools,
-        gpu_share_set: bool = False,
+        extraction_mode: str | None = None,
         shared: bool = False,
         collect_failures: bool = False,
         **kwargs: Any,
@@ -359,8 +298,7 @@ class _LiveExecutor(RayDataExecutor):
         for name, override in self._node_overrides.items():
             if name not in self._auto_concurrency_nodes and isinstance(override.get("concurrency"), tuple):
                 override["concurrency"] = _concurrency_target(override["concurrency"])
-        # A planner-sized stage keeps its loaded size only while the caller sets no GPU share for any stage.
-        self._planner_sized_nodes: Collection[str] = () if gpu_share_set else self._auto_concurrency_nodes
+        self._extraction_mode = extraction_mode
 
     @staticmethod
     def _plan_resources(ray: ModuleType) -> ClusterResources:
@@ -374,16 +312,26 @@ class _LiveExecutor(RayDataExecutor):
         specs = []
         for node in nodes:
             overrides = self._node_overrides.get(node.name, {})
+            mode = self._extraction_mode
+            if isinstance(node.operator, _BatchEmbedActor):
+                # Share the model across input types. A moving Hub revision must
+                # never label previously loaded weights with a new sink identity.
+                mode = None
+                params = node.operator_kwargs["params"]
+                model = (params.embed_model_name or params.model_name, params.embed_model_revision)
+                with self._pools.lock:
+                    if self._pools._embedding is not None and self._pools._embedding != model:
+                        raise ValueError("Embedding model changed. Redeploy the live pipeline with a pinned revision.")
+                    self._pools._embedding = model
             specs.append(
                 _StageSpec(
                     name=node.name,
                     operator_class=node.operator_class,
-                    arguments=_comparable(node.operator_kwargs),
+                    extraction_mode=mode,
                     actors=_concurrency_target(overrides.get("concurrency", 1)),
                     num_cpus=overrides.get("num_cpus", self._default_num_cpus),
                     num_gpus=self._scheduled_num_gpus(node, overrides, cluster.total_gpu_count()),
                     batch_size=self._node_batch_size(node, overrides),
-                    auto_sized=node.name in self._planner_sized_nodes,
                 )
             )
         return specs

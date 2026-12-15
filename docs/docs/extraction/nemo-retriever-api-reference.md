@@ -844,15 +844,12 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 #### Keep models loaded between ingest calls { #live-run-mode }
 
-Use `run_mode="live"` for repeated ingestion. The first call starts Ray
-workers for the required stages. Later calls on the same ingestor can reuse
-those workers and their loaded models. Use `batch` for a single large job or
-when you need to release GPU memory after every call.
+Configure a live ingestor before the first `.ingest()` call. Then change
+only the inputs. Each call starts the Ray workers it needs and reuses
+loaded models when possible. To share workers across processes,
+[deploy the pipeline over HTTP](#live-deployment).
 
-To share workers across processes, [deploy the pipeline over HTTP](#live-deployment).
-Setting `ray_address` selects a Ray cluster. Each live ingestor owns its workers.
-
-The following example ingests two sets of files on the same workers and then releases them.
+This example processes two sets of PDFs with the same pipeline.
 
 ```python
 from nemo_retriever import create_ingestor
@@ -865,35 +862,27 @@ finally:
     ingestor.close()
 ```
 
-When you reuse a live ingestor, the following limits apply.
+To change stages, models, or resource settings, create a new ingestor.
+Changing stages after the first call raises `ValueError`. Calling `close()`
+waits for active calls and stops the workers. The next call starts workers
+with the same configuration.
 
-- Choose one of `files()`, `texts()`, or `buffers()` per call. Submit files that require different extraction graphs in separate calls. Live mode rejects `urls()`.
-- Live mode rejects video graphs that deduplicate frame text or fuse audio with frames.
-- Direct `.ingest()` calls on the same ingestor run one at a time. Wait for the call to finish before changing inputs or stages. Results list rows in completion order.
+The following rules apply to live ingestion.
+
+- Wait for each direct `.ingest()` call to finish before changing inputs. Results follow completion order.
+- Submit files that require different extraction graphs in separate calls. Live mode rejects `.urls()` and video graphs that deduplicate frame text or fuse audio with frames.
 - With `error_policy="raise"` and `return_failures=False`, live mode checks each batch for [remote stage errors](#what-the-raise-error-policy-covers) before upload.
-- If the record iterator fails during a streaming upload, the database preserves writes from earlier calls and commits nothing from the current call. LanceDB can report a finalization error after committing the data.
-- Workers reserve resources between calls. PyTorch can retain freed GPU memory in its cache. `close()` waits for active ingestion and stops the workers. A later call starts new workers.
+- If record generation fails during a streaming LanceDB upload, the table retains earlier writes and excludes the failed upload. Finalization errors can occur after a commit.
 
-Live mode plans stages from the total CPUs and GPUs in the Ray cluster.
-A `(min, max)` concurrency setting starts `max` workers. Stage sizes stay
-fixed during a call. Changing stage parameters or explicit tuning restarts
-the affected workers.
+Workers reserve resources between calls. PyTorch can cache freed GPU memory.
+Live mode can release idle workers for a different input type. It allows
+15 minutes for worker startup before raising `TimeoutError`. Some models
+load on first inference.
 
-Batch and live modes use the same stage batch sizes. For example, set
-`node_overrides={"NemotronParseActor": {"batch_size": 7}}` to send up to
-7 rows per call to Parse. The general `GraphIngestor(batch_size=...)` value
-is a fallback. Parse has its own stage default.
-
-Automatically sized stages can keep their worker count and GPU share across
-calls. If you set a GPU share for any stage, all stages follow the new plan.
-When resources run short, live mode releases unused or differently sized
-stages. If the plan still does not fit, it raises `ValueError` before starting
-new workers.
-
-Live mode allows 15 minutes to schedule and initialize new workers,
-including any models they load during startup. If startup times out, the
-ingestor stops the new workers and raises `TimeoutError`. Some models load
-later, during the first inference call.
+Batch and live modes use the same stage batch sizes. Stage defaults take
+precedence over `GraphIngestor(batch_size=...)`. To send up to 7 rows per
+Parse call, pass `node_overrides={"NemotronParseActor": {"batch_size": 7}}`
+to `create_ingestor()`.
 
 #### Choose whether to return result rows { #return-ingest-results }
 
@@ -940,17 +929,15 @@ configuration and raises `ValueError` otherwise.
 
 ### Deploy a live pipeline over HTTP { #live-deployment }
 
-Use `create_app()` when several clients need the same ingestion pipeline.
-The server owns the [live ingestor](#live-run-mode) and closes its workers
-at shutdown. Each client supplies its own inputs and receives only its own
-results. All clients share the pipeline settings and any configured storage.
-For a LanceDB pipeline that accumulates writes, use
-`vdb_upload(vdb_kwargs={"overwrite": False})`. By default, a new upload
-replaces the table.
+Configure a [live ingestor](#live-run-mode) on the server. Calling
+`create_app()` fixes the stages, models, and storage destination for all
+clients. Each client sends its own inputs and receives its own results.
+To change the pipeline, redeploy with a new ingestor. For a custom Hub
+embedding model, pin `embed_model_revision` so later calls resolve the same
+weights. Live mode rejects a change in the resolved model or revision.
 
-Set `LIVE_API_KEY` to the same secret in the server and client environments
-for this example. Save the following code as `deployment.py`. Configure
-the stages on the server and leave the input sources empty.
+Save the following code as `deployment.py`. Leave the pipeline inputs empty.
+Set `LIVE_API_KEY` to the same secret on the server and each client.
 
 ```python
 import os
@@ -983,22 +970,23 @@ result = client.ingest(texts=["Hello from a live client."])
 print(result["text"].tolist())
 ```
 
-To upload a local file, call `client.ingest(files=["./example.pdf"])`.
-The client sends file contents, so the server does not need access to
-your file system. Send text and files in separate requests. Use distinct
-filenames within each request. If files require different extraction graphs,
-send them in separate requests. Uploaded files use source identifiers such
-as `upload://example.pdf`.
+To upload a local file, call `client.ingest(files=["./Report [final].pdf"])`.
+The client sends the contents and the literal filename. The server identifies
+this file as `upload://Report [final].pdf`. Use distinct filenames within a
+request. Send text and files separately. Group files by extraction graph.
 
-`LiveClient` uses a 900-second HTTP timeout by default. To allow more
-time for a first call, pass `timeout=1800` to `LiveClient()`. The HTTP
-timeout is independent of the worker startup timeout. A client timeout
-can leave a write running. Check the destination before retrying.
+`LiveClient` defaults to a 900-second timeout. Pass `timeout=1800` to allow
+more time for the first request. A write can continue after a timeout.
+Check the destination before retrying.
 
 You can also use the HTTP endpoints directly.
 
 - `GET /v1/health` checks that the HTTP server responds. It can return HTTP `200` before workers load or while the server is at capacity. To check pipeline readiness, submit a representative input and verify the result.
-- `POST /v1/ingest` accepts repeated `texts` form fields or `files` uploads. Send the key in the `Authorization: Bearer <key>` header.
+- `POST /v1/ingest` accepts repeated `texts` form fields or `files` uploads. Every ingest request requires `Authorization: Bearer <key>`, including when another application mounts the live app.
+
+If you mount the live app inside another FastAPI application, start the
+request queue by entering `async with app.router.lifespan_context(app)`
+in the parent application's lifespan and keep it open until shutdown.
 
 The JSON response contains column names in `columns` and result objects
 in `rows`. The client reconstructs a DataFrame with the
@@ -1006,18 +994,12 @@ in `rows`. The client reconstructs a DataFrame with the
 for eligible vector database uploads. Extracted rows include available
 embeddings and omit raw image payloads.
 
-The server returns HTTP `422` for incompatible file combinations. With
-the default `error_policy="raise"`, the
-[PDF graph](#what-the-raise-error-policy-covers) also returns `422`
-when PDFium cannot read the uploaded PDF. If a graph fails
-unexpectedly, the server logs the traceback and returns HTTP `500` to
-each affected client.
-
-Check the returned rows for [stage errors](#row-level-error-payloads) even
-when the server returns HTTP `200`. These rows can include extraction
-errors for individual pages of a readable PDF. For structured errors, the live HTTP
-response retains `stage` and `type` when available. It omits worker exception
-messages and tracebacks.
+The server returns HTTP `422` for incompatible file combinations and, by
+default, [unreadable PDFs](#what-the-raise-error-policy-covers). Unexpected
+graph failures return HTTP `500`. Check the rows for
+[stage errors](#row-level-error-payloads) even on HTTP `200`. The server
+returns `stage` and `type` when available and omits worker exception messages
+and tracebacks.
 
 #### Configure request limits and batching
 
@@ -1025,31 +1007,23 @@ For concurrent processing, use `.extract()` with optional `.embed()`,
 `error_policy="raise"`, and no source mappings. Keep `text_column="text"`
 and avoid `path` or `metadata` as the embedding output column.
 
-The server can run up to eight compatible pipeline calls at a time.
-The following inputs share this limit.
+The server can run up to eight compatible calls at a time.
 
-- **One nonblank text per request.** Use the default extraction mode or `extraction_mode="text"`. For read-only pipelines, the server can combine consecutive text requests into one call. Each client waits for the whole batch and receives its own results with the source identifier `inline://00000000`.
-- **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. Each PDF runs in its own call without waiting for a batch to fill. Separate requests can use the same filename.
+- **One nonblank text per request.** Use the default extraction mode, `extraction_mode="text"`, or `extraction_mode="auto"`. The server can batch consecutive read-only requests. Each client receives its own rows with source identifier `inline://00000000`.
+- **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. Each PDF runs independently. Separate requests can use the same filename.
 
-To append results from either input type to a local LanceDB table, end the
-pipeline with `.vdb_upload(vdb_kwargs={"overwrite": False})` and omit
-`stream_operation_id`. The server can prepare records concurrently for
-requests that each contain one nonblank text or one PDF. Each append uses
-a separate pipeline call and write, even when text batching is enabled.
+For local LanceDB, use `.vdb_upload(vdb_kwargs={"overwrite": False})` to
+append results. The default replaces the table. Omit `stream_operation_id`.
+It identifies a single write, so `create_app()` rejects a fixed value.
 
-If the serialized records for one append exceed 8 MiB, the server moves the
-entire set to a private temporary file. Reserve enough temporary disk space
-for concurrent appends. LanceDB holds the table lock while it reads back
-the prepared records and writes them to the table. A later request can
-commit first.
+The server prepares each append independently and writes to the table
+one request at a time. A short upload can finish before an earlier large
+upload. Reserve temporary disk space for concurrent appends that exceed
+8 MiB of serialized records each.
 
-When resources allow, the server can start additional workers while other
-calls run. Before replacing workers, it waits for active calls to release them.
-
-The server processes all other requests one at a time, including requests
-with multiple inputs, other file types, or additional stages such as webhooks.
-This also applies to table overwrites, writes to remote or service tables,
-and uploads with `stream_operation_id`.
+The server processes other requests one at a time, including requests with
+multiple inputs, other file types, webhooks, table overwrites, or writes to
+remote or service tables.
 
 Pass the following keyword arguments to `create_app()` to tune the deployment.
 Use positive integers for these settings. Only `batch_wait_ms` also accepts
