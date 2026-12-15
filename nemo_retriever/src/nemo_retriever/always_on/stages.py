@@ -14,6 +14,7 @@ many sessions share one call, and a large document cannot hold a small one behin
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -43,6 +44,7 @@ REQ = "_req"
 Method = Literal["run", "passages", "queries"]
 Embedding = Literal["passages", "queries"]
 Pending = tuple[pd.DataFrame, "asyncio.Future[pd.DataFrame]"]
+LOG = logging.getLogger(__name__)
 CALL_TIMEOUT_S = 600.0  # a call this slow means its actor is stuck restarting
 
 
@@ -113,7 +115,10 @@ class Stage:
         return any(self._dead) or stopped
 
     async def __call__(self, frame: pd.DataFrame, request: object) -> pd.DataFrame:
-        self._serving = self._serving or [asyncio.create_task(self._serve(i)) for i in range(len(self._slots))]
+        if not self._serving:
+            self._serving = [asyncio.create_task(self._serve(i)) for i in range(len(self._slots))]
+            for task in self._serving:
+                task.add_done_callback(_log_stop)
         future: asyncio.Future[pd.DataFrame] = asyncio.get_running_loop().create_future()
         async with self._changed:
             self._waiting.setdefault(request, deque()).append((frame, future))
@@ -249,3 +254,8 @@ def plan_pdf_stages(extract_params: ExtractParams, embed_params: EmbedParams) ->
         )
         for node in nodes
     ]
+
+
+def _log_stop(task: asyncio.Task[None]) -> None:
+    if not task.cancelled() and (error := task.exception()):
+        LOG.error("stage worker stopped; /health now returns 503", exc_info=error)

@@ -69,5 +69,7 @@ Saving an existing `key` replaces that row. Uploading a PDF again with the same 
 - A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and runs the lost calls once more. Each crashing document reloads that stage's model up to 4 times, so repeated crashing uploads slow every session down.
 - No MCP endpoint yet; agents call REST.
 - Pages that fail extraction are dropped from the document's rows without being reported.
+- A call past the 600 s timeout keeps running on its actor, so retries queue behind it. `/health` is already 503 by then.
+- No connection cap: requests over `--max-requests` get a cheap 503, but slow uploads each hold a connection. Bind to localhost or put a proxy in front.
 - A search that races a delete of the same store can return an empty result or a 500.
 - A text key such as `a.pdf#0` in the same request as the PDF `a.pdf` collides with its page key and fails the request.

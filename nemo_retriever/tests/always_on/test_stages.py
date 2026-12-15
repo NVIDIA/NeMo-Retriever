@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 import ray
 
+from nemo_retriever.always_on import stages
 from nemo_retriever.always_on.stages import Live, StagePlan
 from tests.always_on.fake_ops import Empty, Split, Upper
 
@@ -128,3 +129,11 @@ def test_empty_and_untagged_outputs_and_cancelled_callers_keep_every_slot_servin
         assert (await asyncio.wait_for(empty.run(rows("again")), 5)).empty
 
     asyncio.run(main())
+
+
+def test_a_stuck_call_fails_its_request_and_marks_the_stage_unhealthy(cluster, monkeypatch):
+    live = Live([plan(Upper, 1)])
+    monkeypatch.setattr(stages, "CALL_TIMEOUT_S", 0.001)
+    with pytest.raises(TimeoutError):
+        asyncio.run(live.run(rows("slow")))
+    assert not live.healthy()
