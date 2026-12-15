@@ -778,7 +778,7 @@ The server exposes the following two tools.
 
 Keys are stored exactly as given. Facts persist in the directory or URI that you pass, so a restarted server keeps them. Use the same embedding model for a directory every time. A model with a different vector size fails at startup, but a different model with the same vector size is not detected and makes search results wrong.
 
-The server embeds on the local GPU when one is available. Otherwise, it calls the hosted NVIDIA embedding endpoint with the `NVIDIA_API_KEY` environment variable. To choose the model or endpoint, pass `--model-name` or `--embed-invoke-url`. Each hosted embedding request times out after 20 seconds. A `save` that takes longer than 45 seconds or a `search` that takes longer than 30 seconds returns a tool error, so the agent does not wait on a stalled call. A save that times out can still finish afterward.
+The server embeds on the local GPU when one is available. Otherwise, it calls the hosted NVIDIA embedding endpoint with the `NVIDIA_API_KEY` environment variable. To choose the model or endpoint, pass `--model-name` or `--embed-invoke-url`. A `save` or `search` that takes longer than 45 seconds returns a tool error, so the agent does not wait on a stalled call. The same limit applies to each hosted embedding request. On a slow or unreliable network, raise it with `--timeout-s`. A save that times out can still finish afterward.
 
 A fact longer than the embedding model's input limit, or a query longer than `EmbedParams.query_max_length` (128 tokens by default), returns an error rather than being split.
 

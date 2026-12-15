@@ -186,10 +186,9 @@ def test_slow_save_returns_a_tool_error(tmp_path: Path, monkeypatch: pytest.Monk
         return "late"
 
     monkeypatch.setattr(mem, "save", slow_save)
-    monkeypatch.setattr(memory, "SAVE_TIMEOUT_S", 0.05)
 
     with pytest.raises(ToolError, match="did not finish save"):
-        call(create_server(mem), "save", text="slow fact")
+        call(create_server(mem, timeout_s=0.05), "save", text="slow fact")
 
 
 def test_cli_registers_memory_serve() -> None:

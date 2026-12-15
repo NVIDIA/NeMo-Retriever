@@ -32,9 +32,7 @@ if TYPE_CHECKING:
 
 TABLE = "memory"
 MAX_TOP_K = 20
-SAVE_TIMEOUT_S = 45.0
-SEARCH_TIMEOUT_S = 30.0
-EMBED_REQUEST_TIMEOUT_S = 20.0
+TIMEOUT_S = 45.0
 COMPACT_EVERY = 100  # each save adds a LanceDB fragment; compacting keeps search from scanning thousands of them
 
 Embed = Callable[[str], list[float]]
@@ -173,8 +171,11 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
         raise
 
 
-def create_server(memory: Memory) -> FastMCP:
-    """Serve ``memory`` as the MCP tools ``save`` and ``search``, plus a ``/health`` route."""
+def create_server(memory: Memory, timeout_s: float = TIMEOUT_S) -> FastMCP:
+    """Serve ``memory`` as the MCP tools ``save`` and ``search``, plus a ``/health`` route.
+
+    A save or search that takes longer than ``timeout_s`` returns a tool error instead of stalling the agent.
+    """
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
     from starlette.requests import Request
@@ -182,7 +183,7 @@ def create_server(memory: Memory) -> FastMCP:
 
     mcp = FastMCP("nemo-retriever-memory")
 
-    async def bounded(name: str, timeout_s: float, call: Callable[[], R]) -> R:
+    async def bounded(name: str, call: Callable[[], R]) -> R:
         try:
             return await asyncio.wait_for(asyncio.to_thread(call), timeout_s)
         except TimeoutError:
@@ -198,7 +199,7 @@ def create_server(memory: Memory) -> FastMCP:
         saving again with the same key replaces the old version.
         Without a key, saving the same text again keeps a single copy of the fact.
         """
-        return {"key": await bounded("save", SAVE_TIMEOUT_S, lambda: memory.save(text, key))}
+        return {"key": await bounded("save", lambda: memory.save(text, key))}
 
     @mcp.tool(annotations={"readOnlyHint": True})
     async def search(query: str, top_k: int = 10) -> list[Hit]:
@@ -207,7 +208,7 @@ def create_server(memory: Memory) -> FastMCP:
         top_k is at most 20. When hits disagree, the one with the later saved_at, then the higher seq, is newer.
         """
         limit = max(1, min(top_k, MAX_TOP_K))
-        return await bounded("search", SEARCH_TIMEOUT_S, lambda: memory.search(query, limit))
+        return await bounded("search", lambda: memory.search(query, limit))
 
     @mcp.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> JSONResponse:
@@ -233,12 +234,13 @@ def serve(
     embed_invoke_url: str | None = typer.Option(
         None, help="Hosted embedding endpoint. Omit it to embed on the local GPU, when one is available."
     ),
+    timeout_s: float = typer.Option(
+        TIMEOUT_S, "--timeout-s", min=1.0, help="Seconds before a save, search, or hosted embedding request fails."
+    ),
 ) -> None:
     """Serve the save and search MCP tools over streamable HTTP."""
-    params = EmbedParams(
-        model_name=model_name, embed_invoke_url=embed_invoke_url, request_timeout_s=EMBED_REQUEST_TIMEOUT_S
-    )
+    params = EmbedParams(model_name=model_name, embed_invoke_url=embed_invoke_url, request_timeout_s=timeout_s)
     # uvicorn re-raises SIGTERM after shutdown; a KeyboardInterrupt lets the local model unload and free the GPU.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with open_memory(uri, params) as memory, contextlib.suppress(KeyboardInterrupt):
-        create_server(memory).run(transport="http", host=host, port=port)
+        create_server(memory, timeout_s).run(transport="http", host=host, port=port)
