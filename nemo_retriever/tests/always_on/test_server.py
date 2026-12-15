@@ -60,12 +60,13 @@ def _pdf(pages: int) -> str:
 def serve(tmp_path: Path):
     running = []
 
-    def start(max_inflight: int = 256, max_request_bytes: int = 1 << 20) -> str:
+    def start(max_inflight: int = 256, max_request_bytes: int = 1 << 20, max_inflight_bytes: int = 4 << 20) -> str:
         settings = Settings(
             root=tmp_path,
             tokens={"tokA": "alice", "tokB": "bob"},
             max_inflight=max_inflight,
             max_request_bytes=max_request_bytes,
+            max_inflight_bytes=max_inflight_bytes,
         )
         app = create_app(settings, Models(graph=FakeGraph(), dim=DIM))
         with socket.socket() as s:
@@ -112,11 +113,6 @@ def test_rest_isolation_upsert_documents_delete(serve):
 
         hits = c.post("/v1/stores/s1/search", headers=A, json={"query": "cat mat"}).json()
         assert hits[0]["text"] == "the cat sat on the mat" and all("bob" not in h["text"] for h in hits)
-        stores = {
-            h["store"]
-            for h in c.post("/v1/stores/s1/search", headers=A, json={"query": "dogs", "extra_stores": ["s2"]}).json()
-        }
-        assert stores == {"s1", "s2"}
 
         c.post(
             "/v1/stores/s1/items",
@@ -148,6 +144,8 @@ def test_rest_isolation_upsert_documents_delete(serve):
             },
         )
         assert bad.status_code == 422 and "cut.pdf" in bad.json()["detail"]
+        same_name = [{"type": "document", "filename": "a.pdf", "data_b64": _pdf(1)}] * 2
+        assert c.post("/v1/stores/s3/items", headers=A, json={"items": same_name}).status_code == 422
         assert c.post("/v1/stores/s3/search", headers=A, json={"query": "not saved"}).json() == []
         assert c.post("/v1/stores/bad%2Fname/search", headers=A, json={"query": "x"}).status_code in (404, 422)
 
@@ -172,9 +170,9 @@ def test_overload_is_429_not_queueing(serve):
 
 
 def test_oversized_body_is_413_with_or_without_content_length(serve):
-    url = serve(max_request_bytes=4096)
-    body = json.dumps({"items": [{"type": "document", "filename": "big.pdf", "data_b64": _pdf(40)}]}).encode()
-    assert len(body) > 4096
+    url = serve(max_request_bytes=8192)
+    body = json.dumps({"items": [{"type": "document", "filename": "big.pdf", "data_b64": _pdf(80)}]}).encode()
+    assert len(body) > 8192
     headers = A | {"content-type": "application/json"}
     with httpx.Client(base_url=url) as c:
         assert c.post("/v1/stores/s1/items", headers=headers, content=body).status_code == 413
@@ -183,6 +181,10 @@ def test_oversized_body_is_413_with_or_without_content_length(serve):
         chunked = c.post("/v1/stores/s1/items", headers=headers, content=iter([body[:3000], body[3000:]]))
         assert chunked.status_code == 413
         assert c.post("/v1/stores/s1/search", headers=A, json={"query": "x"}).status_code == 200
+    half = json.dumps({"items": [{"type": "document", "filename": "mid.pdf", "data_b64": _pdf(40)}]}).encode()
+    assert 4096 < len(half) <= 8192
+    tight = serve(max_request_bytes=8192, max_inflight_bytes=4096)
+    assert httpx.post(f"{tight}/v1/stores/s1/items", headers=headers, content=half).status_code == 429
 
 
 def test_mcp_save_search_isolation(serve):

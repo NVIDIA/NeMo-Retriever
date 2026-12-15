@@ -41,10 +41,10 @@ The server binds `127.0.0.1` by default. Expose it through a TLS-terminating pro
 | Route | Body | Returns |
 |---|---|---|
 | `POST /v1/stores/{store}/items` | `items`: 1–64 of `{"type": "text", "text", "key"?}` or `{"type": "document", "filename", "data_b64"}` | `keys` saved. Text without a `key` is keyed by its hash; document pages are keyed `filename#i`. |
-| `POST /v1/stores/{store}/search` | `query`, `top_k` (1–50, default 10), `extra_stores` (other stores of the same owner) | Hits, nearest first |
+| `POST /v1/stores/{store}/search` | `query`, `top_k` (1–50, default 10) | Hits (`key`, `text`, `source`, `distance`), nearest first |
 | `DELETE /v1/stores/{store}` | — | `204` |
 | `/mcp` | Streamable HTTP. Send the bearer token and an `X-Store` header. | `save` and `search` tools |
-| `GET /health` | — | `200`, or `503` once a stage has stopped serving. No token needed. |
+| `GET /health` | — | `200`, or `503` once Ray stops restarting an actor of any stage. No token needed. |
 
 Saving an existing `key` replaces that row. Uploading a document again with the same filename replaces its
 `filename#i` rows. If the new version has fewer pages, its trailing rows from the old version remain.
@@ -55,12 +55,12 @@ Saving an existing `key` replaces that row. Uploading a document again with the 
 |---|---|
 | `401` | Missing or unknown bearer token. Sent before the body is read or an MCP session opens. |
 | `413` | The body is over `--max-request-bytes` (default 256 MiB, about 190 MB of PDF after base64). Sent before the body is buffered, with or without `Content-Length`. |
-| `422` | Malformed body, or a document that is not valid base64 or not a readable PDF. Nothing from that request is stored. |
-| `429` | `--max-inflight` requests (default 256) are already running. Sent at once with `Retry-After: 1`; the request is not queued. |
+| `422` | Malformed body, two documents with the same filename, or a document that is not valid base64 or not a readable PDF. Nothing from that request is stored. |
+| `429` | `--max-inflight` requests (default 256) are running, or their bodies already hold `--max-inflight-bytes` (default 4 GiB). Sent at once with `Retry-After: 1`; the request is not queued. |
 
 ## Known gaps
 
 - One GPU and one process per data root. Store locks and open tables live in that process.
-- Ray restarts a dead actor up to 3 times. Requests in flight on it fail, and the client retries.
+- Ray restarts a dead actor up to 3 times and retries its calls, then `/health` turns `503`.
+- A failed stage call is retried one request at a time, so one bad document fails only its own request.
 - Pages that fail extraction are dropped from the document's rows without being reported.
-- Admission counts requests, not bytes.
