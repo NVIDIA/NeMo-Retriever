@@ -4,8 +4,8 @@
 
 import time
 
-import numpy as np
 import pandas as pd
+import torch
 
 from nemo_retriever.operators.abstract_operator import AbstractOperator
 from nemo_retriever.operators.gpu_operator import GPUOperator
@@ -27,10 +27,10 @@ class Split(AbstractOperator):
 
 class _Model:
     def embed(self, texts):
-        return np.array([[len(t), 0.0] for t in texts])
+        return torch.tensor([[len(t), 0.0] for t in texts], dtype=torch.bfloat16)
 
     def embed_queries(self, texts):
-        return np.array([[len(t), 1.0] for t in texts])
+        return torch.tensor([[len(t), 1.0] for t in texts], dtype=torch.bfloat16)
 
 
 class Upper(AbstractOperator, GPUOperator):

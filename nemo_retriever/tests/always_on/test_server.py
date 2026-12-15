@@ -5,6 +5,7 @@
 import asyncio
 import base64
 import hashlib
+import io
 import socket
 import threading
 import time
@@ -13,6 +14,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pandas as pd
+import pypdfium2 as pdfium
 import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -36,8 +38,17 @@ class FakeGraph:
     queries = passages
 
     async def run(self, frame: pd.DataFrame) -> pd.DataFrame:
-        text = frame["bytes"][0].decode()
-        return pd.DataFrame({"text": text.split("|"), "embedding": [_vec(t) for t in text.split("|")]})
+        texts = [f"page {i}" for i in range(len(pdfium.PdfDocument(frame["bytes"][0])))]
+        return pd.DataFrame({"text": texts, "embedding": [_vec(t) for t in texts]})
+
+
+def _pdf(pages: int) -> str:
+    doc = pdfium.PdfDocument.new()
+    for _ in range(pages):
+        doc.new_page(200, 200)
+    out = io.BytesIO()
+    doc.save(out)
+    return base64.b64encode(out.getvalue()).decode()
 
 
 def _serve(tmp_path: Path, max_inflight: int = 256) -> str:
@@ -69,7 +80,7 @@ def test_rest_isolation_upsert_documents_delete(tmp_path):
                     {
                         "type": "document",
                         "filename": "a.pdf",
-                        "data_b64": base64.b64encode(b"page one|page two").decode(),
+                        "data_b64": _pdf(2),
                     },
                 ]
             },
@@ -97,6 +108,19 @@ def test_rest_isolation_upsert_documents_delete(tmp_path):
         assert (
             c.post("/v1/stores/s1/items", headers=A, json={"items": [{"type": "pdf", "text": "x"}]}).status_code == 422
         )
+        truncated = base64.b64encode(base64.b64decode(_pdf(2))[:150]).decode()
+        bad = c.post(
+            "/v1/stores/s3/items",
+            headers=A,
+            json={
+                "items": [
+                    {"type": "text", "text": "not saved"},
+                    {"type": "document", "filename": "cut.pdf", "data_b64": truncated},
+                ]
+            },
+        )
+        assert bad.status_code == 422 and "cut.pdf" in bad.json()["detail"]
+        assert c.post("/v1/stores/s3/search", headers=A, json={"query": "not saved"}).json() == []
         assert c.post("/v1/stores/bad%2Fname/search", headers=A, json={"query": "x"}).status_code in (404, 422)
 
         assert c.delete("/v1/stores/s1", headers=A).status_code == 204

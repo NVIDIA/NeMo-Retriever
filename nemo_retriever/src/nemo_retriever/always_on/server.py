@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -23,7 +24,9 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers
 import lancedb
+import numpy as np
 import pandas as pd
+import pypdfium2 as pdfium
 import pyarrow as pa
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError
@@ -116,6 +119,7 @@ class Stores:
         self._root, self._schema = root, _schema(dim)
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._writes: dict[tuple[str, str], int] = {}
+        self._tables: dict[tuple[str, str], lancedb.table.Table] = {}
 
     def _db(self, owner: str) -> lancedb.DBConnection:
         return lancedb.connect(self._root / owner)
@@ -127,32 +131,56 @@ class Stores:
             compact = self._writes[name] % self.COMPACT_EVERY == 0
             await asyncio.to_thread(self._add, owner, store, rows, compact)
 
+    def _table(self, owner: str, store: str, create: bool) -> lancedb.table.Table | None:
+        name = (owner, store)
+        if name not in self._tables:
+            db = self._db(owner)
+            if create:
+                self._tables[name] = db.create_table(store, schema=self._schema, exist_ok=True)
+            elif store in db.list_tables().tables:
+                self._tables[name] = db.open_table(store)
+        return self._tables.get(name)
+
     def _add(self, owner: str, store: str, rows: list[dict[str, object]], compact: bool) -> None:
-        table = self._db(owner).create_table(store, schema=self._schema, exist_ok=True)
+        table = self._table(owner, store, create=True)
+        columns = {name: [row[name] for row in rows] for name in ("key", "text", "source", "saved_at")}
+        width = self._schema.field("vector").type.list_size
+        vectors = np.asarray([row["vector"] for row in rows], dtype=np.float32).reshape(-1)
+        columns["vector"] = pa.FixedSizeListArray.from_arrays(pa.array(vectors), width)
         table.merge_insert("key").when_matched_update_all().when_not_matched_insert_all().execute(
-            pa.Table.from_pylist(rows, self._schema)
+            pa.table(columns, schema=self._schema)
         )
         if compact:
             table.optimize(cleanup_older_than=self.KEEP_VERSIONS_FOR)
 
-    async def search(self, owner: str, stores: list[str], vector: list[float], top_k: int) -> list[Hit]:
+    async def search(self, owner: str, stores: list[str], vector: np.ndarray, top_k: int) -> list[Hit]:
         return await asyncio.to_thread(self._search, owner, stores, vector, top_k)
 
-    def _search(self, owner: str, stores: list[str], vector: list[float], top_k: int) -> list[Hit]:
-        db = self._db(owner)
-        existing = set(db.list_tables().tables)
+    def _search(self, owner: str, stores: list[str], vector: np.ndarray, top_k: int) -> list[Hit]:
+        tables = [(store, self._table(owner, store, create=False)) for store in stores]
         hits = [
             Hit(store=store, distance=row["_distance"], **{k: row[k] for k in ("key", "text", "source")})
-            for store in stores
-            if store in existing
-            for row in db.open_table(store).search(vector).limit(top_k).to_list()
+            for store, table in tables
+            if table is not None
+            for row in table.search(vector).limit(top_k).select(["key", "text", "source"]).to_list()
         ]
         return sorted(hits, key=lambda hit: hit.distance)[:top_k]
 
     async def delete(self, owner: str, store: str) -> None:
         self._writes.pop((owner, store), None)
         async with self._locks.pop((owner, store), asyncio.Lock()):
+            self._tables.pop((owner, store), None)
             await asyncio.to_thread(self._db(owner).drop_table, store, ignore_missing=True)
+
+
+def _readable_pdf(item: DocumentItem) -> bytes:
+    """Reject unreadable uploads before they take pipeline capacity; the graph would return them as zero rows."""
+    try:
+        data = base64.b64decode(item.data_b64, validate=True)
+        pdfium.PdfDocument(data).close()
+    except (binascii.Error, pdfium.PdfiumError) as error:
+        raise HTTPException(422, f"{item.filename}: not a readable PDF ({error}).") from None
+    return data
 
 
 def _key(item: TextItem) -> str:
@@ -190,15 +218,15 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
         async with slots:
             return await call
 
-    async def embed(texts: list[str], *, query: bool) -> list[list[float]]:
+    async def embed(texts: list[str], *, query: bool) -> list[np.ndarray]:
         out = await (models.graph.queries if query else models.graph.passages)(pd.DataFrame({"text": texts}))
-        return [[float(x) for x in vector] for vector in out["vector"]]
+        return list(out["vector"])
 
-    async def extract(item: DocumentItem) -> pd.DataFrame:
-        frame = pd.DataFrame([{"bytes": base64.b64decode(item.data_b64), "path": item.filename}])
-        return await models.graph.run(frame)
+    async def extract(filename: str, data: bytes) -> pd.DataFrame:
+        return await models.graph.run(pd.DataFrame([{"bytes": data, "path": filename}]))
 
     async def add(who: str, store: str, body: AddRequest) -> AddResponse:
+        documents = [(item.filename, _readable_pdf(item)) for item in body.items if isinstance(item, DocumentItem)]
         texts = [item for item in body.items if isinstance(item, TextItem)]
         vectors = await embed([item.text for item in texts], query=False) if texts else []
         now = time.time()
@@ -206,11 +234,9 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
             {"key": _key(item), "text": item.text, "source": "text", "saved_at": now, "vector": vector}
             for item, vector in zip(texts, vectors)
         ]
-        documents = [item for item in body.items if isinstance(item, DocumentItem)]
-        for item, frame in zip(documents, await asyncio.gather(*(extract(item) for item in documents))):
+        for (filename, _), frame in zip(documents, await asyncio.gather(*(extract(*doc) for doc in documents))):
             rows += [
-                {"key": f"{item.filename}#{i}", "text": str(text), "source": item.filename, "saved_at": now}
-                | {"vector": list(vector)}
+                {"key": f"{filename}#{i}", "text": str(text), "source": filename, "saved_at": now} | {"vector": vector}
                 for i, (text, vector) in enumerate(zip(frame["text"], frame["embedding"]))
                 if hasattr(vector, "__len__")  # rows the embedder skipped, e.g. empty text, carry no vector
             ]
@@ -270,7 +296,7 @@ def load_models(embed_model: str | None) -> Models:
     from nemo_retriever.common.params.models import EmbedParams, ExtractParams
     from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 
-    from nemo_retriever.always_on.stages import Live, plan_pdf_stages
+    from live import Live, plan_pdf_stages
 
     ray = ensure_local_ray_runtime()
     live = Live(ray, plan_pdf_stages(ray, ExtractParams(), EmbedParams(model_name=embed_model)))
