@@ -4,12 +4,13 @@
 
 """Webhook policy and transport agree on permitted destinations and effort."""
 
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.response import HTTPResponse
 
 from nemo_retriever.common.policy import PipelineOverridesPolicy, PolicyError, SinkUrlAllowlist, validate_pipeline_spec
 from nemo_retriever.common.schemas.pipeline_spec import PipelineSpec
@@ -71,6 +72,22 @@ def test_path_prefix_keeps_its_configured_separators():
         _validate("http://allowed.example/allowed/action", prefix)
 
 
+def test_idna_matching_uses_the_http_transport_hostname():
+    from requests import Request
+
+    assert Request("POST", "https://faß.de/hooks").prepare().url == "https://xn--fa-hia.de/hooks"
+    with pytest.raises(PolicyError):
+        _validate("https://faß.de/hooks", "https://fass.de/hooks")
+    assert _validate("https://faß.de/hooks", "https://xn--fa-hia.de/hooks")
+    assert _validate("https://xn--fa-hia.de/hooks", "https://faß.de/hooks")
+
+
+@pytest.mark.parametrize("path", ["a" * 8193, "%" + "25" * 100000 + "41", "%25252541"])
+def test_path_validation_rejects_excessive_length_or_encoding_depth(path):
+    with pytest.raises(PolicyError):
+        _validate("http://allowed.example/" + path, "http://allowed.example/")
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -96,45 +113,35 @@ def test_service_delivery_settings_are_bounded_even_with_wildcard(kwargs):
 
 
 @pytest.fixture
-def receiver():
+def receiver(monkeypatch):
     hits = []
+    sleeps = []
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            hits.append((self.path, self.headers.get("X-Test")))
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            if self.path.endswith("redirect"):
-                self.send_response(307)
-                self.send_header("Location", "/outside")
-            elif self.path.endswith("fail"):
-                self.send_response(503)
-                self.send_header("Retry-After", "86400")
-            else:
-                self.send_response(200)
-            self.end_headers()
+    def response(pool, connection, method, url, **kwargs):
+        hits.append((pool.host, url, kwargs["headers"].get("X-Test")))
+        if url.endswith("redirect"):
+            return HTTPResponse(status=307, headers={"Location": "http://outside.example/outside"}, body=BytesIO(b""))
+        if url.endswith("fail"):
+            return HTTPResponse(status=503, headers={"Retry-After": "86400"}, body=BytesIO(b""))
+        return HTTPResponse(status=200, body=BytesIO(b""))
 
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/allowed/", hits
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+    # Keep Requests redirect handling and urllib3 retry logic real, replacing
+    # only the socket I/O boundary and retry sleeps with deterministic doubles.
+    monkeypatch.setattr(HTTPConnectionPool, "_make_request", response)
+    monkeypatch.setattr("urllib3.util.retry.time.sleep", sleeps.append)
+    return "http://allowed.example/allowed/", hits, sleeps
 
 
 @pytest.mark.parametrize(("path", "retries", "expected_hits"), [("redirect", 0, 1), ("fail", 1, 2), ("ok", 0, 1)])
-def test_real_transport_does_not_redirect_or_honor_unbounded_retry_after(receiver, path, retries, expected_hits):
-    prefix, hits = receiver
+def test_transport_does_not_redirect_or_honor_unbounded_retry_after(receiver, path, retries, expected_hits):
+    prefix, hits, sleeps = receiver
     spec = _validate(prefix + path, prefix, timeout_s=1, max_retries=retries, headers={"X-Test": "inert"})
     operator = WebhookNotifyOperator(params=SimpleNamespace(**spec.webhook_params))
+    operator._get_session().trust_env = False
     retry = operator._get_session().get_adapter(prefix).max_retries
     assert retry.total == retries
     assert retry.respect_retry_after_header is False
     frame = pd.DataFrame([{"text": "inert"}])
     assert operator.process(frame) is frame
-    assert hits == [("/allowed/" + path, "inert")] * expected_hits
+    assert hits == [("allowed.example", "/allowed/" + path, "inert")] * expected_hits
+    assert sleeps == []

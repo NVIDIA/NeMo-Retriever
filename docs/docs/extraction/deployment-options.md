@@ -61,6 +61,8 @@ In service mode, `.webhook()` can POST processed rows to destinations allowed by
 The allowlist checks the URL scheme, host, effective port, and path boundary.
 For example, `/hooks` permits `/hooks` and `/hooks/results`, but not `/hooks-other`.
 URLs cannot contain user information, path traversal, or encoded path separators.
+URLs are limited to 8,192 characters.
+Path segments requiring more than three percent-decoding passes are rejected.
 Custom headers cannot override `Host` or `:authority`.
 
 For per-request webhook settings, `timeout_s` must be finite, greater than zero,
