@@ -119,7 +119,7 @@ class Stores:
             await asyncio.to_thread(self._db(owner).drop_table, store, ignore_missing=True)
 
 
-def _parse(model: type[M], raw: bytes) -> M:  # noqa: UP047 - pre-commit parses with Python 3.10
+def _parse(model: type[M], raw: bytes) -> M:
     try:
         return model.model_validate_json(raw)
     except ValidationError as error:
