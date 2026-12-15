@@ -19,7 +19,6 @@ ray = pytest.importorskip("ray", minversion="2.56.1")
 lancedb = pytest.importorskip("lancedb", minversion="0.34.0")
 
 from nemo_retriever.common.params import BatchTuningParams, EmbedParams, ExtractParams, TextChunkParams
-from nemo_retriever.common.url_fetch import FetchedUrl
 from nemo_retriever.graph.live_executor import LiveActorPools, LiveExecutor, _rebatch, sets_gpu_share
 from nemo_retriever.graph.pipeline_graph import Graph
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
@@ -434,20 +433,15 @@ def test_live_rejects_buffers_mixed_with_files(tmp_path, local_ray) -> None:
     ingestor.close()
 
 
-def test_live_rejects_urls(tmp_path, monkeypatch) -> None:
-    pdf, fetched = tmp_path / "a.pdf", tmp_path / "fetched.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
-    fetched.write_bytes(b"%PDF-1.4")
-    url = "https://example.com/a.pdf"
+def test_live_rejects_urls_before_fetching_or_writing(monkeypatch) -> None:
     monkeypatch.setattr(
         "nemo_retriever.ingestor.graph_ingestor.fetch_urls",
-        lambda *_args, **_kwargs: ([FetchedUrl(url, fetched, "application/pdf", "a.pdf", "pdf", str(fetched))], []),
+        lambda *_args, **_kwargs: pytest.fail("Live mode must reject URLs before fetching"),
     )
-    ingestor = GraphIngestor(run_mode="live").files([str(pdf)]).urls(url).extract()
+    ingestor = GraphIngestor(run_mode="live").files(["a.pdf"]).urls("https://example.com/a.pdf").extract()
 
     with pytest.raises(ValueError, match="URLs"):
         ingestor.ingest()
-    ingestor.close()
 
 
 class Scale(AbstractOperator):
@@ -521,7 +515,9 @@ def test_api_key_provenance_is_part_of_the_stage_configuration() -> None:
 
     plain = _comparable(TextChunkParams())
     marked = TextChunkParams()
+    before = _comparable(marked)
     marked._no_api_key_fields.add("api_key")
+    assert _comparable(marked) != before
 
     assert _comparable(TextChunkParams()) == plain
     assert _comparable(marked) != plain
@@ -560,3 +556,30 @@ def test_a_gpu_share_set_by_the_caller_is_detected() -> None:
     assert not sets_gpu_share({}, ExtractParams(), None)
     assert sets_gpu_share({}, ExtractParams(batch_tuning=BatchTuningParams(gpu_ocr=0.5)))
     assert sets_gpu_share({"Tag": {"num_gpus": 0.5}}, None)
+
+
+@pytest.mark.integration
+def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(local_ray, tmp_path):
+    from fastapi.testclient import TestClient
+    from tokenizers import Tokenizer, models
+
+    from nemo_retriever.live import create_app
+
+    tokenizer = Tokenizer(models.WordLevel({"first": 0, "second": 1}))
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    pipeline = GraphIngestor(run_mode="live", node_overrides={"TxtSplitActor": {"concurrency": 1}}).extract(
+        text_params=TextChunkParams(tokenizer_model_id=str(tmp_path))
+    )
+    headers = {"Authorization": "Bearer key"}
+    with TestClient(create_app(pipeline, api_key="key")) as server:
+        first = server.post("/v1/ingest", data={"texts": "first"}, headers=headers)
+        assert first.json()["rows"][0]["text"] == "first"
+        [stage] = pipeline._live_pools.stages
+        second = server.post("/v1/ingest", files={"files": ("notes.txt", b"second")}, headers=headers)
+        row = second.json()["rows"][0]
+        assert row["text"] == "second"
+        assert row["path"] == row["metadata"]["source_path"] == "upload://notes.txt"
+        assert pipeline._live_pools.stages == [stage]
+    assert not pipeline._live_pools.stages
+    with pytest.raises(ray.exceptions.RayActorError):
+        ray.get(stage.actors[0].ready.remote(), timeout=10)

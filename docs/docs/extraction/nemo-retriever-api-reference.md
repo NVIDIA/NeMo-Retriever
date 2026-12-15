@@ -13,7 +13,7 @@ observe one or more of the following:
 - Python configuration or dependency exceptions, such as `ValueError`,
   `ImportError`, or `RuntimeError`.
 - `GraphIngestionError` for row-level failures from explicitly configured
-  remote NIM stages in `run_mode="inprocess"` or `"batch"` when
+  remote NIM stages in `run_mode="inprocess"`, `"batch"`, or `"live"` when
   `error_policy="raise"` (the default).
 - HTTP status codes or gRPC errors returned by a remote NIM or by the
   Retriever service. These are transport or upstream-service statuses, not
@@ -42,7 +42,7 @@ A nonempty optional glob passed to `.files()` also counts as a configured
 source. If it matches no files, `.ingest()` can return an empty result, and the
 streaming methods can yield no results.
 
-In the `inprocess` and `batch` run modes, `.files()` and
+In the `inprocess`, `batch`, and `live` run modes, `.files()` and
 `create_ingestor(documents=...)` also accept directories, which expand
 recursively to their supported files. A directory that contains no supported
 files raises `FileNotFoundError`.
@@ -683,7 +683,9 @@ Large PDFs are split into page batches before Ray processing so extraction can r
 
 To tune splitter throughput from the CLI, use `--pdf-split-batch-size` (Ray actor batch size for the splitter stage). Refer to [Local and batch ingest](https://github.com/NVIDIA/NeMo-Retriever/tree/26.08.1/nemo_retriever/docs/cli#local-and-batch-ingest) in the CLI reference.
 
-**Python client (`pdf_split_config`):** Only [`ServiceIngestor.pdf_split_config()`](#service-ingestor) records page-chunking settings in the request pipeline spec for the remote gateway. Obtain that object with `create_ingestor(run_mode="service")`. Local graph ingest (`run_mode="inprocess"` or `"batch"`) does not implement this method. PDFs are split automatically on the default graph ingest path without client-side configuration.
+Use [`ServiceIngestor.pdf_split_config()`](#service-ingestor) to configure PDF
+page batches on the remote gateway with `run_mode="service"`. The `inprocess`,
+`batch`, and `live` run modes split PDFs automatically on the default graph path.
 
 ## One-shot text generation { #one-shot-text-generation }
 
@@ -788,6 +790,7 @@ Use the following public import paths:
 
 - Import `create_ingestor` and `GraphIngestionError` from `nemo_retriever`.
 - Import `GraphIngestor` from `nemo_retriever.ingestor.graph_ingestor`.
+- Import `create_app` and `LiveClient` from `nemo_retriever.live`.
 - Import `ServiceIngestor` from `nemo_retriever.service.service_ingestor`.
 - Import generation operators from `nemo_retriever.operators.generation`.
 - Import LLM client, task, and result types from `nemo_retriever.models.llm`.
@@ -803,7 +806,7 @@ Use the following public import paths:
 | --- | --- | --- |
 | `inprocess` | `GraphIngestor` | Local in-process graph. This is the default. |
 | `batch` | `GraphIngestor` | Ray Data graph. |
-| `live` | `GraphIngestor` | Ray actors that stay loaded between `ingest()` calls. |
+| `live` | `GraphIngestor` | Reuse Ray actors between calls locally or [share one pipeline over HTTP](#live-deployment). |
 | `service` | `ServiceIngestor` | Remote Retriever service. |
 
 The function is annotated as returning the shared `Ingestor` interface. At runtime it returns `GraphIngestor` or `ServiceIngestor`. Use the generated class entries below for run-mode-specific methods.
@@ -832,9 +835,13 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 #### Keep models loaded between ingest calls { #live-run-mode }
 
-`run_mode="live"` runs the same graph, resource plan, and tuning parameters as `run_mode="batch"`. The difference is the lifetime of the workers. Batch mode starts its Ray actors and loads its models for each `ingest()` call, and releases them when the call returns. Live mode starts them on the first `ingest()` call and reuses them for later calls on the same `GraphIngestor`.
+Use `run_mode="live"` for repeated ingestion. The first call starts Ray
+workers for the required stages. Later calls on the same ingestor can reuse
+those workers and their loaded models. Use `batch` for a single large job or
+when you need to release GPU memory after every call.
 
-Use live mode when a process ingests repeatedly, such as a service that receives many small writes. Use batch mode for a single large ingestion job, or when the process must release GPU memory between calls.
+To share workers across processes, [deploy the pipeline over HTTP](#live-deployment).
+Setting `ray_address` selects a Ray cluster. Each live ingestor owns its workers.
 
 The following example ingests two sets of files on the same workers and then releases them.
 
@@ -849,20 +856,34 @@ finally:
     ingestor.close()
 ```
 
-Live mode has the following behavior.
+When you reuse a live ingestor, the following limits apply.
 
-- Workers hold their CPU, GPU, and model memory until you call `close()`.
-- GPU memory that a live process holds can grow over many calls, because PyTorch keeps freed GPU memory cached in each worker for reuse. The growth is largest in OCR workers. Call `close()` to release it.
-- Live mode reuses a stage only while its parameters and the tuning that you set are unchanged. If a later call changes them, live mode restarts that stage.
-- Live mode sizes each stage from the total CPUs and GPUs of the Ray cluster. A stage that live mode sizes automatically keeps the worker count and GPU share that it loaded with, even when a later call plans a different size. If you set a GPU share for any stage, live mode does not keep loaded sizes and restarts a stage whose planned size changes.
-- If a new stage does not fit beside the loaded stages, live mode stops the loaded stages that the call does not use and the stages whose size differs from the plan, and starts them at the planned size. If the stage still does not fit, the call raises `ValueError` before it starts any worker.
-- Live mode starts each stage at its full size and does not grow or shrink it during a call. A `(min, max)` concurrency tuple starts `max` workers.
-- Each `ingest()` call accepts one input type from `files()`, `texts()`, or `buffers()`. A call that mixes input types, or that uses `urls()`, raises `ValueError`. Use batch mode for those inputs.
-- Live mode does not support video graphs that deduplicate frame text or fuse audio with frames. Those calls raise `ValueError`.
-- Calls to `ingest()` on the same `GraphIngestor` run one at a time.
-- If a stage fails during a VDB upload, the rows that were already written remain in the VDB.
-- Result rows are returned in completion order, not input order.
-- The `retriever ingest` commands do not expose live mode.
+- Choose one of `files()`, `texts()`, or `buffers()` per call. Submit files that require different extraction graphs in separate calls. Live mode rejects `urls()`.
+- Live mode rejects video graphs that deduplicate frame text or fuse audio with frames.
+- Each ingestor processes one call at a time. Wait for the call to finish before changing inputs or stages. Results list rows in completion order.
+- With `error_policy="raise"` and `return_failures=False`, live mode checks for [remote stage errors](#what-the-raise-error-policy-covers) before uploading each batch. If a later batch fails, earlier writes remain in the vector database.
+- Workers reserve resources between calls. PyTorch can retain freed GPU memory in its cache. `close()` waits for active ingestion and stops the workers. A later call starts new workers.
+
+Live mode plans stages from the total CPUs and GPUs in the Ray cluster.
+A `(min, max)` concurrency setting starts `max` workers. Stage sizes stay
+fixed during a call. Changing stage parameters or explicit tuning restarts
+the affected workers.
+
+Batch and live modes use the same stage batch sizes. For example, set
+`node_overrides={"NemotronParseActor": {"batch_size": 7}}` to send seven
+rows per call to Parse. The general `GraphIngestor(batch_size=...)` value
+is a fallback. Parse has its own stage default.
+
+Automatically sized stages can keep their worker count and GPU share across
+calls. If you set a GPU share for any stage, all stages follow the new plan.
+When resources run short, live mode releases unused or differently sized
+stages. If the plan still does not fit, it raises `ValueError` before starting
+new workers.
+
+Live mode allows 15 minutes to schedule and initialize new workers,
+including any models they load during startup. If startup times out, the
+ingestor stops the new workers and raises `TimeoutError`. Some models load
+later, during the first inference call.
 
 #### Choose whether to return result rows { #return-ingest-results }
 
@@ -881,9 +902,9 @@ service mode, this also fetches completed result payloads into
 `ServiceIngestResult.dataframe`. Requesting embeddings or a result schema
 does not enable result fetching by itself.
 
-Explicit `GraphIngestor.ingest(return_results=False)` requires the batch
-summary configuration above. Other graph configurations raise
-`ValueError`. In batch summary mode, `get_dataset()` returns the summary.
+Explicit `GraphIngestor.ingest(return_results=False)` requires the batch or
+live summary configuration above. Other graph configurations raise
+`ValueError`. In summary mode, `get_dataset()` returns the summary.
 Refer to [Return a batch ingest summary](vdbs.md#batch-ingest-summary) for
 supported backends and count definitions.
 
@@ -905,6 +926,85 @@ configuration and raises `ValueError` otherwise.
 ::: nemo_retriever.ingestor.graph_ingestor.GraphIngestionError
     options:
       heading_level: 4
+      show_docstring_description: false
+
+### Deploy a live pipeline over HTTP { #live-deployment }
+
+Use `create_app()` when several clients need the same ingestion pipeline.
+The server owns the [live ingestor](#live-run-mode), runs requests one at
+a time, and closes its workers at shutdown. Each request supplies its own
+inputs. All clients share the pipeline settings and any configured storage.
+For a LanceDB pipeline that accumulates writes, use
+`vdb_upload(vdb_kwargs={"overwrite": False})`. By default, a new upload
+replaces the table.
+
+Set `LIVE_API_KEY` to the same secret in the server and client environments
+for this example. Save the following code as `deployment.py`. Configure
+the stages on the server and leave the input sources empty.
+
+```python
+import os
+
+from nemo_retriever import create_ingestor
+from nemo_retriever.live import create_app
+
+pipeline = create_ingestor(run_mode="live").extract()
+app = create_app(pipeline, api_key=os.environ["LIVE_API_KEY"])
+```
+
+Start Uvicorn in the same directory. Use one server process so all requests
+share the same Ray workers.
+
+```bash
+uvicorn deployment:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Connect from another Python process. The first request starts the workers
+it needs. The following example prints the extracted text from the returned
+pandas DataFrame.
+
+```python
+import os
+
+from nemo_retriever.live import LiveClient
+
+client = LiveClient("http://127.0.0.1:8000", api_key=os.environ["LIVE_API_KEY"])
+result = client.ingest(texts=["Hello from a live client."])
+print(result["text"].tolist())
+```
+
+To upload a local file, call `client.ingest(files=["./example.pdf"])`.
+The client sends file contents, so the server does not need access to
+your file system. Send text and files in separate requests. Use distinct
+filenames within each request. Uploaded files use source identifiers such
+as `upload://example.pdf`.
+
+`LiveClient` uses a 900-second HTTP timeout by default. To allow more
+time for a first call, pass `timeout=1800` to `LiveClient()`. The HTTP
+timeout is independent of the worker startup timeout. A client timeout
+can leave a write running. Check the destination before retrying.
+
+You can also use the HTTP endpoints directly.
+
+- `GET /v1/health` checks that the server responds. Workers and models load on demand.
+- `POST /v1/ingest` accepts repeated `texts` form fields or `files` uploads. Send the key in the `Authorization: Bearer <key>` header.
+
+The JSON response contains column names in `columns` and result objects
+in `rows`. The client reconstructs a DataFrame with the
+[pipeline's default result](#return-ingest-results), including a summary
+for eligible vector database uploads. Extracted rows include available
+embeddings and omit raw image payloads.
+
+::: nemo_retriever.live.create_app
+    options:
+      heading_level: 4
+      docstring_style: numpy
+      show_docstring_description: false
+
+::: nemo_retriever.live.LiveClient
+    options:
+      heading_level: 4
+      docstring_style: numpy
       show_docstring_description: false
 
 ### Service ingest { #service-ingestor }

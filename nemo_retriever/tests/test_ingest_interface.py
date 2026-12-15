@@ -1,3 +1,4 @@
+import pickle
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,7 +80,9 @@ def _run_graph_ingest_with_result(ingestor: GraphIngestor, result, monkeypatch, 
         lambda: SimpleNamespace(extraction_mode="pdf"),
     )
 
-    def _execute_single_graph(effective_extraction, *, dedup_params, post_extract_order, return_results=True):
+    def _execute_single_graph(
+        effective_extraction, *, dedup_params, post_extract_order, return_results, return_failures
+    ):
         assert effective_extraction.extraction_mode == "pdf"
         assert dedup_params is ingestor._dedup_params
         assert isinstance(post_extract_order, tuple)
@@ -107,6 +110,13 @@ def test_create_ingestor_parses_kwargs_and_returns_graph_ingestor() -> None:
     assert isinstance(ingestor, GraphIngestor)
     assert ingestor._run_mode == "inprocess"
     assert ingestor._documents == ["doc.pdf"]
+
+
+@pytest.mark.parametrize("run_mode", ["batch", "inprocess"])
+def test_graph_without_live_workers_can_be_serialized(run_mode) -> None:
+    pipeline = create_ingestor(run_mode=run_mode).texts("document").extract()
+    restored = pickle.loads(pickle.dumps(pipeline))
+    assert restored._inline_texts == ["document"]
 
 
 def test_create_ingestor_passes_error_policy_to_graph_ingestor() -> None:
@@ -393,7 +403,9 @@ def test_caption_auto_dedup_does_not_mutate_repeated_ingest_state(monkeypatch: p
         lambda: SimpleNamespace(extraction_mode="pdf"),
     )
 
-    def _execute_single_graph(effective_extraction, *, dedup_params, post_extract_order, return_results=True):
+    def _execute_single_graph(
+        effective_extraction, *, dedup_params, post_extract_order, return_results, return_failures
+    ):
         assert effective_extraction.extraction_mode == "pdf"
         calls.append((dedup_params, post_extract_order))
         return pd.DataFrame()
@@ -424,7 +436,9 @@ def test_image_only_caption_does_not_enable_or_persist_dedup(monkeypatch: pytest
         lambda: SimpleNamespace(extraction_mode="image"),
     )
 
-    def _execute_single_graph(effective_extraction, *, dedup_params, post_extract_order, return_results=True):
+    def _execute_single_graph(
+        effective_extraction, *, dedup_params, post_extract_order, return_results, return_failures
+    ):
         assert effective_extraction.extraction_mode == "image"
         calls.append((dedup_params, post_extract_order))
         return pd.DataFrame()
@@ -450,7 +464,9 @@ def test_explicit_disabled_dedup_preserves_sdk_state(monkeypatch: pytest.MonkeyP
         lambda: SimpleNamespace(extraction_mode="pdf"),
     )
 
-    def _execute_single_graph(effective_extraction, *, dedup_params, post_extract_order, return_results=True):
+    def _execute_single_graph(
+        effective_extraction, *, dedup_params, post_extract_order, return_results, return_failures
+    ):
         assert effective_extraction.extraction_mode == "pdf"
         calls.append((dedup_params, post_extract_order))
         return pd.DataFrame()
