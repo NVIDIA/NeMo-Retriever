@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import chain, islice
 from pathlib import Path
 import threading
 import time
@@ -166,7 +167,7 @@ class _LiveActorPools:
 
     @contextmanager
     def _request(self, *, shared: bool) -> Iterator[None]:
-        """Only independent read-only deployment requests may overlap."""
+        """Only independent deployment requests may share actors."""
         with self.lock:
             if not shared:
                 self._drain(requests=True)
@@ -333,7 +334,7 @@ class _LiveExecutor(RayDataExecutor):
     ) -> None:
         super().__init__(graph, **kwargs)
         self._pools = pools
-        self._calls_per_thread = 1 if shared else _MAX_CALLS_PER_THREAD
+        self._shared = shared
         # Live starts explicit pools at their maximum. Reserve that capacity before the
         # shared planner assigns spare resources to automatic pools, on our own copy.
         self._node_overrides = {name: override.copy() for name, override in self._node_overrides.items()}
@@ -407,9 +408,15 @@ class _LiveExecutor(RayDataExecutor):
         with self._pools._lease(ray, wanted) as stages:
             try:
                 frames = self._source_frames(data)
+                calls_per_thread = 1 if self._shared else _MAX_CALLS_PER_THREAD
                 for stage in stages:
-                    frames = _run_stage(ray, stage, frames, self._calls_per_thread)
+                    frames = _run_stage(ray, stage, frames, calls_per_thread)
                     running.append(frames)
+                if self._shared and streams:
+                    # LanceDB locks the table before pulling from the lazy graph.
+                    # Start extraction outside the lock, holding just one output
+                    # batch. The sink still consumes and commits a single stream.
+                    frames = chain(list(islice(frames, 1)), frames)
                 result = _finish(frames, sink, streams=streams, return_results=return_results, validate=validate_batch)
                 for operator in driver_ops:
                     result = operator.run(result)

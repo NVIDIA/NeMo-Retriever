@@ -1019,15 +1019,23 @@ and avoid `path` or `metadata` as the embedding output column.
 When the required workers are ready, the server can run up to four pipeline
 calls at a time. Text batches and individual PDFs share this limit.
 
-- **One nonblank text per request.** Use the default extraction mode or `extraction_mode="text"`. The server can combine consecutive text requests into one call. Each client waits for the whole batch and receives its own results with the source identifier `inline://00000000`.
+- **One nonblank text per request.** Use the default extraction mode or `extraction_mode="text"`. For read-only pipelines, the server can combine consecutive text requests into one call. Each client waits for the whole batch and receives its own results with the source identifier `inline://00000000`.
 - **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. Each PDF runs in its own call without waiting for a batch to fill. Separate requests can use the same filename.
+
+To append results from individual PDFs to a local LanceDB table, end the
+pipeline with `.vdb_upload(vdb_kwargs={"overwrite": False})` and omit
+`stream_operation_id`. Within the same four-call limit, each request can
+prepare one batch of output rows before acquiring the table lock. LanceDB
+processes each record stream and writes to the table one request at a time.
+A later request can commit first.
 
 Before adding or replacing workers, the server waits for active work to
 finish. This can delay later requests.
 
-The server processes all other requests one at a time. This includes
-requests with multiple inputs or other file types and pipelines with
-additional stages such as storage writes or webhooks.
+The server processes all other requests one at a time, including requests
+with multiple inputs, other file types, or additional stages such as webhooks.
+This also applies to text requests with writes, table overwrites, writes to
+service tables, and uploads with `stream_operation_id`.
 
 Pass the following keyword arguments to `create_app()` to tune the deployment.
 Use positive integers for these settings. Only `batch_wait_ms` also accepts

@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
+from threading import Barrier
 
 import pandas as pd
 import pytest
@@ -364,6 +366,49 @@ def test_live_appends_to_lancedb_across_calls_through_the_vdb_stream(tmp_path, l
     assert summary.to_dict("records") == [{"input_rows": 3, "submitted_records": 3}]
     assert len(rows) == 2
     assert lancedb.connect(str(tmp_path)).open_table("memory").count_rows() == 5
+
+
+@pytest.mark.integration
+def test_shared_appends_start_before_the_table_lock_and_commit_independently(pools, tmp_path, monkeypatch) -> None:
+    from nemo_retriever.common.vdb import lancedb as backend
+
+    def embed(rows):
+        # A marker from the real actor lets the driver observe progress without pulling the stream itself.
+        (tmp_path / f"{rows['path'].iat[0]}-{rows['n'].iat[0]}.ready").touch()
+        return rows.assign(embedding=[[float(i), 1.0] for i in rows["n"]])
+
+    def append(source, count, validate=None):
+        options = dict(uri=str(tmp_path), table_name="memory", vector_dim=2, overwrite=False, build_index=False)
+        graph = Graph() >> Apply(embed) >> IngestVdbOperator(vdb_op="lancedb", vdb_kwargs=options)
+        executor = _LiveExecutor(graph, pools=pools, shared=True, batch_size=1)
+        rows = _rows(count).assign(path=source)
+        return executor._ingest(rows, return_results=False, validate_batch=validate).to_dict("records")
+
+    ready = []
+    lock = backend._table_mutation_lock
+    writers = Barrier(2, action=lambda: ready.extend(tmp_path.glob("*.ready")), timeout=15)
+
+    def observe_lock(uri, table_name):
+        writers.wait()
+        return lock(uri, table_name)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as threads:
+        patch.setattr(backend, "_table_mutation_lock", observe_lock)
+        first, second = threads.map(append, ("a", "b"), (2, 3))
+    assert sorted(p.name for p in ready) == ["a-0.ready", "b-0.ready"]
+    assert first == [{"input_rows": 2, "submitted_records": 2}]
+    assert second == [{"input_rows": 3, "submitted_records": 3}]
+
+    def reject_second_batch(rows):
+        if rows["n"].iat[0] == 1:
+            raise ValueError("late failure")
+
+    with pytest.raises(ValueError, match="late failure"):
+        append("failed", 2, reject_second_batch)
+    stored = lancedb.connect(str(tmp_path)).open_table("memory").to_pandas()
+    assert sorted((json.loads(r.source)["source_id"], r.text, list(r.vector)) for r in stored.itertuples()) == [
+        (name, f"chunk-{i}", [float(i), 1.0]) for name, count in (("a", 2), ("b", 3)) for i in range(count)
+    ]
 
 
 class StubRemoteEmbed(_BatchEmbedCPUActor):

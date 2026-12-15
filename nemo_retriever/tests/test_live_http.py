@@ -175,6 +175,35 @@ def test_requests_that_must_run_alone_are_never_combined(stage, monkeypatch):
         assert sorted(calls) == [["a"], ["b"]]
 
 
+@pytest.mark.parametrize(
+    "options,overlap",
+    [
+        ({}, False),
+        ({"overwrite": True}, False),
+        ({"overwrite": False}, True),
+        ({"overwrite": False, "uri": "s3://bucket/table"}, False),
+        ({"overwrite": False, "stream_operation_id": "replay"}, False),
+        ({"overwrite": False, "_service_table_schema": True}, False),
+        ({"overwrite": False, "_service_index_mode": "defer"}, False),
+    ],
+)
+def test_only_single_pdf_local_appends_can_prepare_while_the_table_is_busy(monkeypatch, options, overlap):
+    pipeline = create_ingestor(run_mode="live").extract().embed().vdb_upload(vdb_kwargs=options)
+
+    def run(self):
+        return pd.DataFrame([{"shared": self._shared_live_request}])
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    with TestClient(create_app(pipeline, api_key="key"), headers={"Authorization": "Bearer key"}) as server:
+        pdf = ("files", ("a.pdf", b"one"))
+        for body, expected in [
+            ({"files": [pdf]}, overlap),
+            ({"files": [pdf, ("files", ("b.pdf", b"two"))]}, False),
+            ({"data": {"texts": "one"}}, False),
+        ]:
+            assert server.post("/v1/ingest", **body).json()["rows"] == [{"shared": expected}]
+
+
 def test_overload_rejects_before_form_parsing_and_releases_capacity(monkeypatch):
     from threading import Event
 

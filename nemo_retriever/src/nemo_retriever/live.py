@@ -27,6 +27,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from nemo_retriever.common.inline_text import inline_text_source_id, normalize_inline_texts
 from nemo_retriever.common.input_files import _is_explicit_glob_path, input_type_for_path
+from nemo_retriever.common.params import VdbUploadParams
 from nemo_retriever.common.stage_errors import ERROR_FIELD_KEYS
 from nemo_retriever.graph.live_executor import LiveInputError, _MAX_CALLS_PER_THREAD
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
@@ -212,6 +213,24 @@ async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_
             del first, group
 
 
+def _can_overlap_pdf_uploads(upload: VdbUploadParams | None) -> bool:
+    """Only local LanceDB appends have an independent, per-table serialized write."""
+    if upload is None:
+        return True
+    options = upload.vdb_kwargs
+    if (
+        upload.vdb_op != "lancedb"
+        or options.get("overwrite") is not False
+        or options.get("stream_operation_id") is not None
+        or options.get("_service_table_schema")
+        or options.get("_service_index_mode") is not None
+    ):
+        return False
+    from nemo_retriever.common.vdb.lancedb import _is_filesystem_lancedb_uri
+
+    return _is_filesystem_lancedb_uri(options.get("uri") or "lancedb")
+
+
 def create_app(
     pipeline: GraphIngestor,
     *,
@@ -237,7 +256,8 @@ def create_app(
     max_batch_size
         Maximum compatible single-text requests per graph call. Set to one
         to disable grouping. Up to four read-only text groups or individual
-        PDF requests can share workers. Writes run serially.
+        PDF requests can share workers. Explicit local LanceDB appends
+        can prepare PDFs concurrently. Table writes remain serialized.
     batch_wait_ms
         Maximum time to wait for a group to fill, in milliseconds.
     max_file_bytes
@@ -277,7 +297,6 @@ def create_app(
     max_batch_size = min(max_batch_size, max_pending_requests)
     can_share = (
         pipeline._error_policy == "raise"
-        and pipeline._vdb_upload_params is None
         and not pipeline._effective_source_map()
         and set(pipeline._stage_order) <= {"extract", "embed"}
         and (
@@ -288,6 +307,9 @@ def create_app(
             )
         )
     )
+
+    share_text = can_share and pipeline._vdb_upload_params is None
+    share_pdf = can_share and _can_overlap_pdf_uploads(pipeline._vdb_upload_params)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -337,7 +359,7 @@ def create_app(
             and input_type_for_path(files[0].filename or "") == "pdf"
             and pipeline._extraction_mode in (None, "pdf")
         )
-        shared = bool(can_share and (single_text or single_pdf))
+        shared = bool((share_text and single_text) or (share_pdf and single_pdf))
         if shared and single_text and max_batch_size > 1:
             deadline = loop.time() + batch_wait_ms / 1000
         call = _Call(texts or [], files or [], loop.create_future(), shared, deadline)
