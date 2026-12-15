@@ -89,10 +89,16 @@ def _scope_snapshot(request: Request, snapshot: IngestMetricsSnapshot) -> Ingest
         return snapshot
     # Global counters cannot be attributed to a scope. Report only retained,
     # authorized records and their counts, without copying service-wide totals.
-    visible = {job.job_id for job in snapshot.jobs if _job_visible(request, job.job_id)}
-    jobs = [job for job in snapshot.jobs if job.job_id in visible]
-    documents = [doc for doc in snapshot.documents if doc.job_id in visible]
-    pages = [page for page in snapshot.recent_pages if page.job_id in visible]
+    visibility: dict[str | None, bool] = {}
+
+    def visible(job_id: str | None) -> bool:
+        if job_id not in visibility:
+            visibility[job_id] = _job_visible(request, job_id)
+        return visibility[job_id]
+
+    jobs = [job for job in snapshot.jobs if visible(job.job_id)]
+    documents = [doc for doc in snapshot.documents if visible(doc.job_id)]
+    pages = [page for page in snapshot.recent_pages if visible(page.job_id)]
     categories = Counter(doc.file_category for doc in documents if doc.file_category)
     byte_categories: Counter[str] = Counter()
     for doc in documents:

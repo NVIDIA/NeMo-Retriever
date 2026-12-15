@@ -8,6 +8,7 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -139,3 +140,30 @@ def test_forged_callback_cannot_discard_delayed_worker_result(tmp_path, monkeypa
             assert tracker.get_document(document_id).result_data == [{"text": "genuine"}]
         finally:
             release.set()
+
+
+def test_scoped_documents_and_pages_outlive_their_metric_job(monkeypatch):
+    from nemo_retriever.service.services import metrics as metrics_store
+
+    monkeypatch.setattr(metrics_store, "MAX_JOBS", 1)
+    tracker, meter = JobTracker(), IngestMetrics()
+    for scope in ("beta", "alpha"):
+        job_id = f"{scope}-job"
+        tracker.register_job(job_id, expected_documents=1, scope=scope)
+        meter.record_job_created(job_id)
+        meter.record_document_accepted(document_id=f"{scope}-doc", job_id=job_id, file_size_bytes=7)
+        meter.record_page_accepted(page_id=f"{scope}-page", document_id=f"{scope}-doc", job_id=job_id)
+    assert meter.get_job("beta-job") is None
+    assert tracker.get_job("beta-job") is not None
+    monkeypatch.setattr(metrics, "get_job_tracker", lambda: tracker)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(config=ServiceConfig(auth=AuthConfig(enabled=True)))),
+        state=SimpleNamespace(authorized_scope="beta"),
+    )
+    snapshot = metrics._scope_snapshot(request, meter.snapshot())
+    assert snapshot.jobs == []
+    assert [doc.document_id for doc in snapshot.documents] == ["beta-doc"]
+    assert [page.page_id for page in snapshot.recent_pages] == ["beta-page"]
+    assert snapshot.total_documents_accepted == 1
+    assert snapshot.total_pages_accepted == 1
+    assert snapshot.total_bytes_accepted == 7
