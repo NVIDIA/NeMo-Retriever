@@ -8,16 +8,19 @@ supported API.
 
 - **One Ray actor pool per graph stage** (`stages.py`), started once at server start and sized by the same
   planner batch mode uses (`plan_pdf_stages`). Each actor constructs NRL's unchanged operator once.
-- **Continuous batching at every stage.** A free actor slot takes every row waiting at that stage, from any
-  request, up to the stage's batch size, tags the rows with their request (`_req`), and splits the result back.
-  There is no wait timer, no lock around a request, and no per-request planning.
+- **Continuous batching at every stage.** A free actor slot takes rows waiting at that stage round-robin
+  across requests, up to the stage's batch size, tags the rows with their request (`_req`), and splits the
+  result back. A large document cannot hold a small one behind all of its pages. There is no wait timer, no
+  lock around a request, and no per-request planning.
 - **Chunked requests.** A request's rows move in batch-sized chunks, so the pages of one PDF occupy every stage
   at once.
 - **Text skips extraction** and goes to the embed stage's actors (`Live.passages`, `Live.queries`), so every
   model is loaded once.
 - **Typed front door** (`server.py`): a Pydantic discriminated union of `text` and `document` items, one LanceDB
   table per (owner, store), synchronous idempotent writes keyed by `key`, compaction every 100 writes, and an
-  immediate `429` when `--max-inflight` requests are already running.
+  immediate `429` when `--max-inflight` requests are already running. A document that is not valid base64 or
+  cannot be opened as a PDF is rejected with `422` before it takes pipeline capacity, and nothing from that
+  request is stored.
 - **Not a `GraphIngestor` run mode.** NRL core is unchanged.
 
 ## Run
