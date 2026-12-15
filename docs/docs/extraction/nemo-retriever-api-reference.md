@@ -578,10 +578,15 @@ visible. In service mode, failures are also available from
 
 ### What the raise error policy covers
 
-The strict policy applies only to stages where you explicitly configure a
-remote NIM invoke URL. It does not raise for local-only PDFium parsing,
-caption, audio or video, or ASR failures, even when those stages populate
-row-level error fields.
+The strict policy checks the remote NIM stages in the following table.
+Local page extraction, caption, audio, video and ASR failures can still
+appear as row-level errors.
+
+In live mode, the dedicated PDF graph also checks for unreadable input at
+the PDF split stage. By default, a PDFium error at that stage raises
+`ValueError` before uploading records. Use `error_policy="collect"` or
+`return_failures=True` to keep the error in the results. This check does
+not apply to the multi-type operator (`extraction_mode="auto"`).
 
 | Configured invoke URL | DataFrame column scanned | Stage label in messages |
 | --- | --- | --- |
@@ -1001,14 +1006,18 @@ in `rows`. The client reconstructs a DataFrame with the
 for eligible vector database uploads. Extracted rows include available
 embeddings and omit raw image payloads.
 
+The server returns HTTP `422` for incompatible file combinations. With
+the default `error_policy="raise"`, the
+[PDF graph](#what-the-raise-error-policy-covers) also returns `422`
+when PDFium cannot read the uploaded PDF. If a graph fails
+unexpectedly, the server logs the traceback and returns HTTP `500` to
+each affected client.
+
 Check the returned rows for [stage errors](#row-level-error-payloads) even
-when the server returns HTTP `200`. For structured errors, the live HTTP
+when the server returns HTTP `200`. These rows can include extraction
+errors for individual pages of a readable PDF. For structured errors, the live HTTP
 response retains `stage` and `type` when available. It omits worker exception
 messages and tracebacks.
-
-The server returns HTTP `422` for incompatible file combinations and,
-if a graph fails unexpectedly, logs the traceback and returns HTTP `500`
-to each affected client.
 
 #### Configure request limits and batching
 

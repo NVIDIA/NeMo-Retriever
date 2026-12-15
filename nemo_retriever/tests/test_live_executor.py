@@ -604,6 +604,49 @@ def test_a_gpu_share_set_by_the_caller_is_detected() -> None:
 
 
 @pytest.mark.integration
+def test_live_rejects_an_unreadable_pdf_but_accepts_a_blank_page(local_ray):
+    from fastapi.testclient import TestClient
+    import pypdfium2 as pdfium
+
+    from nemo_retriever.live import create_app
+
+    pdf = BytesIO()
+    doc = pdfium.PdfDocument.new()
+    doc.new_page(100, 100)
+    doc.save(pdf)
+    doc.close()
+    truncated = pdf.getvalue()[:32]
+    graph = GraphIngestor(run_mode="live").extract(
+        method="pdfium", extract_tables=False, extract_charts=False, extract_infographics=False
+    )
+    with TestClient(create_app(graph, api_key="key"), headers={"Authorization": "Bearer key"}) as server:
+        bad = server.post("/v1/ingest", files={"files": ("bad.pdf", truncated)})
+        assert bad.status_code == 422
+        assert bad.json() == {"detail": "Unable to read PDF. Supply a valid PDF that does not require a password."}
+        good = server.post("/v1/ingest", files={"files": ("blank.pdf", pdf.getvalue())})
+        assert good.status_code == 200
+        [page] = good.json()["rows"]
+        assert page["page_number"] == 1 and not page["text"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("policy, return_failures", [("collect", False), ("raise", True)])
+def test_live_preserves_requested_pdf_failures(local_ray, policy, return_failures):
+    graph = GraphIngestor(run_mode="live", error_policy=policy).extract(
+        method="pdfium", extract_tables=False, extract_charts=False, extract_infographics=False
+    )
+    try:
+        result = graph.buffers(("bad.pdf", BytesIO(b"invalid PDF"))).ingest(return_failures=return_failures)
+        if return_failures:
+            result, failures = result
+            assert [path for path, _ in failures] == ["bad.pdf"]
+        [metadata] = result.metadata
+        assert metadata["error"]["stage"] == "page_processing"
+    finally:
+        graph.close()
+
+
+@pytest.mark.integration
 def test_http_clients_share_one_real_text_worker_and_release_it_at_shutdown(local_ray, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from tokenizers import Tokenizer, models

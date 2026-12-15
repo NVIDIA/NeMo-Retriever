@@ -372,7 +372,7 @@ def test_pdf_callers_overlap_without_sharing_results_or_failures(monkeypatch, se
             assert slow.result().status_code == 500 and "private" not in slow.result().text
 
 
-def test_malformed_pdf_returns_stage_error_without_server_traceback(monkeypatch):
+def test_collected_pdf_error_omits_server_traceback(monkeypatch):
     from nemo_retriever.operators.extract.pdf.extract import pdf_extraction
     from nemo_retriever.operators.extract.pdf.split import split_pdf_batch
 
@@ -381,7 +381,8 @@ def test_malformed_pdf_returns_stage_error_without_server_traceback(monkeypatch)
 
     monkeypatch.setattr(GraphIngestor, "ingest", run)
     # A custom embedding column must not hide a nested operator error with the same name.
-    app = create_app(create_ingestor(run_mode="live").extract().embed(output_column="error"), api_key="key")
+    pipeline = create_ingestor(run_mode="live", error_policy="collect").extract().embed(output_column="error")
+    app = create_app(pipeline, api_key="key")
     with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
         response = server.post("/v1/ingest", files={"files": ("broken.pdf", b"not a PDF")})
 

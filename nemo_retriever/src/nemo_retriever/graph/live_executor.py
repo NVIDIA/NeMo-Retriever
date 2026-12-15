@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from nemo_retriever.common.input_files import (
     _is_explicit_glob_path,
     expand_input_file_patterns,
+    input_type_for_path,
     raise_input_path_not_found,
 )
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources, gather_cluster_resources
@@ -31,6 +32,7 @@ from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
 from nemo_retriever.graph.executor import _RESOURCE_RELEASE_WAIT_SECONDS, RayDataExecutor, _concurrency_target
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Graph, Node
+from nemo_retriever.operators.extract.pdf.split import PDFSplitCPUActor
 from nemo_retriever.operators.graph_ops.webhook_operator import WebhookNotifyOperator
 from nemo_retriever.operators.vdb import IngestVdbOperator
 
@@ -53,7 +55,7 @@ _LiveInput = pd.DataFrame | str | list[str]
 
 
 class LiveInputError(ValueError):
-    """Raised when the input requires a graph that live mode cannot execute.
+    """Raised for unreadable PDF inputs or a graph that live mode cannot execute.
 
     Submit inputs that share one extraction graph, or use batch mode for
     mixed inputs and operations that require the entire dataset.
@@ -330,11 +332,19 @@ class _LiveExecutor(RayDataExecutor):
     """
 
     def __init__(
-        self, graph: Graph, *, pools: _LiveActorPools, gpu_share_set: bool = False, shared: bool = False, **kwargs: Any
+        self,
+        graph: Graph,
+        *,
+        pools: _LiveActorPools,
+        gpu_share_set: bool = False,
+        shared: bool = False,
+        collect_failures: bool = False,
+        **kwargs: Any,
     ) -> None:
         super().__init__(graph, **kwargs)
         self._pools = pools
         self._shared = shared
+        self._collect_failures = collect_failures
         # Live starts explicit pools at their maximum. Reserve that capacity before the
         # shared planner assigns spare resources to automatic pools, on our own copy.
         self._node_overrides = {name: override.copy() for name, override in self._node_overrides.items()}
@@ -412,6 +422,8 @@ class _LiveExecutor(RayDataExecutor):
                 for stage in stages:
                     frames = _run_stage(ray, stage, frames, calls_per_thread)
                     running.append(frames)
+                    if stage.spec.operator_class is PDFSplitCPUActor and not self._collect_failures:
+                        frames = map(_validate_pdf_split, frames)
                 if self._shared and streams:
                     # LanceDB locks the table before pulling from the lazy graph.
                     # Start extraction outside the lock, holding just one output
@@ -446,6 +458,17 @@ class _LiveExecutor(RayDataExecutor):
                 rows = []
         if rows:
             yield pd.DataFrame(rows)
+
+
+def _validate_pdf_split(frame: pd.DataFrame) -> pd.DataFrame:
+    """Catch document failures before extraction turns them into page errors."""
+    for row in frame.itertuples(index=False):
+        if row.page_number != 0 or input_type_for_path(row.path or "") != "pdf":
+            continue
+        match row.metadata:
+            case {"error": {"stage": "split_pdf", "type": "PdfiumError"}}:
+                raise LiveInputError("Unable to read PDF. Supply a valid PDF that does not require a password.")
+    return frame
 
 
 def _finish(

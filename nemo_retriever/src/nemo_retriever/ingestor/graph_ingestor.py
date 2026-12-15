@@ -961,8 +961,9 @@ class GraphIngestor(ingestor):
             failures are returned instead of raised. If no explicit
             remote-stage diagnostics are configured, all output columns are
             scanned for populated error fields so local collected failures can
-            still be returned. The default raise path remains scoped to
-            explicitly configured remote stages and URL fetch failures.
+            still be returned. By default, URL fetch failures and explicitly
+            configured remote stage failures raise exceptions. Live mode also
+            rejects PDFs that PDFium cannot split into pages.
         return_results
             When ``False``, batch or live ingestion returns a one-row summary with
             ``input_rows`` and ``submitted_records`` instead of retaining the
@@ -985,6 +986,9 @@ class GraphIngestor(ingestor):
         ValueError
             If input sources, extraction settings, or execute-time parameters
             are invalid or incompatible.
+        LiveInputError
+            If live mode cannot read a PDF and neither ``return_failures=True``
+            nor ``error_policy="collect"`` is set.
         FileNotFoundError
             If a configured local input cannot be read.
         TimeoutError
@@ -1189,6 +1193,7 @@ class GraphIngestor(ingestor):
                 graph,
                 pools=self._live_pools,
                 shared=self._shared_live_request,
+                collect_failures=self._error_policy == "collect" or return_failures,
                 gpu_share_set=_sets_gpu_share(
                     self._node_overrides, effective_extraction.extract_params, self._embed_params
                 ),
