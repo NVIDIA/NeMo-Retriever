@@ -108,6 +108,40 @@ def test_with_block_closes_the_memory(tmp_path: Path) -> None:
     assert closed == [True]
 
 
+def test_failed_local_open_unloads_its_model_and_keeps_other_warmed_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemo_retriever.common.params import EmbedParams
+    from nemo_retriever.models import local_embedder_spec, warmup_registry
+    from nemo_retriever.operators.embed import gpu_operator, operators
+
+    unloaded: list[bool] = []
+    model = type("Model", (), {"unload": lambda self: unloaded.append(True)})()
+    spec = type("Spec", (), {"create": lambda self: model})()
+    seen: list[object] = []
+
+    def fake_embedder(params: EmbedParams, lock: Any) -> memory.Embed:
+        seen.append(warmup_registry.get_warmed_model("embed"))
+        return bag_of_words
+
+    monkeypatch.setattr(operators._BatchEmbedActor, "resolve_operator_class", lambda **_: gpu_operator._BatchEmbedActor)
+    monkeypatch.setattr(local_embedder_spec.LocalEmbedderSpec, "from_config", lambda config: spec)
+    monkeypatch.setattr(memory, "nrl_embedder", fake_embedder)
+    open_fake(tmp_path, dim=DIM * 2).save("fact")
+    other, ocr = object(), object()
+
+    with warmup_registry.lend_warmed_model("ocr", ocr, spec), warmup_registry.lend_warmed_model(
+        "embed", other, object()
+    ):
+        with pytest.raises(ValueError, match="schema"):
+            memory.open_memory(str(tmp_path), EmbedParams())
+
+        assert seen == [model, model]
+        assert unloaded == [True]
+        assert warmup_registry.get_warmed_model("embed") is other
+        assert warmup_registry.get_warmed_model("ocr") is ocr
+
+
 def test_text_the_operator_splits_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     from nemo_retriever.common.params import EmbedParams
     from nemo_retriever.operators.embed import operators

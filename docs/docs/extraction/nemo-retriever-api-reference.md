@@ -773,7 +773,7 @@ The server exposes the following two tools.
 
 | Tool | Arguments | Result |
 |------|-----------|--------|
-| `save` | `text`, optional `key` | `{"key": ...}`. Saving with a key that is already stored replaces that fact. Without a key, the key is a hash of the text, so saving the same text again changes nothing. |
+| `save` | `text`, optional `key` | `{"key": ...}`. Saving with a key that is already stored replaces that fact. Without a key, the key is a hash of the text, so saving the same text again keeps one copy and updates its `saved_at` and `seq`. |
 | `search` | `query`, `top_k` (default 10, at most 20) | Closest facts first. Each hit has `key`, `text`, `saved_at` (ISO 8601, UTC), `seq` (the save number, counting from 1), and `distance` (lower is closer). |
 
 Keys are stored exactly as given. Facts persist in the directory or URI that you pass, so a restarted server keeps them. Use the same embedding model for a directory every time. A model with a different vector size fails at startup, but a different model with the same vector size is not detected and makes search results wrong.

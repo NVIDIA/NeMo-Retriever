@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import hashlib
 import signal
 import threading
@@ -144,23 +143,33 @@ def open_memory(uri: str, params: EmbedParams) -> Memory:
     """
     from nemo_retriever.common.remote_auth import resolve_remote_api_key
     from nemo_retriever.models.inference.shared import build_embed_kwargs
-    from nemo_retriever.models.warmup_registry import get_warmed_model, warm_local_models
+    from nemo_retriever.models.local_embedder_spec import LocalEmbedderSpec
+    from nemo_retriever.models.warmup_registry import get_warmed_model, lend_warmed_model
     from nemo_retriever.operators.embed.gpu_operator import _BatchEmbedActor as GPUEmbedActor
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 
     params = params.model_copy(update={"api_key": resolve_remote_api_key(params.api_key)})
+    passage_params = params.model_copy(update={"input_type": "passage"})
+    query_params = params.model_copy(update={"input_type": "query"})
+    if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is not GPUEmbedActor:
+        hosted = contextlib.nullcontext()  # hosted calls run concurrently
+        return Memory(uri, passage=nrl_embedder(passage_params, hosted), query=nrl_embedder(query_params, hosted))
+
+    spec = LocalEmbedderSpec.from_config(build_embed_kwargs(params))
     close: Callable[[], None] = lambda: None
-    lock: contextlib.AbstractContextManager[object] = contextlib.nullcontext()  # hosted calls run concurrently
-    if _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params}) is GPUEmbedActor:
-        warm_local_models({"stages": [], "embed": build_embed_kwargs(params)})  # both embedders share this model
-        close = functools.partial(_unload_local_model, get_warmed_model("embed"))
-        lock = threading.Lock()  # one local model; passage and query calls take turns
-    return Memory(
-        uri,
-        passage=nrl_embedder(params.model_copy(update={"input_type": "passage"}), lock),
-        query=nrl_embedder(params.model_copy(update={"input_type": "query"}), lock),
-        close=close,
-    )
+    model = get_warmed_model("embed", expected_identity=spec)  # reuse a model this process already warmed
+    if model is None:
+        model = spec.create()
+        close = getattr(model, "unload", close)
+    lock = threading.Lock()  # one local model; passage and query calls take turns
+    try:
+        # Both embedders pick up this model; the registry's previous entry comes back afterwards.
+        with lend_warmed_model("embed", model, spec):
+            passage, query = nrl_embedder(passage_params, lock), nrl_embedder(query_params, lock)
+        return Memory(uri, passage=passage, query=query, close=close)
+    except BaseException:
+        close()
+        raise
 
 
 def create_server(memory: Memory) -> FastMCP:
@@ -186,7 +195,7 @@ def create_server(memory: Memory) -> FastMCP:
 
         Pass a short stable key, such as INC-4821.assignee, for a fact that can change:
         saving again with the same key replaces the old version.
-        Without a key, saving the same text again changes nothing.
+        Without a key, saving the same text again keeps a single copy of the fact.
         """
         return {"key": await bounded("save", SAVE_TIMEOUT_S, lambda: memory.save(text, key))}
 
@@ -204,16 +213,6 @@ def create_server(memory: Memory) -> FastMCP:
         return JSONResponse({"status": "ok"})
 
     return mcp
-
-
-def _unload_local_model(model: object) -> None:
-    from nemo_retriever.models.warmup_registry import clear_warmed_models, get_warmed_model
-
-    if get_warmed_model("embed") is model:  # a later open warms a fresh model instead of reusing the unloaded one
-        clear_warmed_models()
-    unload = getattr(model, "unload", None)
-    if callable(unload):
-        unload()
 
 
 app = typer.Typer(help="Agent memory: save facts and search them over MCP.")
