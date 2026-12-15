@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Any
 
 from nemo_retriever.common.schemas.pipeline_spec import PipelineSpec
+from nemo_retriever.common.vdb.uri import normalize_vdb_upload_kwargs
 
 
 # ----------------------------------------------------------------------
@@ -311,23 +312,20 @@ class SinkUrlAllowlist:
                 "Operator must populate sinks.vdb_uri_schemes in retriever-service.yaml.",
                 status_code=403,
             )
-        vdb_kwargs = params.get("vdb_kwargs") or {}
-        uri = vdb_kwargs.get("lancedb_uri") or vdb_kwargs.get("uri")
-        if uri is None:
-            raise PolicyError(
-                "vdb_upload_params.vdb_kwargs must include a remote 'lancedb_uri' "
-                "(local LanceDB paths are not reachable from worker pods).",
-                status_code=400,
-            )
-        if "*" in self.vdb_uri_schemes:
-            return
+        try:
+            vdb_kwargs = normalize_vdb_upload_kwargs(params.get("vdb_kwargs"))
+        except ValueError as exc:
+            raise PolicyError(str(exc), status_code=400) from exc
+        uri = vdb_kwargs["uri"]
         scheme = _scheme_of(uri)
-        if scheme not in self.vdb_uri_schemes:
+        if "*" not in self.vdb_uri_schemes and scheme not in self.vdb_uri_schemes:
             raise PolicyError(
-                f"vdb_upload_params.vdb_kwargs.lancedb_uri scheme {scheme!r} is not "
+                f"vdb_upload_params.vdb_kwargs.uri scheme {scheme!r} is not "
                 f"in the allowed list {sorted(self.vdb_uri_schemes)!r}.",
                 status_code=403,
             )
+        # Forward exactly the destination that passed the policy check.
+        params["vdb_kwargs"] = vdb_kwargs
 
     # ── introspection ──────────────────────────────────────────────
 
