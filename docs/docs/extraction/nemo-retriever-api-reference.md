@@ -13,7 +13,7 @@ observe one or more of the following:
 - Python configuration or dependency exceptions, such as `ValueError`,
   `ImportError`, or `RuntimeError`.
 - `GraphIngestionError` for row-level failures from explicitly configured
-  remote NIM stages in `run_mode="inprocess"`, `"batch"`, or `"live"` when
+  remote NIM stages in `run_mode="inprocess"` or `"batch"` when
   `error_policy="raise"` (the default).
 - HTTP status codes or gRPC errors returned by a remote NIM or by the
   Retriever service. These are transport or upstream-service statuses, not
@@ -33,10 +33,8 @@ Before you call `.ingest()`, `.ingest_stream()`, or `.aingest_stream()`,
 configure at least one input source by calling `.files()`, `.urls()`,
 `.texts()`, or `.buffers()` with a nonempty value. Omitting input configuration
 or passing an empty collection raises `ValueError` before pipeline execution.
-
-In [live mode](#live-run-mode), use only one of `.files()`, `.texts()`, or
-`.buffers()` per call. For a [live HTTP deployment](#live-deployment), leave
-the server pipeline inputs empty. Clients send the inputs with each request.
+For a [live deployment](#live-deployment), leave the server pipeline inputs
+empty. Each client supplies the inputs in its request.
 
 A configured source can legitimately produce blank text or an empty result.
 For example, OCR can find no text on an image-only page. This outcome does not
@@ -46,7 +44,7 @@ A nonempty optional glob passed to `.files()` also counts as a configured
 source. If it matches no files, `.ingest()` can return an empty result, and the
 streaming methods can yield no results.
 
-In the `inprocess`, `batch`, and `live` run modes, `.files()` and
+In the `inprocess` and `batch` run modes, `.files()` and
 `create_ingestor(documents=...)` also accept directories, which expand
 recursively to their supported files. A directory that contains no supported
 files raises `FileNotFoundError`.
@@ -578,15 +576,10 @@ visible. In service mode, failures are also available from
 
 ### What the raise error policy covers
 
-The strict policy checks the remote NIM stages in the following table.
-Local page extraction, caption, audio, video and ASR failures can still
-appear as row-level errors.
-
-In live mode, the dedicated PDF graph also checks for unreadable input at
-the PDF split stage. By default, a PDFium error at that stage raises
-`ValueError` before uploading records. Use `error_policy="collect"` or
-`return_failures=True` to keep the error in the results. This check does
-not apply to the multi-type operator (`extraction_mode="auto"`).
+The strict policy applies only to stages where you explicitly configure a
+remote NIM invoke URL. It does not raise for local-only PDFium parsing,
+caption, audio or video, or ASR failures, even when those stages populate
+row-level error fields.
 
 | Configured invoke URL | DataFrame column scanned | Stage label in messages |
 | --- | --- | --- |
@@ -692,9 +685,7 @@ Large PDFs are split into page batches before Ray processing so extraction can r
 
 To tune splitter throughput from the CLI, use `--pdf-split-batch-size` (Ray actor batch size for the splitter stage). Refer to [Local and batch ingest](https://github.com/NVIDIA/NeMo-Retriever/tree/26.08.1/nemo_retriever/docs/cli#local-and-batch-ingest) in the CLI reference.
 
-Use [`ServiceIngestor.pdf_split_config()`](#service-ingestor) to configure PDF
-page batches on the remote gateway with `run_mode="service"`. The `inprocess`,
-`batch`, and `live` run modes split PDFs automatically on the default graph path.
+**Python client (`pdf_split_config`):** Only [`ServiceIngestor.pdf_split_config()`](#service-ingestor) records page-chunking settings in the request pipeline spec for the remote gateway. Obtain that object with `create_ingestor(run_mode="service")`. Local graph ingest (`run_mode="inprocess"` or `"batch"`) does not implement this method. PDFs are split automatically on the default graph ingest path without client-side configuration.
 
 ## One-shot text generation { #one-shot-text-generation }
 
@@ -809,13 +800,12 @@ Use the following public import paths:
 
 ### Public ingestion factory { #public-ingestion-factory }
 
-`create_ingestor()` returns a concrete ingestion client from `run_mode`. The supported values are `inprocess`, `batch`, `live`, and `service`.
+`create_ingestor()` returns a concrete ingestion client from `run_mode`. The supported values are `inprocess`, `batch`, and `service`.
 
 | `run_mode` | Runtime type | Execution |
 | --- | --- | --- |
 | `inprocess` | `GraphIngestor` | Local in-process graph. This is the default. |
 | `batch` | `GraphIngestor` | Ray Data graph. |
-| `live` | `GraphIngestor` | Reuse Ray actors between calls locally or [share one pipeline over HTTP](#live-deployment). |
 | `service` | `ServiceIngestor` | Remote Retriever service. |
 
 The function is annotated as returning the shared `Ingestor` interface. At runtime it returns `GraphIngestor` or `ServiceIngestor`. Use the generated class entries below for run-mode-specific methods.
@@ -827,7 +817,6 @@ from nemo_retriever import GraphIngestionError, create_ingestor
 
 graph = create_ingestor(run_mode="inprocess")
 batch = create_ingestor(run_mode="batch")
-live = create_ingestor(run_mode="live")
 service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 ```
 
@@ -838,51 +827,9 @@ service = create_ingestor(run_mode="service", base_url="http://localhost:7670")
 
 ### Graph ingest { #graph-ingestor }
 
-`create_ingestor(run_mode="inprocess")`, `create_ingestor(run_mode="batch")`, and `create_ingestor(run_mode="live")` return `GraphIngestor`. Import the class from `nemo_retriever.ingestor.graph_ingestor` when you need the type explicitly. Import `GraphIngestionError` from `nemo_retriever`.
+`create_ingestor(run_mode="inprocess")` and `create_ingestor(run_mode="batch")` return `GraphIngestor`. Import the class from `nemo_retriever.ingestor.graph_ingestor` when you need the type explicitly. Import `GraphIngestionError` from `nemo_retriever`.
 
 `GraphIngestor` methods include `extract_html()`, `extract_audio()`, `extract_video()`, `get_error_rows()`, and `get_dataset()`. `get_error_rows()` filters rows that contain stage error payloads from a pandas DataFrame or Ray Dataset. If you omit `dataset`, it uses the dataset retained from the last `ingest()` call. `get_dataset()` returns that retained dataset.
-
-#### Keep models loaded between ingest calls { #live-run-mode }
-
-Configure a live ingestor before the first `.ingest()` call. Then change
-only the inputs. Each call starts the Ray workers it needs and reuses
-loaded models when possible. To share workers across processes,
-[deploy the pipeline over HTTP](#live-deployment).
-
-This example processes two sets of PDFs with the same pipeline.
-
-```python
-from nemo_retriever import create_ingestor
-
-ingestor = create_ingestor(run_mode="live").extract().embed().vdb_upload(vdb_kwargs={"overwrite": False})
-try:
-    ingestor.files(["/data/first/*.pdf"]).ingest()
-    ingestor.files(["/data/second/*.pdf"]).ingest()
-finally:
-    ingestor.close()
-```
-
-To change stages, models, or resource settings, create a new ingestor.
-Changing stages after the first call raises `ValueError`. Calling `close()`
-waits for active calls and stops the workers. The next call starts workers
-with the same configuration.
-
-The following rules apply to live ingestion.
-
-- Wait for each direct `.ingest()` call to finish before changing inputs. Results follow completion order.
-- Submit files that require different extraction graphs in separate calls. Live mode rejects `.urls()` and video graphs that deduplicate frame text or fuse audio with frames.
-- With `error_policy="raise"` and `return_failures=False`, live mode checks each batch for [remote stage errors](#what-the-raise-error-policy-covers) before upload.
-- If record generation fails during a streaming LanceDB upload, the table retains earlier writes and excludes the failed upload. Finalization errors can occur after a commit.
-
-Workers reserve resources between calls. PyTorch can cache freed GPU memory.
-Live mode can release idle workers for a different input type. It allows
-15 minutes for worker startup before raising `TimeoutError`. Some models
-load on first inference.
-
-Batch and live modes use the same stage batch sizes. Stage defaults take
-precedence over `GraphIngestor(batch_size=...)`. To send up to 7 rows per
-Parse call, pass `node_overrides={"NemotronParseActor": {"batch_size": 7}}`
-to `create_ingestor()`.
 
 #### Choose whether to return result rows { #return-ingest-results }
 
@@ -892,7 +839,7 @@ You can pass the setting directly to `.ingest()` or through `params`.
 
 | Pipeline | Default result |
 | --- | --- |
-| Batch or live graph with a final streaming-capable VDB upload, `error_policy="raise"`, and `return_failures=False`. | A one-row summary DataFrame with `input_rows` and `submitted_records`. |
+| Batch graph with a final streaming-capable VDB upload, `error_policy="raise"`, and `return_failures=False`. | A one-row summary DataFrame with `input_rows` and `submitted_records`. |
 | Other graph configurations, including in-process and extraction-only pipelines. | Full result rows in a DataFrame. |
 | Service `.ingest()` and `.ingest_async()`. | Completion metadata and failures in `ServiceIngestResult`, with `.dataframe=None`. |
 
@@ -901,9 +848,9 @@ service mode, this also fetches completed result payloads into
 `ServiceIngestResult.dataframe`. Requesting embeddings or a result schema
 does not enable result fetching by itself.
 
-Explicit `GraphIngestor.ingest(return_results=False)` requires the batch or
-live summary configuration above. Other graph configurations raise
-`ValueError`. In summary mode, `get_dataset()` returns the summary.
+Explicit `GraphIngestor.ingest(return_results=False)` requires the batch
+summary configuration above. Other graph configurations raise
+`ValueError`. In batch summary mode, `get_dataset()` returns the summary.
 Refer to [Return a batch ingest summary](vdbs.md#batch-ingest-summary) for
 supported backends and count definitions.
 
@@ -929,15 +876,12 @@ configuration and raises `ValueError` otherwise.
 
 ### Deploy a live pipeline over HTTP { #live-deployment }
 
-Configure a [live ingestor](#live-run-mode) on the server. Calling
-`create_app()` fixes the stages, models, and storage destination for all
-clients. Each client sends its own inputs and receives its own results.
-To change the pipeline, redeploy with a new ingestor. For a custom Hub
-embedding model, pin `embed_model_revision` so later calls resolve the same
-weights. Live mode rejects a change in the resolved model or revision.
+Use a live deployment when several clients need the same ingestion pipeline.
+`create_app()` copies the configuration of a batch ingestor without inputs.
+To change stages, models, or storage, create a new app and redeploy it.
 
-Save the following code as `deployment.py`. Leave the pipeline inputs empty.
 Set `LIVE_API_KEY` to the same secret on the server and each client.
+Save the following code as `deployment.py` on the server.
 
 ```python
 import os
@@ -945,20 +889,20 @@ import os
 from nemo_retriever import create_ingestor
 from nemo_retriever.live import create_app
 
-pipeline = create_ingestor(run_mode="live").extract()
+pipeline = create_ingestor(run_mode="batch").extract()
 app = create_app(pipeline, api_key=os.environ["LIVE_API_KEY"])
 ```
 
-Start Uvicorn in the same directory. Use one server process so all requests
-share the same Ray workers.
+Start one Uvicorn process so clients share the same Ray workers.
+The first request starts the workers it needs. Later requests reuse them.
+If you mount the app inside FastAPI, start its lifespan from the parent
+with `async with app.router.lifespan_context(app)` so workers drain on shutdown.
 
 ```bash
 uvicorn deployment:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-Connect from another Python process. The first request starts the workers
-it needs. The following example prints the extracted text from the returned
-pandas DataFrame.
+Run this example in another process to verify that the server returns your text.
 
 ```python
 import os
@@ -970,78 +914,38 @@ result = client.ingest(texts=["Hello from a live client."])
 print(result["text"].tolist())
 ```
 
-To upload a local file, call `client.ingest(files=["./Report [final].pdf"])`.
-The client sends the contents and the literal filename. The server identifies
-this file as `upload://Report [final].pdf`. Use distinct filenames within a
-request. Send text and files separately. Group files by extraction graph.
+To upload a file, call `client.ingest(files=["report.pdf"])`. The server
+identifies the file as `upload://report.pdf`. Use distinct filenames within a
+request. Send files that need different extraction graphs in separate requests.
 
-`LiveClient` defaults to a 900-second timeout. Pass `timeout=1800` to allow
-more time for the first request. A write can continue after a timeout.
-Check the destination before retrying.
+`LiveClient` sends `POST /v1/ingest` with `Authorization: Bearer <key>` and
+either `texts` form fields or `files` uploads. The response contains `columns`
+and `rows`. The client returns a DataFrame with the [batch pipeline's default
+result](#return-ingest-results). Check for [row-level errors](#row-level-error-payloads)
+even on HTTP `200`. `GET /v1/health` checks only that the server responds.
 
-You can also use the HTTP endpoints directly.
+#### Share workers and control request limits
 
-- `GET /v1/health` checks that the HTTP server responds. It can return HTTP `200` before workers load or while the server is at capacity. To check pipeline readiness, submit a representative input and verify the result.
-- `POST /v1/ingest` accepts repeated `texts` form fields or `files` uploads. Every ingest request requires `Authorization: Bearer <key>`, including when another application mounts the live app.
+With the example pipeline, the server can process single PDFs concurrently
+and batch requests that each contain one nonblank text. Each client receives
+only its own results. Pass these options to `create_app()` to adjust the defaults.
 
-If you mount the live app inside another FastAPI application, start the
-request queue by entering `async with app.router.lifespan_context(app)`
-in the parent application's lifespan and keep it open until shutdown.
-
-The JSON response contains column names in `columns` and result objects
-in `rows`. The client reconstructs a DataFrame with the
-[pipeline's default result](#return-ingest-results), including a summary
-for eligible vector database uploads. Extracted rows include available
-embeddings and omit raw image payloads.
-
-The server returns HTTP `422` for incompatible file combinations and, by
-default, [unreadable PDFs](#what-the-raise-error-policy-covers). Unexpected
-graph failures return HTTP `500`. Check the rows for
-[stage errors](#row-level-error-payloads) even on HTTP `200`. The server
-returns `stage` and `type` when available and omits worker exception messages
-and tracebacks.
-
-#### Configure request limits and batching
-
-For concurrent processing, use `.extract()` with optional `.embed()`,
-`error_policy="raise"`, and no source mappings. Keep `text_column="text"`
-and avoid `path` or `metadata` as the embedding output column.
-
-The server can run up to eight compatible calls at a time.
-
-- **One nonblank text per request.** Use the default extraction mode, `extraction_mode="text"`, or `extraction_mode="auto"`. The server can batch consecutive read-only requests. Each client receives its own rows with source identifier `inline://00000000`.
-- **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. Each PDF runs independently. Separate requests can use the same filename.
-
-For local LanceDB, use `.vdb_upload(vdb_kwargs={"overwrite": False})` to
-append results. The default replaces the table. Omit `stream_operation_id`.
-It identifies a single write, so `create_app()` rejects a fixed value.
-
-The server prepares each append independently and writes to the table
-one request at a time. A short upload can finish before an earlier large
-upload. Reserve temporary disk space for concurrent appends that exceed
-8 MiB of serialized records each.
-
-The server processes other requests one at a time, including requests with
-multiple inputs, other file types, webhooks, table overwrites, or writes to
-remote or service tables.
-
-Pass the following keyword arguments to `create_app()` to tune the deployment.
-Use positive integers for these settings. Only `batch_wait_ms` also accepts
-`0`. Request batching is independent of [stage batch sizes](#live-run-mode).
-
-| Argument | Default | Behavior |
+| Option | Default | Behavior |
 | --- | --- | --- |
-| `max_pending_requests` | `32` | Limits concurrent ingest requests, including requests still uploading, queued, or running. |
-| `max_batch_size` | `8` | Limits the number of text requests per pipeline call. Set to `1` to disable text batching while keeping concurrent processing enabled. |
-| `batch_wait_ms` | `5` | Sets the maximum wait in milliseconds after the first eligible text request. The wait ends when the batch fills. Set to `0` to skip the wait. |
-| `max_file_bytes` | `64 * 1024 * 1024` | Limits each uploaded file to 64 MiB by default. |
-| `max_request_bytes` | `128 * 1024 * 1024` | Limits the entire request body, including form encoding, to 128 MiB by default. |
+| `max_batch_size` | `8` | Limits text requests per batch. Set to `1` to disable batching. |
+| `batch_wait_ms` | `5` | Limits the wait for a text batch to fill, in milliseconds. |
+| `max_pending_requests` | `32` | Counts requests that are uploading, waiting, or running. |
+| `max_file_bytes` | `64 * 1024 * 1024` | Limits each file to 64 MiB by default. |
+| `max_request_bytes` | `128 * 1024 * 1024` | Limits the request body, including form encoding, to 128 MiB by default. |
 
-When the server reaches `max_pending_requests`, it rejects additional ingest
-requests with HTTP `503` and `Retry-After: 1`. Wait at least 1 second before
-retrying. If a file or request exceeds its size limit, the server returns
-HTTP `413`. Reduce the file size or split the inputs into smaller requests.
-`LiveClient.ingest()` raises `httpx.HTTPStatusError` for both responses.
+At capacity, the server returns HTTP `503` with `Retry-After: 1`. Wait at
+least 1 second before retrying. For HTTP `413`, reduce the upload size.
+For HTTP `422`, check the input types and whether your PDFs open correctly.
+
+To append to local LanceDB, add `.embed().vdb_upload(vdb_kwargs={"overwrite": False})`
+to the server pipeline. The default replaces the table. Omit `stream_operation_id`
+because each request is a separate write. A write can continue after a client
+timeout. Check the table before retrying.
 
 ::: nemo_retriever.live.create_app
     options:

@@ -10,7 +10,6 @@ Concrete implementations are provided by runmodes:
 
 - inprocess: local Python process, no framework assumptions
 - batch: large-scale batch execution
-- live: the batch plan on Ray actors that stay loaded between ingest calls
 - service: remote ingestion service
 """
 
@@ -48,28 +47,8 @@ def create_ingestor(
     params: IngestorCreateParams | None = None,
     **kwargs: Any,
 ) -> "Ingestor":
-    """Create an ingestor for a local graph or the job service.
-
-    Parameters
-    ----------
-    run_mode
-        Use ``inprocess`` for local execution, ``batch`` for Ray Data, or
-        ``live`` to keep Ray actors between calls. Use ``service`` to connect
-        to the job API. For an HTTP live deployment use ``LiveClient``.
-    params
-        Initial sources and runtime options.
-    **kwargs
-        Overrides for the supplied creation parameters.
-
-    Returns
-    -------
-    Ingestor
-        A ``GraphIngestor`` or, for ``service``, a ``ServiceIngestor``.
-
-    Raises
-    ------
-    ValueError
-        If the run mode or creation parameters are invalid.
+    """
+    Graph-only ingestion factory.
     """
     merged = _merge_params(params, kwargs)
     if isinstance(merged, IngestorCreateParams):
@@ -89,10 +68,8 @@ def create_ingestor(
             service_kwargs["max_concurrency"] = parsed.max_concurrency
         return ServiceIngestor(**service_kwargs)
 
-    if run_mode not in {"batch", "inprocess", "live"}:
-        raise ValueError(
-            f"create_ingestor supports run modes 'inprocess', 'batch', 'live', and 'service'; got {run_mode!r}."
-        )
+    if run_mode not in {"batch", "inprocess"}:
+        raise ValueError(f"create_ingestor supports run modes 'inprocess', 'batch', and 'service'; got {run_mode!r}.")
 
     from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 

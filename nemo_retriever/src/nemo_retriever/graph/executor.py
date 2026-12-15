@@ -646,11 +646,6 @@ class RayDataExecutor(AbstractExecutor):
         self._auto_concurrency_nodes = auto_concurrency_nodes or set()
         self._resources_preflight_complete = False
 
-    @staticmethod
-    def _plan_resources(ray: Any) -> ClusterResources:
-        """Cluster resources that size this executor's stages."""
-        return gather_cluster_resources(ray)
-
     def _has_remote_endpoint(self, node: Node) -> bool:
         """Return whether a node delegates inference to a remote endpoint."""
         if any("invoke_url" in key and bool(value) for key, value in node.operator_kwargs.items()):
@@ -683,18 +678,17 @@ class RayDataExecutor(AbstractExecutor):
         )
         return float(self._default_num_gpus)
 
-    def _node_batch_size(self, node: Node, overrides: Dict[str, Any]) -> int:
+    def _node_batch_size(self, node: Node) -> int:
         """Resolve the rows passed to one operator call for a graph node."""
-        if "batch_size" in overrides:
-            return overrides["batch_size"]
         # vLLM-backed actors handle their own batching efficiently
         # (continuous batching), so feed them more rows per call.
         from nemo_retriever.operators.extract.parse.nemotron_parse import NemotronParseActor, NemotronParseGPUActor
         from nemo_retriever.operators.extract.caption.caption import CaptionGPUActor
 
-        if issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor)):
-            return NEMOTRON_PARSE_BATCH_SIZE
-        return self._default_batch_size
+        vllm = issubclass(node.operator_class, (NemotronParseActor, NemotronParseGPUActor, CaptionGPUActor))
+        default = NEMOTRON_PARSE_BATCH_SIZE if vllm else self._default_batch_size
+        size: int = self._node_overrides.get(node.name, {}).get("batch_size", default)
+        return size
 
     def _preflight_resources(
         self,
@@ -963,22 +957,13 @@ class RayDataExecutor(AbstractExecutor):
         Parameters
         ----------
         data
-            A path or list of glob patterns for ``ray.data.read_binary_files``,
-            a pandas DataFrame of input rows, or an existing ``ray.data.Dataset``.
+            Input to ``ray.data.read_binary_files`` (a path or list of glob patterns)
+            **or** an already-constructed ``ray.data.Dataset``.
 
         Returns
         -------
         ray.data.Dataset
             The lazy Ray dataset with all graph stages appended.
-
-        Raises
-        ------
-        TypeError
-            If the input type or keyword arguments are unsupported.
-        ValueError
-            If the graph or resource plan cannot run on the cluster.
-        FileNotFoundError
-            If an explicit file path does not exist.
         """
         if kwargs:
             unsupported = ", ".join(sorted(kwargs))
@@ -997,12 +982,9 @@ class RayDataExecutor(AbstractExecutor):
         ray = ensure_local_ray_runtime(self._ray_address)
         import ray.data as rd
 
-        if isinstance(data, pd.DataFrame):
-            data = rd.from_items(data.to_dict("records"))
         if not isinstance(data, (rd.Dataset, str, list)):
             raise TypeError(
-                "data must be a path/glob string, list of globs, pandas.DataFrame, or ray.data.Dataset, "
-                f"got {type(data).__name__}"
+                f"data must be a path/glob string, list of globs, or ray.data.Dataset, " f"got {type(data).__name__}"
             )
 
         input_paths: Optional[List[str]] = None
@@ -1083,7 +1065,7 @@ class RayDataExecutor(AbstractExecutor):
         for node in nodes:
             overrides = dict(self._node_overrides.get(node.name, {}))
             target_num_rows_per_block = overrides.pop("target_num_rows_per_block", None)
-            batch_size = self._node_batch_size(node, overrides)
+            batch_size = self._node_batch_size(node)
             overrides.pop("batch_size", None)
             batch_format = overrides.pop("batch_format", self._default_batch_format)
             num_cpus = overrides.pop("num_cpus", self._default_num_cpus)

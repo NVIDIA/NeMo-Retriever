@@ -2,458 +2,325 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Serve a configured live ingestion pipeline and submit documents over HTTP."""
-
-from __future__ import annotations
+"""Serve one configured Ray pipeline to independent HTTP clients."""
 
 import asyncio
 import hmac
 import logging
 from collections.abc import AsyncIterator, Sequence
-from contextlib import ExitStack, asynccontextmanager, suppress
-from copy import copy
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, closing, suppress
+from copy import copy, deepcopy
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Literal, overload
 
 import anyio
 import httpx
 import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.routing import APIRoute
 from fastapi.security.utils import get_authorization_scheme_param
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt, StringConstraints, validate_call
 from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from nemo_retriever.common.inline_text import inline_text_source_id, normalize_inline_texts
 from nemo_retriever.common.input_files import input_type_for_path
 from nemo_retriever.common.params import VdbUploadParams
 from nemo_retriever.common.stage_errors import ERROR_FIELD_KEYS
-from nemo_retriever.graph.live_executor import LiveInputError
+from nemo_retriever.graph.live_executor import LiveInputError, _LiveWorkers
+from nemo_retriever.ingestor import Ingestor
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.ingestor.results import dataframe_to_transport_records
 
 logger = logging.getLogger(__name__)
-
-# Limit concurrent graph executions independently of HTTP admission and text batching.
 _MAX_ACTIVE_GROUPS = 8
 
 
+type _Input = tuple[Literal["texts"], list[str]] | tuple[Literal["files"], list[UploadFile]]
+type _Paths = str | Path | Sequence[str | Path]
+
+
 class _Result(BaseModel):
-    # Keep the schema even for a document that produced no rows.
     columns: list[str]
-    rows: list[dict[str, Any]]
+    rows: list[dict[str, object]]
 
 
-class _Admission:
-    """Authenticate and reserve a slot before FastAPI parses or spools the body."""
+type _Outcome = _Result | HTTPException
 
-    def __init__(self, app: ASGIApp, *, api_key: str, capacity: int, max_bytes: int) -> None:
-        self.app = app
-        self.api_key = api_key.strip().encode()
-        self.slots = asyncio.Semaphore(capacity)
-        self.max_bytes = max_bytes
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST":
-            await self.app(scope, receive, send)
-            return
-        headers = Headers(scope=scope)
-        scheme, token = get_authorization_scheme_param(headers.get("authorization"))
-        if scheme.lower() != "bearer" or not hmac.compare_digest(token.encode(), self.api_key):
-            response = JSONResponse(
-                {"detail": "Missing or invalid bearer token."}, 401, headers={"WWW-Authenticate": "Bearer"}
-            )
-            await response(scope, receive, send)
-            return
-        if self.slots.locked():
-            response = JSONResponse({"detail": "Live queue full. Retry later."}, 503, headers={"Retry-After": "1"})
-            await response(scope, receive, send)
-            return
+def _admission(api_key: str, capacity: int, max_bytes: int) -> type[APIRoute]:
+    """Authenticate and reserve capacity before FastAPI parses or spools the form."""
+    key = api_key.encode()
+    slots = asyncio.Semaphore(capacity)
 
-        remaining = self.max_bytes
-        detail = f"Reduce the request body to at most {self.max_bytes} bytes."
-        length = headers.get("content-length")
-        try:
-            if length and not length.isdecimal():
-                raise ValueError
-            declared = int(length) if length else 0
-        except ValueError:
-            await JSONResponse({"detail": "Invalid Content-Length."}, 400)(scope, receive, send)
-            return
-        if declared > remaining:
-            await JSONResponse({"detail": detail}, 413)(scope, receive, send)
-            return
-
-        async def limited_receive() -> Message:
-            nonlocal remaining
-            message = await receive()
-            remaining -= len(message.get("body", b""))
-            if remaining < 0:
+    class IngestRoute(APIRoute):
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["method"] != "POST":
+                await super().handle(scope, receive, send)
+                return
+            headers = Headers(scope=scope)
+            scheme, token = get_authorization_scheme_param(headers.get("authorization"))
+            if scheme.lower() != "bearer" or not hmac.compare_digest(token.encode(), key):
+                raise HTTPException(401, "Missing or invalid bearer token.", headers={"WWW-Authenticate": "Bearer"})
+            if slots.locked():
+                raise HTTPException(503, "Live queue full. Retry later.", headers={"Retry-After": "1"})
+            remaining = max_bytes
+            detail = f"Reduce the request body to at most {max_bytes} bytes."
+            length = headers.get("content-length", "0")
+            if not length.isdecimal() or len(length) > 20:
+                raise HTTPException(400, "Invalid Content-Length.")
+            if int(length) > remaining:
                 raise HTTPException(413, detail)
-            return message
 
-        async with self.slots:
-            await self.app(scope, limited_receive, send)
+            async def limited_receive() -> Message:
+                nonlocal remaining
+                message = await receive()
+                remaining -= len(message.get("body", b""))
+                if remaining < 0:
+                    raise HTTPException(413, detail)
+                return message
 
+            async with slots:
+                await super().handle(scope, limited_receive, send)
 
-@dataclass
-class _Call:
-    texts: list[str]
-    files: list[UploadFile]
-    result: asyncio.Future[_Result]
-    shared: bool
-    deadline: float | None  # Only single texts have a batching window.
-
-
-def _redact_errors(record: dict[str, Any], embedding_column: str | None = None) -> None:
-    """Keep actionable stage/type information without returning workers' exception details."""
-    for key, value in record.items():
-        if value is None or (key == embedding_column and isinstance(value, list)):
-            continue
-        if key in ERROR_FIELD_KEYS or (embedding_column and key == f"{embedding_column}_error"):
-            if isinstance(value, dict):
-                public = {field: value[field] for field in ("stage", "type") if field in value}
-                if value:
-                    record[key] = public or {"message": "Ingestion failed."}
-            elif value and isinstance(value, (str, list)):
-                record[key] = "Ingestion failed."
-        elif isinstance(value, dict):
-            _redact_errors(value)
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict):
-                    _redact_errors(item)
+    return IngestRoute
 
 
-def _execute(pipeline: GraphIngestor, calls: list[_Call]) -> list[_Result | HTTPException]:
-    """Run one graph, then route all chunks by source, independent of completion order."""
+def _redact(key: str, value: object, embedding: str | None = None) -> object:
+    """Keep stage and type, never worker tracebacks or another caller's details."""
+    if key == embedding and isinstance(value, list):
+        return value
+    if value and (key in ERROR_FIELD_KEYS or (embedding and key == f"{embedding}_error")):
+        if isinstance(value, dict):
+            return {k: value[k] for k in ("stage", "type") if k in value} or {"message": "Ingestion failed."}
+        return "Ingestion failed." if isinstance(value, (str, list)) else value
+    if isinstance(value, dict):
+        return {k: _redact(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact("", item) for item in value]
+    return value
+
+
+def _execute(pipeline: GraphIngestor, data: _Input, shared: bool, count: int) -> list[_Outcome]:
     request = copy(pipeline)
-    request._shared_live_request = calls[0].shared
-    if calls[0].files:
-        request.buffers([(f"upload://{file.filename}", BytesIO(file.file.read())) for file in calls[0].files])
+    request._shared_live_request = shared
+    if data[0] == "files":
+        request.buffers([(f"upload://{f.filename}", BytesIO(f.file.read())) for f in data[1]])
     else:
-        request.texts([text for call in calls for text in call.texts])
+        request.texts(data[1])
 
-    # Isolate strict remote errors by source. For local operators keep the
-    # usual ingest policy, which returns collected diagnostics in the rows.
     failures = []
-    if len(calls) > 1 and request._remote_stage_diagnostics():
+    if count > 1 and request._remote_stage_diagnostics():
         frame, failures = request.ingest(return_failures=True)
     else:
         frame = request.ingest()
-    embedding_column = getattr(pipeline._embed_params, "output_column", None) or "embedding"
-    rows = dataframe_to_transport_records(frame, return_embeddings=True, embedding_column=embedding_column)
+    embedding = getattr(request._embed_params, "output_column", None) or "embedding"
+    rows = dataframe_to_transport_records(frame, return_embeddings=True, embedding_column=embedding)
+    # Route every chunk by source, including out-of-order rows and empty results.
+    grouped = {inline_text_source_id(i): _Result(columns=list(frame.columns), rows=[]) for i in range(count)}
+    single = inline_text_source_id(0)
     for row in rows:
-        _redact_errors(row, embedding_column)
-    columns = list(frame.columns)
-    if len(calls) == 1:
-        return [_Result(columns=columns, rows=rows)]
-
-    # Route by logical source, never completion order. One input can produce
-    # many rows, no rows, or a source-level failure.
-    sources = [inline_text_source_id(i) for i in range(len(calls))]
-    grouped = {source: _Result(columns=columns, rows=[]) for source in sources}
+        source = single
+        if count > 1:
+            source, row["path"] = row["path"], single
+        grouped[source].rows.append({k: _redact(k, v, embedding) for k, v in row.items()})
     failed = {source for source, _ in failures}
     if failed - grouped.keys():
         raise RuntimeError("The live graph returned a failure without a known source.")
-    for row in rows:
-        source = row["path"]
-        row["path"] = inline_text_source_id(0)
-        grouped[source].rows.append(row)
-
-    return [
-        HTTPException(500, "Ingestion failed for this source.") if source in failed else grouped[source]
-        for source in sources
-    ]
+    return [HTTPException(500, "Ingestion failed for this source.") if k in failed else v for k, v in grouped.items()]
 
 
-async def _run_batch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], group: list[_Call]) -> None:
-    try:
-        results = await asyncio.to_thread(_execute, pipeline, group)
-        for call, result in zip(group, results, strict=True):
-            if isinstance(result, HTTPException):
-                call.result.set_exception(result)
-            else:
-                call.result.set_result(result)
-    except LiveInputError as exc:
-        for call in group:
-            call.result.set_exception(HTTPException(422, str(exc)))
-    except Exception:
-        logger.error(
-            "Live ingestion failed (input=%s, requests=%d)",
-            "files" if group[0].files else "texts",
-            len(group),
-            exc_info=True,
-        )
-        for call in group:
-            if not call.result.done():
-                call.result.set_exception(HTTPException(500, "Ingestion failed."))
-    finally:
-        for _ in group:
-            queue.task_done()
-
-
-async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_size: int) -> None:
-    """Form groups in arrival order. Independent groups can use the same warm actors."""
-    pending = None
-    active = asyncio.Semaphore(_MAX_ACTIVE_GROUPS)
-    async with asyncio.TaskGroup() as tasks:
-        while True:
-            first = pending or await queue.get()
-            pending = None
-            group = [first]
-            if first.deadline is not None:
-                # Only combine adjacent single texts. Keep the next request in order.
-                with suppress(TimeoutError):
-                    async with asyncio.timeout_at(first.deadline):
-                        while len(group) < batch_size:
-                            pending = await queue.get()
-                            if pending.deadline is None:
-                                break
-                            group.append(pending)
-                            pending = None
-            if not first.shared:
-                await _run_batch(pipeline, queue, group)
-            else:
-                await active.acquire()
-                task = tasks.create_task(_run_batch(pipeline, queue, group))
-                task.add_done_callback(lambda _: active.release())
-            # Each future can own a large response. Drop it before the queue goes idle.
-            del first, group
-
-
-def _can_overlap_uploads(upload: VdbUploadParams | None) -> bool:
-    """Only local LanceDB appends have an independent, per-table serialized write."""
-    if upload is None:
-        return True
-    options = upload.vdb_kwargs
-    if (
-        upload.vdb_op != "lancedb"
-        or options.get("overwrite") is not False
-        or options.get("_service_table_schema")
-        or options.get("_service_index_mode") is not None
-    ):
-        return False
+def _local_append(upload: VdbUploadParams) -> bool:
     from nemo_retriever.common.vdb.lancedb import _is_filesystem_lancedb_uri
 
-    return _is_filesystem_lancedb_uri(options.get("uri") or "lancedb")
-
-
-def create_app(
-    pipeline: GraphIngestor,
-    *,
-    api_key: str,
-    max_pending_requests: int = 32,
-    max_batch_size: int = 8,
-    batch_wait_ms: int = 5,
-    max_file_bytes: int = 64 * 1024 * 1024,
-    max_request_bytes: int = 128 * 1024 * 1024,
-) -> FastAPI:
-    """Serve one live pipeline in a single ASGI worker.
-
-    Parameters
-    ----------
-    pipeline
-        A live ingestor configured with stages and no inputs. The application
-        freezes its configuration and closes its workers after draining accepted
-        calls. To change stages or settings, deploy a new pipeline.
-    api_key
-        Bearer token that clients must supply to submit documents.
-    max_pending_requests
-        Maximum simultaneous uploads, waiting requests and running calls
-        combined. Additional requests receive HTTP 503.
-    max_batch_size
-        Maximum compatible single-text requests per graph call. Set to one
-        to disable grouping. Up to eight compatible graph calls can share
-        workers. Explicit local LanceDB appends prepare each text or PDF
-        independently. Table writes remain serialized.
-    batch_wait_ms
-        Maximum time to wait for a group to fill, in milliseconds.
-    max_file_bytes
-        Maximum bytes in each uploaded file.
-    max_request_bytes
-        Maximum bytes in the whole request body including form encoding.
-        Exceeding either byte limit returns HTTP 413.
-
-    Returns
-    -------
-    FastAPI
-        An application with a health check and a synchronous ingest endpoint.
-
-    Raises
-    ------
-    ValueError
-        If the pipeline has inputs or a fixed LanceDB stream operation ID,
-        the mode is invalid, the key is empty, or the limits are invalid.
-    """
-    if not isinstance(pipeline, GraphIngestor) or pipeline._live_pools is None:
-        raise ValueError("Configure the deployment with create_ingestor(run_mode='live').")
-    if pipeline._documents or pipeline._inline_texts or pipeline._buffers or pipeline._urls:
-        raise ValueError("Configure the pipeline without inputs. Clients supply documents with each request.")
-    upload = pipeline._vdb_upload_params
-    if upload and upload.vdb_op == "lancedb" and upload.vdb_kwargs.get("stream_operation_id") is not None:
-        raise ValueError("Remove stream_operation_id from the deployment. Each request is a separate write.")
-    if not api_key.strip():
-        raise ValueError("Set a non-empty api_key for the live deployment.")
-    for name, value in (
-        ("max_pending_requests", max_pending_requests),
-        ("max_batch_size", max_batch_size),
-        ("batch_wait_ms", batch_wait_ms),
-        ("max_file_bytes", max_file_bytes),
-        ("max_request_bytes", max_request_bytes),
-    ):
-        minimum = 0 if name == "batch_wait_ms" else 1
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"Set {name} to an integer of at least {minimum}.")
-
-    pipeline._freeze_live_config()
-    pipeline = copy(pipeline)
-    max_batch_size = min(max_batch_size, max_pending_requests)
-    can_share = (
-        pipeline._error_policy == "raise"
-        and not pipeline._effective_source_map()
-        and _can_overlap_uploads(pipeline._vdb_upload_params)
-        and set(pipeline._stage_order) <= {"extract", "embed"}
-        and (
-            pipeline._embed_params is None
-            or (
-                pipeline._embed_params.text_column == "text"
-                and pipeline._embed_params.output_column not in {"path", "metadata"}
-            )
-        )
+    options = upload.vdb_kwargs
+    return (
+        upload.vdb_op == "lancedb"
+        and options.get("overwrite") is False
+        and not options.get("_service_table_schema")
+        and options.get("_service_index_mode") is None
+        and _is_filesystem_lancedb_uri(options.get("uri") or "lancedb")
     )
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        queue: asyncio.Queue[_Call] = asyncio.Queue(maxsize=max_pending_requests)
-        app.state.queue = queue
-        worker = asyncio.create_task(_dispatch(pipeline, queue, max_batch_size))
-        try:
-            yield
-        finally:
-            await queue.join()
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
-            pipeline.close()
 
-    app = FastAPI(title="NeMo Retriever Live", lifespan=lifespan)
-    app.add_middleware(_Admission, api_key=api_key, capacity=max_pending_requests, max_bytes=max_request_bytes)
+class _Deployment:
+    """One ASGI worker owns the pending text batch and all active graph calls."""
+
+    def __init__(self, graph: GraphIngestor, batch_size: int, wait_ms: int, file_limit: int) -> None:
+        self.graph = graph
+        self.workers = graph._live_workers = _LiveWorkers()
+        self.batch_size = batch_size
+        self.wait = wait_ms / 1000
+        self.file_limit = file_limit
+        self.pending: list[tuple[str, asyncio.Future[_Outcome]]] = []
+        self.timer: asyncio.TimerHandle
+        self.tasks: asyncio.TaskGroup | None = None
+        embed, upload = graph._embed_params, graph._vdb_upload_params
+        self.can_share = (
+            graph._error_policy == "raise"
+            and not graph._effective_source_map()
+            and (upload is None or _local_append(upload))
+            and set(graph._stage_order) <= {"extract", "embed"}
+            and (embed is None or (embed.text_column == "text" and embed.output_column not in {"path", "metadata"}))
+        )
+        self.limit = _MAX_ACTIVE_GROUPS if self.can_share else 1
+        self.active = asyncio.Semaphore(self.limit)
+        self.gate = asyncio.Lock()
+
+    @asynccontextmanager
+    async def lifespan(self, _app: FastAPI) -> AsyncIterator[None]:
+        with closing(self.workers):
+            async with asyncio.TaskGroup() as tasks:
+                self.tasks = tasks
+                yield
+                self.tasks = None
+                self.flush(tasks)
+
+    async def run(self, data: _Input, shared: bool, replies: list[asyncio.Future[_Outcome]]) -> None:
+        try:
+            # Reserve all slots together for exclusive calls, so two writers cannot deadlock.
+            async with AsyncExitStack() as slots:
+                async with self.gate:
+                    for _ in range(1 if shared else self.limit):
+                        await slots.enter_async_context(self.active)
+                outcomes = await asyncio.to_thread(_execute, self.graph, data, shared, len(replies))
+        except LiveInputError as exc:
+            outcomes = [HTTPException(422, str(exc)) for _ in replies]
+        except Exception:
+            logger.exception("Live ingestion failed (input=%s, requests=%d)", data[0], len(replies))
+            outcomes = [HTTPException(500, "Ingestion failed.") for _ in replies]
+        for reply, outcome in zip(replies, outcomes, strict=True):
+            reply.set_result(outcome)
+
+    def flush(self, tasks: asyncio.TaskGroup) -> None:
+        if self.pending:
+            self.timer.cancel()
+            texts, replies = zip(*self.pending, strict=True)
+            tasks.create_task(self.run(("texts", list(texts)), True, list(replies)))
+            self.pending.clear()
+
+    async def ingest(
+        self,
+        texts: Annotated[list[str] | None, Form()] = None,
+        files: Annotated[list[UploadFile] | None, File()] = None,
+    ) -> _Result:
+        tasks = self.tasks
+        if tasks is None:
+            raise HTTPException(503, "Start the live application's ASGI lifespan before accepting requests.")
+        if bool(texts) == bool(files):
+            raise HTTPException(422, "Submit either texts or files in one request.")
+        mode = self.graph._extraction_mode
+        data: _Input
+        if files:
+            names = {f.filename or "" for f in files}
+            if len(names) != len(files) or any("/" in n or "\\" in n or not input_type_for_path(n) for n in names):
+                raise HTTPException(422, "Use distinct, plain filenames with supported extensions.")
+            if any(f.size is None or f.size > self.file_limit for f in files):
+                raise HTTPException(413, f"Limit each file to {self.file_limit} bytes.")
+            data = ("files", files)
+            single_pdf = len(files) == 1 and input_type_for_path(files[0].filename or "") == "pdf"
+            shared = self.can_share and single_pdf and mode in (None, "pdf")
+        else:
+            texts = texts or []
+            data = ("texts", texts)
+            shared = self.can_share and len(texts) == 1 and bool(texts[0].strip()) and mode in (None, "auto", "text")
+
+        loop = asyncio.get_running_loop()
+        reply: asyncio.Future[_Outcome] = loop.create_future()
+        if shared and texts and self.graph._vdb_upload_params is None:
+            self.pending.append((texts[0], reply))
+            if len(self.pending) == 1:
+                self.timer = loop.call_later(self.wait, self.flush, tasks)
+            if len(self.pending) == self.batch_size:
+                self.flush(tasks)
+        else:
+            self.flush(tasks)
+            tasks.create_task(self.run(data, shared, [reply]))
+        return await _wait_for_result(reply)
+
+
+async def _wait_for_result(reply: asyncio.Future[_Outcome]) -> _Result:
+    try:
+        result = await asyncio.shield(reply)
+    except asyncio.CancelledError:
+        # Hold the admission slot and spooled files until the accepted work finishes.
+        with anyio.CancelScope(shield=True):
+            while not reply.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(reply)
+        raise
+    if isinstance(result, HTTPException):
+        raise result
+    return result
+
+
+@validate_call(config=ConfigDict(strict=True, arbitrary_types_allowed=True, hide_input_in_errors=True))
+def create_app(
+    pipeline: Ingestor,
+    *,
+    api_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)],
+    max_pending_requests: PositiveInt = 32,
+    max_batch_size: PositiveInt = 8,
+    batch_wait_ms: NonNegativeInt = 5,
+    max_file_bytes: PositiveInt = 64 * 1024 * 1024,
+    max_request_bytes: PositiveInt = 128 * 1024 * 1024,
+) -> FastAPI:
+    """Serve an input-free batch pipeline in one ASGI worker.
+
+    Settings are copied at creation. Redeploy to change them. The pending limit
+    includes uploads and work in progress. The batch size and wait apply only
+    to compatible single-text requests. Invalid deployment settings raise ValueError.
+    """
+    if not isinstance(pipeline, GraphIngestor) or pipeline._run_mode != "batch":
+        raise ValueError("Configure the deployment with create_ingestor(run_mode='batch').")
+    if pipeline._documents or pipeline._inline_texts or pipeline._buffers or pipeline._urls:
+        raise ValueError("Configure the pipeline without inputs. Clients supply documents with each request.")
+    graph = deepcopy(pipeline)
+    upload = graph._vdb_upload_params
+    if upload and upload.vdb_op == "lancedb" and upload.vdb_kwargs.get("stream_operation_id") is not None:
+        raise ValueError("Remove stream_operation_id from the deployment. Each request is a separate write.")
+    deployment = _Deployment(graph, min(max_batch_size, max_pending_requests), batch_wait_ms, max_file_bytes)
+    app = FastAPI(title="NeMo Retriever Live", lifespan=deployment.lifespan)
 
     @app.get("/v1/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.post("/v1/ingest")
-    async def ingest(
-        texts: Annotated[list[str] | None, Form()] = None,
-        files: Annotated[list[UploadFile] | None, File()] = None,
-    ) -> _Result:
-        if bool(texts) == bool(files):
-            raise HTTPException(422, "Submit either texts or files in one request.")
-        if files:
-            if len({file.filename for file in files}) != len(files):
-                raise HTTPException(422, "Use distinct filenames within one request.")
-            for file in files:
-                name = file.filename or ""
-                if "/" in name or "\\" in name or not input_type_for_path(name):
-                    raise HTTPException(422, "Upload a plain filename with a supported extension.")
-                if file.size is None or file.size > max_file_bytes:
-                    raise HTTPException(413, f"Limit each file to {max_file_bytes} bytes.")
-
-        loop = asyncio.get_running_loop()
-        deadline = None
-        single_text = (
-            texts and len(texts) == 1 and texts[0].strip() and pipeline._extraction_mode in (None, "auto", "text")
-        )
-        single_pdf = (
-            files
-            and len(files) == 1
-            and input_type_for_path(files[0].filename or "") == "pdf"
-            and pipeline._extraction_mode in (None, "pdf")
-        )
-        shared = bool(can_share and (single_text or single_pdf))
-        if shared and single_text and pipeline._vdb_upload_params is None and max_batch_size > 1:
-            deadline = loop.time() + batch_wait_ms / 1000
-        call = _Call(texts or [], files or [], loop.create_future(), shared, deadline)
-        await app.state.queue.put(call)
-        try:
-            return await asyncio.shield(call.result)
-        except asyncio.CancelledError:
-            # FastAPI closes spooled files when the handler exits. An accepted
-            # call still owns those files and its capacity until the worker finishes.
-            with anyio.CancelScope(shield=True):
-                await asyncio.gather(call.result, return_exceptions=True)
-            raise
-
+    route = _admission(api_key, max_pending_requests, max_request_bytes)
+    app.router.add_api_route("/v1/ingest", deployment.ingest, methods=["POST"], route_class_override=route)
     return app
 
 
 class LiveClient:
-    """Send inputs to a live deployment without starting Ray on the client.
-
-    Parameters
-    ----------
-    base_url
-        URL of the deployment, including any path prefix.
-    api_key
-        Bearer token configured by the deployment.
-    timeout
-        HTTP timeout in seconds, including the wait for a cold pipeline.
-    """
+    """Submit inputs to a live deployment without starting Ray on the client."""
 
     def __init__(self, base_url: str, *, api_key: str, timeout: float = 900) -> None:
         self._url = f"{base_url.rstrip('/')}/v1/ingest"
         self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
         self._timeout = timeout
 
-    def ingest(
-        self,
-        *,
-        texts: str | Sequence[str] | None = None,
-        files: str | Path | Sequence[str | Path] | None = None,
-    ) -> pd.DataFrame:
-        """Submit one set of texts or local files and wait for the result.
+    @overload
+    def ingest(self, *, texts: str | Sequence[str]) -> pd.DataFrame: ...
 
-        Parameters
-        ----------
-        texts
-            One string or a sequence of text documents.
-        files
-            One path or a sequence of local paths. Only names and contents
-            are sent to the deployment.
+    @overload
+    def ingest(self, *, files: _Paths) -> pd.DataFrame: ...
 
-        Returns
-        -------
-        pandas.DataFrame
-            Extracted rows or the configured pipeline's upload summary.
+    def ingest(self, *, texts: str | Sequence[str] | None = None, files: _Paths | None = None) -> pd.DataFrame:
+        """Send either inline texts or local files and return the rows or write summary.
 
-        Raises
-        ------
-        ValueError
-            If both inputs or neither input are supplied.
-        OSError
-            If a local file cannot be opened.
-        httpx.HTTPError
-            If the request fails or the deployment returns an error.
+        Raises ValueError for missing or mixed inputs, OSError for unreadable files,
+        and httpx.HTTPError for failed requests.
         """
         documents = normalize_inline_texts(texts) if texts is not None else []
         paths = [files] if isinstance(files, (str, Path)) else files or []
         if bool(documents) == bool(paths):
             raise ValueError("Supply either texts or files in one request.")
-
         with ExitStack() as stack:
             uploads = [("files", (Path(path).name, stack.enter_context(open(path, "rb")))) for path in paths]
             response = httpx.post(
-                self._url,
-                headers=self._headers,
-                data={"texts": documents} if documents else None,
-                files=uploads,
-                timeout=self._timeout,
+                self._url, headers=self._headers, data={"texts": documents}, files=uploads, timeout=self._timeout
             )
         response.raise_for_status()
-        result = response.json()
-        return pd.DataFrame.from_records(result["rows"], columns=result["columns"])
+        result = _Result.model_validate_json(response.content)
+        return pd.DataFrame.from_records(result.rows, columns=result.columns)
