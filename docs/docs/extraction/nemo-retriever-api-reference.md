@@ -1007,22 +1007,18 @@ messages and tracebacks.
 
 #### Configure request limits and batching
 
-The server can combine consecutive requests into a single pipeline call
-for the following inputs.
-
-- **One nonblank text per request.** Use the default extraction mode or `extraction_mode="text"`. Each response uses `inline://00000000` as the source identifier for its text.
-- **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. The server starts a new batch if a filename repeats or the combined file size would exceed `max_request_bytes`.
-
-The server keeps text and PDF batches separate. Each client waits for its
-whole batch to finish, so one large document can delay smaller requests.
-
-For automatic batching, use `.extract()` with optional `.embed()`,
+For concurrent processing, use `.extract()` with optional `.embed()`,
 `error_policy="raise"`, and no source mappings. Keep `text_column="text"`
 and avoid `path` or `metadata` as the embedding output column.
 
-Up to four batches can run concurrently when all required stages have
-workers ready to use. Before adding or replacing workers, the server waits
-for active work to finish. This can delay later requests.
+When the required workers are ready, the server can run up to four pipeline
+calls at a time. Text batches and individual PDFs share this limit.
+
+- **One nonblank text per request.** Use the default extraction mode or `extraction_mode="text"`. The server can combine consecutive text requests into one call. Each client waits for the whole batch and receives its own results with the source identifier `inline://00000000`.
+- **One PDF per request.** Use the default extraction mode or `extraction_mode="pdf"`. Each PDF runs in its own call without waiting for a batch to fill. Separate requests can use the same filename.
+
+Before adding or replacing workers, the server waits for active work to
+finish. This can delay later requests.
 
 The server processes all other requests one at a time. This includes
 requests with multiple inputs or other file types and pipelines with
@@ -1035,8 +1031,8 @@ Use positive integers for these settings. Only `batch_wait_ms` also accepts
 | Argument | Default | Behavior |
 | --- | --- | --- |
 | `max_pending_requests` | `32` | Limits concurrent ingest requests, including requests still uploading, queued, or running. |
-| `max_batch_size` | `8` | Limits the number of requests per pipeline call. Set to `1` to process requests one at a time. |
-| `batch_wait_ms` | `5` | Sets the maximum wait in milliseconds after the first eligible request. The wait ends when the batch fills. Set to `0` to skip the wait. |
+| `max_batch_size` | `8` | Limits the number of text requests per pipeline call. Set to `1` to disable text batching while keeping concurrent processing enabled. |
+| `batch_wait_ms` | `5` | Sets the maximum wait in milliseconds after the first eligible text request. The wait ends when the batch fills. Set to `0` to skip the wait. |
 | `max_file_bytes` | `64 * 1024 * 1024` | Limits each uploaded file to 64 MiB by default. |
 | `max_request_bytes` | `128 * 1024 * 1024` | Limits the entire request body, including form encoding, to 128 MiB by default. |
 

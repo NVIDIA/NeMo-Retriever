@@ -88,7 +88,8 @@ class _Call:
     texts: list[str]
     files: list[UploadFile]
     result: asyncio.Future[_Result]
-    deadline: float | None  # Only compatible requests have a batching window.
+    shared: bool
+    deadline: float | None  # Only single texts have a batching window.
 
 
 def _redact_errors(record: dict[str, Any], embedding_column: str | None = None) -> None:
@@ -114,13 +115,10 @@ def _redact_errors(record: dict[str, Any], embedding_column: str | None = None) 
 def _execute(pipeline: GraphIngestor, calls: list[_Call]) -> list[_Result | HTTPException]:
     """Run one graph, then route all chunks by source, independent of completion order."""
     request = copy(pipeline)
-    request._shared_live_request = calls[0].deadline is not None
-    uploads = [file for call in calls for file in call.files]
-    if uploads:
-        sources = [f"upload://{file.filename}" for file in uploads]
-        request.buffers([(source, BytesIO(file.file.read())) for source, file in zip(sources, uploads, strict=True)])
+    request._shared_live_request = calls[0].shared
+    if calls[0].files:
+        request.buffers([(f"upload://{file.filename}", BytesIO(file.file.read())) for file in calls[0].files])
     else:
-        sources = [inline_text_source_id(i) for i in range(len(calls))]
         request.texts([text for call in calls for text in call.texts])
 
     # Isolate strict remote errors by source. For local operators keep the
@@ -140,55 +138,20 @@ def _execute(pipeline: GraphIngestor, calls: list[_Call]) -> list[_Result | HTTP
 
     # Route by logical source, never completion order. One input can produce
     # many rows, no rows, or a source-level failure.
+    sources = [inline_text_source_id(i) for i in range(len(calls))]
     grouped = {source: _Result(columns=columns, rows=[]) for source in sources}
     failed = {source for source, _ in failures}
     if failed - grouped.keys():
         raise RuntimeError("The live graph returned a failure without a known source.")
     for row in rows:
         source = row["path"]
-        metadata = row.get("metadata")
-        if uploads:
-            # The PDF actor can report a whole failed batch against its first
-            # path. Never report the other documents as successfully empty.
-            error = metadata.get("error") if isinstance(metadata, dict) else None
-            if isinstance(error, dict) and error.get("stage") == "actor_call":
-                raise RuntimeError("PDF extraction failed for a group of uploads.")
-        else:
-            row["path"] = inline_text_source_id(0)
+        row["path"] = inline_text_source_id(0)
         grouped[source].rows.append(row)
 
     return [
         HTTPException(500, "Ingestion failed for this source.") if source in failed else grouped[source]
         for source in sources
     ]
-
-
-async def _collect(
-    queue: asyncio.Queue[_Call], first: _Call, batch_size: int, max_bytes: int
-) -> tuple[list[_Call], _Call | None]:
-    """Drain compatible neighbors. Carry the first incompatible call into the next batch."""
-    pending = None
-    group = [first]
-    if first.deadline is not None:
-        names = {file.filename for file in first.files}
-        remaining = max_bytes - sum(file.size or 0 for file in first.files)
-        with suppress(TimeoutError):
-            async with asyncio.timeout_at(first.deadline):
-                while len(group) < batch_size:
-                    candidate = await queue.get()
-                    if candidate.deadline is None or bool(candidate.files) != bool(first.files):
-                        pending = candidate
-                        break
-                    if candidate.files:
-                        file = candidate.files[0]
-                        remaining -= file.size or 0
-                        if file.filename in names or remaining < 0:
-                            pending = candidate
-                            break
-                        names.add(file.filename)
-                    group.append(candidate)
-
-    return group, pending
 
 
 async def _run_batch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], group: list[_Call]) -> None:
@@ -208,20 +171,33 @@ async def _run_batch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], group
             queue.task_done()
 
 
-async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_size: int, max_bytes: int) -> None:
+async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_size: int) -> None:
     """Form groups in arrival order. Independent groups can use the same warm actors."""
     pending = None
     active = asyncio.Semaphore(_MAX_CALLS_PER_THREAD)
     async with asyncio.TaskGroup() as tasks:
         while True:
             first = pending or await queue.get()
-            group, pending = await _collect(queue, first, batch_size, max_bytes)
-            if first.deadline is None:
+            pending = None
+            group = [first]
+            if first.deadline is not None:
+                # Only combine adjacent single texts. Keep the next request in order.
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(first.deadline):
+                        while len(group) < batch_size:
+                            pending = await queue.get()
+                            if pending.deadline is None:
+                                break
+                            group.append(pending)
+                            pending = None
+            if not first.shared:
                 await _run_batch(pipeline, queue, group)
             else:
                 await active.acquire()
                 task = tasks.create_task(_run_batch(pipeline, queue, group))
                 task.add_done_callback(lambda _: active.release())
+            # Each future can own a large response. Drop it before the queue goes idle.
+            del first, group
 
 
 def create_app(
@@ -247,9 +223,9 @@ def create_app(
         Maximum simultaneous uploads, waiting requests and running calls
         combined. Additional requests receive HTTP 503.
     max_batch_size
-        Maximum compatible requests per graph call. The server can group
-        single texts or single PDFs with distinct filenames. Writes run
-        separately. Set to one to disable cross-request batching.
+        Maximum compatible single-text requests per graph call. Set to one
+        to disable grouping. Up to four read-only text groups or individual
+        PDF requests can share workers. Writes run serially.
     batch_wait_ms
         Maximum time to wait for a group to fill, in milliseconds.
     max_file_bytes
@@ -287,9 +263,8 @@ def create_app(
             raise ValueError(f"Set {name} to an integer of at least {minimum}.")
 
     max_batch_size = min(max_batch_size, max_pending_requests)
-    can_batch = (
-        max_batch_size > 1
-        and pipeline._error_policy == "raise"
+    can_share = (
+        pipeline._error_policy == "raise"
         and pipeline._vdb_upload_params is None
         and not pipeline._effective_source_map()
         and set(pipeline._stage_order) <= {"extract", "embed"}
@@ -306,7 +281,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         queue: asyncio.Queue[_Call] = asyncio.Queue(maxsize=max_pending_requests)
         app.state.queue = queue
-        worker = asyncio.create_task(_dispatch(pipeline, queue, max_batch_size, max_request_bytes))
+        worker = asyncio.create_task(_dispatch(pipeline, queue, max_batch_size))
         try:
             yield
         finally:
@@ -350,9 +325,10 @@ def create_app(
             and input_type_for_path(files[0].filename or "") == "pdf"
             and pipeline._extraction_mode in (None, "pdf")
         )
-        if can_batch and (single_text or single_pdf):
+        shared = bool(can_share and (single_text or single_pdf))
+        if shared and single_text and max_batch_size > 1:
             deadline = loop.time() + batch_wait_ms / 1000
-        call = _Call(texts or [], files or [], loop.create_future(), deadline)
+        call = _Call(texts or [], files or [], loop.create_future(), shared, deadline)
         await app.state.queue.put(call)
         try:
             return await asyncio.shield(call.result)

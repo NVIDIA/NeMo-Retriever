@@ -203,6 +203,45 @@ def test_overload_rejects_before_form_parsing_and_releases_capacity(monkeypatch)
         assert server.post("/v1/ingest", data={"texts": "after"}).status_code == 200
 
 
+def test_pending_limit_includes_the_call_waiting_for_a_worker(monkeypatch):
+    import asyncio
+    from threading import Event, Lock
+
+    entered, release = Event(), Event()
+    lock = Lock()
+    started = []
+
+    def run(self):
+        with lock:
+            started.append(self._inline_texts[0])
+            if len(started) == 4:
+                entered.set()
+        assert release.wait(timeout=10)
+        return self._ray_input()
+
+    monkeypatch.setattr(GraphIngestor, "ingest", run)
+    pipeline = create_ingestor(run_mode="live").extract()
+    app = create_app(pipeline, api_key="key", max_pending_requests=5, max_batch_size=1)
+
+    async def exercise():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"Authorization": "Bearer key"},
+        ) as client:
+            calls = [asyncio.create_task(client.post("/v1/ingest", data={"texts": str(i)})) for i in range(5)]
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                assert (await client.post("/v1/ingest", data={"texts": "busy"})).status_code == 503
+                assert sorted(started) == ["0", "1", "2", "3"]
+            finally:
+                release.set()
+            responses = await asyncio.gather(*calls)
+            assert [r.json()["rows"][0]["text"] for r in responses] == ["0", "1", "2", "3", "4"]
+
+    asyncio.run(exercise())
+
+
 def test_reject_oversize_file_and_total_before_materializing_uploads(monkeypatch):
     from tempfile import SpooledTemporaryFile
 
@@ -270,49 +309,35 @@ def test_unknown_batch_source_fails_closed_and_worker_recovers(monkeypatch):
         assert server.post("/v1/ingest", data={"texts": ["x", "y"]}).json()["rows"] == [{"text": "ok"}]
 
 
-@pytest.mark.parametrize(
-    "second_name,size,expected_groups",
-    [("b.pdf", 30, 1), ("a.pdf", 30, 2), ("b.pdf", 400, 2), ("b.txt", 30, 2)],
-)
-def test_only_distinct_pdfs_within_one_byte_budget_share_a_call(monkeypatch, second_name, size, expected_groups):
-    groups = []
+@pytest.mark.parametrize("second_name", ["a.pdf", "b.pdf"])
+@pytest.mark.parametrize("max_batch_size", [1, 8])
+def test_pdf_callers_overlap_without_sharing_results_or_failures(monkeypatch, second_name, max_batch_size):
+    from threading import Event
+
+    entered, release = Event(), Event()
 
     def run(self):
-        frame = self._ray_input()
-        groups.append(frame.path.tolist())
-        return frame.assign(text=frame.pop("bytes").str.decode("ascii")).iloc[::-1]
+        assert self._shared_live_request
+        [(source, stream)] = self._buffers
+        if stream.read() == b"slow":
+            entered.set()
+            assert release.wait(timeout=10)
+            raise RuntimeError("private details")
+        return pd.DataFrame([{"path": source, "text": "fast"}])
 
     monkeypatch.setattr(GraphIngestor, "ingest", run)
     pipeline = create_ingestor(run_mode="live").extract()
-    app = create_app(pipeline, api_key="key", max_batch_size=2, batch_wait_ms=150, max_request_bytes=700)
-    with TestClient(app, headers={"Authorization": "Bearer key"}) as server:
-
-        def upload(pair):
-            return server.post("/v1/ingest", files={"files": pair}).json()["rows"]
-
-        pairs = [("a.pdf", b"a" * size), (second_name, b"b" * size)]
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(upload, pairs))
-        for (name, data), rows in zip(pairs, results, strict=True):
-            assert rows == [{"path": f"upload://{name}", "text": data.decode()}]
-        assert len(groups) == expected_groups
-
-
-def test_pdf_actor_batch_failure_cannot_be_mistaken_for_an_empty_document(monkeypatch):
-    def run(self):
-        path = self._buffers[0][0]
-        return pd.DataFrame([{"path": path, "metadata": {"error": {"stage": "actor_call", "message": "private"}}}])
-
-    monkeypatch.setattr(GraphIngestor, "ingest", run)
-    app = create_app(create_ingestor(run_mode="live").extract(), api_key="key", max_batch_size=2, batch_wait_ms=1000)
+    app = create_app(pipeline, api_key="key", max_batch_size=max_batch_size)
     with TestClient(app, headers={"Authorization": "Bearer key"}, raise_server_exceptions=False) as server:
-
-        def submit(name):
-            return server.post("/v1/ingest", files={"files": (name, b"input")})
-
         with ThreadPoolExecutor(max_workers=2) as pool:
-            responses = list(pool.map(submit, ["first.pdf", "second.pdf"]))
-        assert all(response.status_code == 500 and "private" not in response.text for response in responses)
+            slow = pool.submit(server.post, "/v1/ingest", files={"files": ("a.pdf", b"slow")})
+            try:
+                assert entered.wait(timeout=5)
+                fast = pool.submit(server.post, "/v1/ingest", files={"files": (second_name, b"fast")})
+                assert fast.result(timeout=5).json()["rows"] == [{"path": f"upload://{second_name}", "text": "fast"}]
+            finally:
+                release.set()
+            assert slow.result().status_code == 500 and "private" not in slow.result().text
 
 
 def test_malformed_pdf_returns_stage_error_without_server_traceback(monkeypatch):
@@ -348,7 +373,7 @@ def test_collected_errors_keep_numeric_stage_counts(deployment, monkeypatch):
     assert response.json()["rows"][0]["embedding_v1_counts_by_label"] == counts
 
 
-def test_shared_detector_error_does_not_expose_other_uploads(monkeypatch):
+def test_detector_error_does_not_expose_other_uploads(monkeypatch):
     from nemo_retriever.operators.extract.page_elements.cpu_actor import PageElementDetectionCPUActor
 
     # The detector attaches the same error to every row when a whole batch fails.
@@ -365,7 +390,7 @@ def test_shared_detector_error_does_not_expose_other_uploads(monkeypatch):
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, second = pool.map(submit, ("first.pdf", "second.pdf"))
 
-    fail.assert_called_once()
+    assert fail.call_count == 2
     assert first.status_code == second.status_code == 200
     [row] = second.json()["rows"]
     assert row["path"] == "upload://second.pdf"
