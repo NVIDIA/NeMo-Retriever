@@ -76,3 +76,21 @@ def test_requests_from_a_later_event_loop_after_warmup(cluster):
     assert live.embedding_dim(cluster) == 2
     out = asyncio.run(live.passages(pd.DataFrame({"text": ["abc"]})))
     assert out["vector"][0].tolist() == [3.0, 0.0]
+
+
+def test_a_small_request_is_not_held_behind_a_large_one(cluster):
+    live = Live(cluster, [plan(Upper, 1)])
+
+    async def main():
+        done = []
+
+        async def timed(name, frame, delay):
+            await asyncio.sleep(delay)
+            await live.run(frame)
+            done.append(name)
+
+        big = pd.DataFrame({"text": [f"w{i}" for i in range(40)]})
+        await asyncio.gather(timed("big", big, 0), timed("small", pd.DataFrame({"text": ["s"]}), 0.05))
+        return done
+
+    assert asyncio.run(main()) == ["small", "big"]

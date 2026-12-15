@@ -11,6 +11,7 @@ A request's rows move in batch-sized chunks, so one document's pages occupy ever
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -49,30 +50,48 @@ class _Actor:
 
 
 class Stage:
-    """One method on a pool of actors. Each free slot takes every row waiting, up to ``batch_rows``."""
+    """One method on a pool of actors. Each free slot takes waiting rows round-robin across requests, up to
+    ``batch_rows``, so a large document cannot hold a small one behind all of its pages."""
 
     def __init__(self, actors: list[Any], threads: int, method: Method, batch_rows: int) -> None:
         self._actors, self._method, self.batch_rows = actors, method, batch_rows
         self._slots = len(actors) * (threads + _QUEUED_PER_ACTOR)
-        self._queue: asyncio.Queue[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]] = asyncio.Queue()
+        self._waiting: dict[object, deque[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]]] = {}
+        self._ready: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self.calls = self.rows = 0
 
-    async def __call__(self, frame: pd.DataFrame) -> pd.DataFrame:
+    async def __call__(self, frame: pd.DataFrame, request: object = None) -> pd.DataFrame:
         if not self._tasks:
+            self._ready = asyncio.Event()
             actors = self._actors
             self._tasks = [asyncio.create_task(self._serve(actors[i % len(actors)])) for i in range(self._slots)]
         future: asyncio.Future[pd.DataFrame] = asyncio.get_running_loop().create_future()
-        self._queue.put_nowait((frame, future))
+        self._waiting.setdefault(request if request is not None else future, deque()).append((frame, future))
+        self._ready.set()
         return await future
+
+    def _take(self) -> list[tuple[pd.DataFrame, asyncio.Future[pd.DataFrame]]]:
+        taken, rows = [], 0
+        while self._waiting and rows < self.batch_rows:
+            for request in list(self._waiting):
+                if rows >= self.batch_rows:
+                    break
+                queue = self._waiting.pop(request)
+                taken.append(queue.popleft())
+                rows += len(taken[-1][0])
+                if queue:
+                    self._waiting[request] = queue  # back of the line: the next request goes first
+        if not self._waiting:
+            self._ready.clear()
+        return taken
 
     async def _serve(self, actor: Any) -> None:
         while True:
-            waiting = [await self._queue.get()]
-            rows = len(waiting[0][0])
-            while rows < self.batch_rows and not self._queue.empty():
-                waiting.append(self._queue.get_nowait())
-                rows += len(waiting[-1][0])
+            await self._ready.wait()
+            waiting = self._take()
+            if not waiting:
+                continue
             merged = pd.concat([f.assign(**{REQ: i}) for i, (f, _) in enumerate(waiting)], ignore_index=True)
             try:
                 out = await getattr(actor, self._method).remote(merged)
@@ -105,15 +124,17 @@ class Live:
         frame = ray.get(self._actors[-1][0].passages.remote(pd.DataFrame({"text": ["warmup"]})))
         return len(frame["vector"][0])
 
-    async def run(self, frame: pd.DataFrame, start: int = 0) -> pd.DataFrame:
+    async def run(self, frame: pd.DataFrame, start: int = 0, request: object = None) -> pd.DataFrame:
+        request = object() if request is None else request
         for i in range(start, len(self.stages)):
             if frame.empty:
                 break
             n = self.stages[i].batch_rows
             if len(frame) > n:
                 chunks = [frame.iloc[j : j + n] for j in range(0, len(frame), n)]
-                return pd.concat(await asyncio.gather(*(self.run(c, i) for c in chunks)), ignore_index=True)
-            frame = await self.stages[i](frame)
+                parts = await asyncio.gather(*(self.run(c, i, request) for c in chunks))
+                return pd.concat(parts, ignore_index=True)
+            frame = await self.stages[i](frame, request)
         return frame
 
     def stats(self) -> dict[str, tuple[int, int]]:
