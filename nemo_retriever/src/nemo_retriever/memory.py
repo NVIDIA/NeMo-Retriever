@@ -112,7 +112,8 @@ def nrl_embedder(params: EmbedParams, lock: contextlib.AbstractContextManager[ob
     from nemo_retriever.common.vdb.records import embedding_vector
     from nemo_retriever.operators.embed.operators import _BatchEmbedActor
 
-    operator = _BatchEmbedActor(params=params)
+    # The concrete operator is built now, so a local one picks up the model open_memory lends it.
+    operator = _BatchEmbedActor.resolve_operator_class(operator_kwargs={"params": params})(params=params)
 
     def embed(text: str) -> list[float]:
         with lock:

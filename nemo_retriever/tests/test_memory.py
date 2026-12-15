@@ -120,13 +120,17 @@ def test_failed_local_open_unloads_its_model_and_keeps_other_warmed_models(
     spec = type("Spec", (), {"create": lambda self: model})()
     seen: list[object] = []
 
-    def fake_embedder(params: EmbedParams, lock: Any) -> memory.Embed:
-        seen.append(warmup_registry.get_warmed_model("embed"))
-        return bag_of_words
+    class FakeGPUOperator:
+        def __init__(self, params: EmbedParams) -> None:
+            self.params = params
+            seen.append(warmup_registry.get_warmed_model("embed"))
 
-    monkeypatch.setattr(operators._BatchEmbedActor, "resolve_operator_class", lambda **_: gpu_operator._BatchEmbedActor)
+        def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+            return pd.DataFrame({self.params.output_column: [bag_of_words(t) for t in df[self.params.text_column]]})
+
+    monkeypatch.setattr(gpu_operator, "_BatchEmbedActor", FakeGPUOperator)
+    monkeypatch.setattr(operators._BatchEmbedActor, "resolve_operator_class", lambda **_: FakeGPUOperator)
     monkeypatch.setattr(local_embedder_spec.LocalEmbedderSpec, "from_config", lambda config: spec)
-    monkeypatch.setattr(memory, "nrl_embedder", fake_embedder)
     open_fake(tmp_path, dim=DIM * 2).save("fact")
     other, ocr = object(), object()
 
@@ -146,9 +150,8 @@ def test_text_the_operator_splits_is_rejected(monkeypatch: pytest.MonkeyPatch) -
     from nemo_retriever.common.params import EmbedParams
     from nemo_retriever.operators.embed import operators
 
-    monkeypatch.setattr(
-        operators, "_BatchEmbedActor", lambda params: lambda df: pd.DataFrame({"embedding": [[1.0]] * 2})
-    )
+    split = lambda params: lambda df: pd.DataFrame({"embedding": [[1.0]] * 2})  # noqa: E731
+    monkeypatch.setattr(operators._BatchEmbedActor, "resolve_operator_class", lambda **_: split)
 
     with pytest.raises(ValueError, match="too long"):
         memory.nrl_embedder(EmbedParams(), threading.Lock())("a long fact")
