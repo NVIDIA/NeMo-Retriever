@@ -14,7 +14,7 @@ import ray
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from fake_ops import Split, Upper  # noqa: E402
+from fake_ops import Empty, Split, Upper  # noqa: E402
 from nemo_retriever.always_on.stages import Live, StagePlan  # noqa: E402
 
 
@@ -96,3 +96,22 @@ def test_a_small_request_is_not_held_behind_a_large_one(cluster):
         return done
 
     assert asyncio.run(main()) == ["small", "big"]
+
+
+def test_an_empty_stage_output_and_cancelled_callers_keep_every_slot_serving(cluster):
+    live = Live(cluster, [plan(Upper, 1)])
+    empty = Live(cluster, [plan(Empty, 1), plan(Upper, 1)])
+
+    async def main():
+        for _ in range(3):  # more than the stage's slots
+            assert (await empty.run(pd.DataFrame({"text": ["zero pages"]}))).empty
+            call = asyncio.create_task(live.run(pd.DataFrame({"text": ["slow"]})))
+            await asyncio.sleep(0.005)
+            call.cancel()
+            await asyncio.sleep(0.05)
+        out = await asyncio.wait_for(live.run(pd.DataFrame({"text": ["still"]})), 5)
+        tail = await asyncio.wait_for(empty.run(pd.DataFrame({"text": ["again"]})), 5)
+        return out, tail
+
+    out, tail = asyncio.run(main())
+    assert out["text"].tolist() == ["STILL"] and tail.empty

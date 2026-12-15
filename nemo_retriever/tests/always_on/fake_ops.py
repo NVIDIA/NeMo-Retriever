@@ -25,6 +25,19 @@ class Split(AbstractOperator):
         return data
 
 
+class Empty(AbstractOperator):
+    """CPU: returns a frame with no rows and no columns, as NRL's split does for a zero-page PDF."""
+
+    def preprocess(self, data, **kwargs):
+        return data
+
+    def process(self, data, **kwargs):
+        return pd.DataFrame()
+
+    def postprocess(self, data, **kwargs):
+        return data
+
+
 class _Model:
     def embed(self, texts):
         return torch.tensor([[len(t), 0.0] for t in texts], dtype=torch.bfloat16)

@@ -103,12 +103,16 @@ class Stage:
                 out = await getattr(actor, self._method).remote(merged)
             except Exception as error:  # every request in a failed call sees its error
                 for _, future in waiting:
-                    future.set_exception(error)
+                    if not future.done():  # a cancelled caller no longer waits for it
+                        future.set_exception(error)
                 continue
             self.calls, self.rows = self.calls + 1, self.rows + len(merged)
-            parts = dict(tuple(out.groupby(REQ, sort=False)))
+            # An operator can return a bare empty frame, e.g. a zero-page PDF from the split stage.
+            parts = dict(tuple(out.groupby(REQ, sort=False))) if REQ in out else {}
             for i, (_, future) in enumerate(waiting):
-                future.set_result(parts.get(i, out.iloc[0:0]).drop(columns=REQ).reset_index(drop=True))
+                if not future.done():
+                    part = parts.get(i, out.iloc[0:0])
+                    future.set_result(part.drop(columns=REQ, errors="ignore").reset_index(drop=True))
 
 
 class Live:
