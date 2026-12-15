@@ -60,11 +60,14 @@ Saving an existing `key` replaces that row. Uploading a PDF again with the same 
 | `411` | No `Content-Length` header. |
 | `413` | The body is over `--max-request-bytes` (default 256 MiB, about 190 MB of PDF after base64). Sent before the body is read. |
 | `422` | Malformed body, a repeated key or filename, or a PDF that is not valid base64 or not readable. Nothing from that request is stored. |
-| `503` | Overloaded: `--max-connections` (default 256) are open (sent by uvicorn), or request bodies in flight already hold `--max-inflight-bytes` (default 4 GiB, sent at once with `Retry-After: 1`). From `/health`: an actor that Ray cannot restart. |
+| `500` | A stage failed on this request's own document, even when run alone. Other requests in the same call are unaffected. |
+| `503` | Overloaded, sent at once with `Retry-After: 1`: `--max-requests` (default 256) are in flight, or their bodies already hold `--max-inflight-bytes` (default 4 GiB). From `/health`: an actor that Ray cannot restart, a call stuck for 10 minutes, or a stopped stage worker. `/health` is never refused for load. |
 
 ## Known gaps
 
 - One GPU and one process per data root. Store locks and open tables live in that process.
-- A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and runs the lost calls once more. Each crash reloads that stage's model, so repeated crashing uploads slow every session down.
+- A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and runs the lost calls once more. Each crashing document reloads that stage's model up to 4 times, so repeated crashing uploads slow every session down.
 - No MCP endpoint yet; agents call REST.
 - Pages that fail extraction are dropped from the document's rows without being reported.
+- A search that races a delete of the same store can return an empty result or a 500.
+- A text key such as `a.pdf#0` in the same request as the PDF `a.pdf` collides with its page key and fails the request.

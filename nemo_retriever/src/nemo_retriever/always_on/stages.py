@@ -27,7 +27,7 @@ from ray.exceptions import ActorDiedError
 from nemo_retriever.common.params.models import EmbedParams, ExtractParams
 from nemo_retriever.common.ray_resource_hueristics import gather_cluster_resources
 from nemo_retriever.graph import RayDataExecutor
-from nemo_retriever.graph.executor import _concurrency_target  # pyright: ignore[reportPrivateUsage]
+from nemo_retriever.graph.executor import _concurrency_target
 from nemo_retriever.graph.ingestor_runtime import (
     batch_tuning_to_node_overrides,
     build_graph,
@@ -43,6 +43,7 @@ REQ = "_req"
 Method = Literal["run", "passages", "queries"]
 Embedding = Literal["passages", "queries"]
 Pending = tuple[pd.DataFrame, "asyncio.Future[pd.DataFrame]"]
+CALL_TIMEOUT_S = 600.0  # a call this slow means its actor is stuck restarting
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,10 @@ class _Actor:
         self._operator = cls(**kwargs)
 
     def run(self, frame: pd.DataFrame) -> pd.DataFrame:
-        out: pd.DataFrame = self._operator(frame)
+        out: object = self._operator(frame)
+        if not isinstance(out, pd.DataFrame):  # NRL's PDF extractor returns error records when it fails
+            msg = f"{type(self._operator).__name__} failed: {out!r:.1000}"
+            raise TypeError(msg)
         if REQ not in out and not out.empty:  # NRL's split returns a bare empty frame for a zero-page PDF
             msg = f"{type(self._operator).__name__} returned rows without the {REQ} column"
             raise TypeError(msg)
@@ -80,7 +84,7 @@ class _Actor:
         return frame.assign(vector=_float32(self._model().embed_queries(frame["text"].tolist())))
 
     def _model(self) -> _Embedder:
-        return cast("_Embedder", self._operator._model)  # noqa: SLF001 - NRL's embed operator has no public model
+        return cast("_Embedder", self._operator._model)  # NRL's embed operator has no public model
 
 
 def _float32(vectors: torch.Tensor) -> list[np.ndarray]:
@@ -105,7 +109,8 @@ class Stage:
 
     @property
     def dead(self) -> bool:
-        return any(self._dead)
+        stopped = any(task.done() and not task.cancelled() for task in self._serving)  # by an error
+        return any(self._dead) or stopped
 
     async def __call__(self, frame: pd.DataFrame, request: object) -> pd.DataFrame:
         self._serving = self._serving or [asyncio.create_task(self._serve(i)) for i in range(len(self._slots))]
@@ -146,9 +151,9 @@ class Stage:
         merged = pd.concat([frame.assign(**{REQ: i}) for i, (frame, _) in enumerate(batch)], ignore_index=True)
         self.calls += 1
         try:
-            out = cast("pd.DataFrame", await self._slots[slot].remote(merged))
-        except Exception as error:  # noqa: BLE001 - every failure goes back to the requests in the call
-            self._dead[slot] = isinstance(error, ActorDiedError)  # Ray could not restart the actor
+            out = cast("pd.DataFrame", await asyncio.wait_for(self._slots[slot].remote(merged), CALL_TIMEOUT_S))
+        except Exception as error:  # every failure goes back to the requests in the call
+            self._dead[slot] = isinstance(error, ActorDiedError | TimeoutError)  # the actor is not coming back
             return error
         self._dead[slot] = False
         return out
@@ -187,9 +192,12 @@ class Live:
         return frame
 
     async def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray]:
-        if not texts:
-            return []
-        return list((await self._embed[kind](pd.DataFrame({"text": texts}), object()))["vector"])
+        stage, request = self._embed[kind], object()
+        n = stage.batch_rows
+        parts = await asyncio.gather(
+            *(stage(pd.DataFrame({"text": texts[i : i + n]}), request) for i in range(0, len(texts), n))
+        )
+        return [vector for part in parts for vector in part["vector"]]
 
     def healthy(self) -> bool:
         return not any(stage.dead for stage in [*self.stages, *self._embed.values()])
@@ -224,10 +232,10 @@ def plan_pdf_stages(extract_params: ExtractParams, embed_params: EmbedParams) ->
         ),
         auto_concurrency_nodes=default_concurrency_node_names(extract_params, embed_params, None, None),
     )
-    nodes = RayDataExecutor._linearize(resolve_graph(graph, cluster))  # noqa: SLF001
+    nodes = RayDataExecutor._linearize(resolve_graph(graph, cluster))
     gpus = cluster.total_gpu_count()
-    executor._preflight_resources(nodes, cluster.total_cpu_count(), gpus)  # noqa: SLF001
-    overrides = executor._node_overrides  # noqa: SLF001
+    executor._preflight_resources(nodes, cluster.total_cpu_count(), gpus)
+    overrides = executor._node_overrides
     return [
         StagePlan(
             name=node.name,
@@ -235,7 +243,7 @@ def plan_pdf_stages(extract_params: ExtractParams, embed_params: EmbedParams) ->
             operator_kwargs=node.operator_kwargs,
             actors=_concurrency_target(overrides.get(node.name, {}).get("concurrency", 1)),
             num_cpus=float(overrides.get(node.name, {}).get("num_cpus", 1)),
-            num_gpus=executor._scheduled_num_gpus(node, overrides.get(node.name, {}), gpus),  # noqa: SLF001
+            num_gpus=executor._scheduled_num_gpus(node, overrides.get(node.name, {}), gpus),
             batch_rows=int(overrides.get(node.name, {}).get("batch_size", 1)),
             threads=int(getattr(node.operator_class, "UDF_THREADS", 1)),
         )

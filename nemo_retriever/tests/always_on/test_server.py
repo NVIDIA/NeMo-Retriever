@@ -2,6 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -133,10 +134,8 @@ def test_body_limits_apply_after_auth_and_before_reading(serve):
     nobody = {"authorization": "Bearer nope", "content-type": "application/json"}
     assert c.post("/v1/stores/s1/items", headers=nobody, content=body).status_code == 401
     assert c.post("/v1/stores/s1/items", headers=headers, content=iter([body[:10]])).status_code == 411
-    half = json.dumps({"items": [{"type": "pdf", "filename": "mid.pdf", "data_b64": _pdf(40)}]}).encode()
-    assert 4096 < len(half) <= 8192
-    tight = serve(max_request_bytes=8192, max_inflight_bytes=4096)
-    assert tight.post("/v1/stores/s1/items", headers=headers, content=half).status_code == 503
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        serve(max_request_bytes=8192, max_inflight_bytes=4096)
 
 
 def test_health_follows_the_graph(serve):
@@ -145,3 +144,26 @@ def test_health_follows_the_graph(serve):
     assert c.get("/health").status_code == 200
     graph.ok = False
     assert c.get("/health").status_code == 503
+
+
+@pytest.mark.parametrize("limits", [{"max_requests": 1}, {"max_request_bytes": 20, "max_inflight_bytes": 20}])
+def test_a_full_server_refuses_new_requests_but_still_answers_health(serve, limits):
+    entered, release = threading.Event(), threading.Event()
+
+    class Slow(FakeGraph):
+        async def embed(self, texts, kind):
+            entered.set()
+            await asyncio.to_thread(release.wait)
+            return await super().embed(texts, kind)
+
+    c = serve(Slow(), **limits)
+    held = threading.Thread(
+        target=c.post, args=("/v1/stores/s1/search",), kwargs={"headers": A, "json": {"query": "x"}}
+    )
+    held.start()
+    assert entered.wait(10)
+    busy = c.post("/v1/stores/s1/search", headers=A, json={"query": "y"})
+    assert busy.status_code == 503 and busy.headers["retry-after"] == "1"
+    assert c.get("/health").status_code == 200
+    release.set()
+    held.join()
