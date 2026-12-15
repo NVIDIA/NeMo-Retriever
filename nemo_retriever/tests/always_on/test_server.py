@@ -136,7 +136,7 @@ def test_body_limits_apply_after_auth_and_before_reading(serve):
     half = json.dumps({"items": [{"type": "pdf", "filename": "mid.pdf", "data_b64": _pdf(40)}]}).encode()
     assert 4096 < len(half) <= 8192
     tight = serve(max_request_bytes=8192, max_inflight_bytes=4096)
-    assert tight.post("/v1/stores/s1/items", headers=headers, content=half).status_code == 429
+    assert tight.post("/v1/stores/s1/items", headers=headers, content=half).status_code == 503
 
 
 def test_health_follows_the_graph(serve):

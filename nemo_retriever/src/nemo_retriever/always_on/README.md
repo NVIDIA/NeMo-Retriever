@@ -56,8 +56,7 @@ Saving an existing `key` replaces that row. Uploading a PDF again with the same 
 | `411` | No `Content-Length` header. |
 | `413` | The body is over `--max-request-bytes` (default 256 MiB, about 190 MB of PDF after base64). Sent before the body is read. |
 | `422` | Malformed body, a repeated key or filename, or a PDF that is not valid base64 or not readable. Nothing from that request is stored. |
-| `429` | Request bodies in flight already hold `--max-inflight-bytes` (default 4 GiB). Sent at once with `Retry-After: 1`. |
-| `503` | `--max-connections` (default 256) are open; sent by uvicorn. Or, from `/health`, an actor that Ray cannot restart. |
+| `503` | Overloaded: `--max-connections` (default 256) are open (sent by uvicorn), or request bodies in flight already hold `--max-inflight-bytes` (default 4 GiB, sent at once with `Retry-After: 1`). From `/health`: an actor that Ray cannot restart. |
 
 ## Known gaps
 
