@@ -865,7 +865,8 @@ When you reuse a live ingestor, the following limits apply.
 - Choose one of `files()`, `texts()`, or `buffers()` per call. Submit files that require different extraction graphs in separate calls. Live mode rejects `urls()`.
 - Live mode rejects video graphs that deduplicate frame text or fuse audio with frames.
 - Direct `.ingest()` calls on the same ingestor run one at a time. Wait for the call to finish before changing inputs or stages. Results list rows in completion order.
-- With `error_policy="raise"` and `return_failures=False`, live mode checks for [remote stage errors](#what-the-raise-error-policy-covers) before uploading each batch. If a later batch fails, earlier writes remain in the vector database.
+- With `error_policy="raise"` and `return_failures=False`, live mode checks each batch for [remote stage errors](#what-the-raise-error-policy-covers) before upload.
+- If the record iterator fails during a streaming upload, the database preserves writes from earlier calls and commits nothing from the current call. LanceDB can report a finalization error after committing the data.
 - Workers reserve resources between calls. PyTorch can retain freed GPU memory in its cache. `close()` waits for active ingestion and stops the workers. A later call starts new workers.
 
 Live mode plans stages from the total CPUs and GPUs in the Ray cluster.
