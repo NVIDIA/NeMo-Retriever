@@ -20,7 +20,7 @@ supported API.
   table per (owner, store), synchronous idempotent writes keyed by `key`, compaction every 100 writes, and an
   immediate `429` when `--max-inflight` requests are already running. A document that is not valid base64 or
   cannot be opened as a PDF is rejected with `422` before it takes pipeline capacity, and nothing from that
-  request is stored.
+  request is stored. A body over `--max-request-bytes` (default 256 MiB) gets `413` before it is buffered.
 - **Not a `GraphIngestor` run mode.** NRL core is unchanged.
 
 ## Run

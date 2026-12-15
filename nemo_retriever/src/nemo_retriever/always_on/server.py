@@ -29,6 +29,7 @@ import pandas as pd
 import pypdfium2 as pdfium
 import pyarrow as pa
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError
 
 StoreId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
@@ -93,6 +94,7 @@ class Settings:
     root: Path
     tokens: dict[str, str]  # bearer token -> owner
     max_inflight: int = 256
+    max_request_bytes: int = 256 << 20  # base64 adds a third, so ~190 MB of PDF
 
 
 def _schema(dim: int) -> pa.Schema:
@@ -187,6 +189,33 @@ def _key(item: TextItem) -> str:
     return item.key or hashlib.sha256(item.text.encode()).hexdigest()[:16]
 
 
+class _BodyLimit:
+    """413 before a body over the limit is buffered, whether or not the client sends Content-Length."""
+
+    def __init__(self, app: Callable[..., Awaitable[None]], limit: int) -> None:
+        self._app, self._limit = app, limit
+
+    async def __call__(
+        self, scope: dict, receive: Callable[[], Awaitable[dict]], send: Callable[..., Awaitable[None]]
+    ) -> None:
+        too_big = JSONResponse({"detail": f"Request body is over {self._limit} bytes."}, 413)
+        if scope["type"] != "http":
+            return await self._app(scope, receive, send)
+        if int(dict(scope["headers"]).get(b"content-length", 0)) > self._limit:
+            return await too_big(scope, receive, send)
+        seen = 0
+
+        async def counted() -> dict:
+            nonlocal seen
+            message = await receive()
+            seen += len(message.get("body", b""))
+            if seen > self._limit:
+                raise HTTPException(413, too_big.body.decode())
+            return message
+
+        await self._app(scope, counted, send)
+
+
 def create_app(settings: Settings, models: Models) -> FastAPI:
     slots = asyncio.Semaphore(settings.max_inflight)
 
@@ -198,6 +227,7 @@ def create_app(settings: Settings, models: Models) -> FastAPI:
     mcp = FastMCP("nemo-retriever")
     mcp_app = mcp.http_app(path="/mcp")
     app = FastAPI(title="NeMo Retriever", lifespan=lifespan)
+    app.add_middleware(_BodyLimit, limit=settings.max_request_bytes)
     stores = Stores(settings.root, models.dim)
 
     def owner_of(authorization: str) -> str:
@@ -313,10 +343,16 @@ def main() -> None:
     parser.add_argument("--embed-model", help="HF id of the local embedding model; NRL's default if omitted.")
     parser.add_argument("--tokens", type=Path, required=True, help='JSON file {"<token>": "<owner>"}.')
     parser.add_argument("--max-inflight", type=int, default=256)
+    parser.add_argument("--max-request-bytes", type=int, default=Settings.max_request_bytes)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    settings = Settings(root=args.root, tokens=json.loads(args.tokens.read_text()), max_inflight=args.max_inflight)
+    settings = Settings(
+        root=args.root,
+        tokens=json.loads(args.tokens.read_text()),
+        max_inflight=args.max_inflight,
+        max_request_bytes=args.max_request_bytes,
+    )
     models = load_models(args.embed_model)
     # uvicorn's 5 s keep-alive closes connections whose next request the loop has not read yet under load.
     uvicorn.run(create_app(settings, models), host=args.host, port=args.port, timeout_keep_alive=75)
