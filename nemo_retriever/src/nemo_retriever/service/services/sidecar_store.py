@@ -26,6 +26,7 @@ Trust boundary highlights:
 from __future__ import annotations
 
 import logging
+import math
 import secrets
 import threading
 import time
@@ -33,6 +34,19 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+MAX_SIDECAR_TTL_S = 3600.0
+
+
+def validate_sidecar_ttl(ttl_s: float) -> float:
+    """Validate a lifetime before the store allocates a persistent entry."""
+    try:
+        ttl = float(ttl_s)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("ttl_s must be a finite number.") from exc
+    if not math.isfinite(ttl) or not 0 < ttl <= MAX_SIDECAR_TTL_S:
+        raise ValueError(f"ttl_s must be finite and greater than 0, up to {MAX_SIDECAR_TTL_S:g} seconds.")
+    return ttl
 
 
 @dataclass(slots=True)
@@ -67,13 +81,13 @@ class SidecarStore:
     def __init__(
         self, *, default_ttl_s: float = 3600.0, max_entries: int = 1024, max_payload_bytes: int = 33_554_432
     ) -> None:
-        if default_ttl_s <= 0:
-            raise ValueError("default_ttl_s must be positive")
+        default_ttl_s = validate_sidecar_ttl(default_ttl_s)
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
         if max_payload_bytes <= 0:
             raise ValueError("max_payload_bytes must be positive")
         self._entries: dict[str, SidecarEntry] = {}
+        self._reserved: set[str] = set()
         self._lock = threading.Lock()
         self._default_ttl_s = default_ttl_s
         self._max_entries = max_entries
@@ -100,7 +114,7 @@ class SidecarStore:
             raise ValueError(f"Sidecar payload exceeds memory limit of {self._max_payload_bytes:,} bytes.")
         sidecar_id = secrets.token_urlsafe(16)
         now = time.time()
-        ttl = float(ttl_s) if ttl_s is not None else self._default_ttl_s
+        ttl = validate_sidecar_ttl(ttl_s) if ttl_s is not None else self._default_ttl_s
         entry = SidecarEntry(
             sidecar_id=sidecar_id,
             filename=filename,
@@ -139,7 +153,7 @@ class SidecarStore:
         now = time.time()
         with self._lock:
             entry = self._entries.get(sidecar_id)
-            if entry is None:
+            if entry is None or sidecar_id in self._reserved:
                 return None
             if entry.expires_at <= now:
                 self._entries.pop(sidecar_id, None)
@@ -155,18 +169,22 @@ class SidecarStore:
                 return None
             return entry
 
-    def consume(self, sidecar_id: str, *, owner_token: Optional[str] = None) -> Optional[SidecarEntry]:
+    def consume(
+        self, sidecar_id: str, *, owner_token: Optional[str] = None, reserve: bool = False
+    ) -> Optional[SidecarEntry]:
         """:func:`get` + remove (when ``consume_on_read``).
 
         The default upload policy is single-use so the worker can
         release the bytes promptly. Lookup and removal run atomically
         under one lock acquisition so concurrent callers cannot both
         receive the same single-use entry.
+        With ``reserve=True``, retain its capacity slot until ``commit``
+        or ``restore`` finishes admission; reserved entries cannot be read.
         """
         now = time.time()
         with self._lock:
             entry = self._entries.get(sidecar_id)
-            if entry is None:
+            if entry is None or sidecar_id in self._reserved:
                 return None
             if entry.expires_at <= now:
                 self._entries.pop(sidecar_id, None)
@@ -181,24 +199,45 @@ class SidecarStore:
                 )
                 return None
             if entry.consume_on_read:
-                self._entries.pop(sidecar_id, None)
-                logger.debug("SidecarStore: sidecar_id=%s consumed and removed", sidecar_id)
+                if reserve:
+                    # Keep the slot occupied until admission commits or rolls back.
+                    self._reserved.add(sidecar_id)
+                else:
+                    self._entries.pop(sidecar_id, None)
+                logger.debug("SidecarStore: sidecar_id=%s consumed (reserved=%s)", sidecar_id, reserve)
         return entry
 
     def delete(self, sidecar_id: str, *, owner_token: Optional[str] = None) -> bool:
         with self._lock:
             entry = self._entries.get(sidecar_id)
-            if entry is None or (entry.owner_token is not None and owner_token != entry.owner_token):
+            if (
+                entry is None
+                or sidecar_id in self._reserved
+                or (entry.owner_token is not None and owner_token != entry.owner_token)
+            ):
                 return False
             self._entries.pop(sidecar_id, None)
             return True
 
-    def restore(self, entry: SidecarEntry) -> None:
-        """Restore a just-consumed entry after standalone admission rolls back."""
-        if entry.expires_at <= time.time():
-            return
+    def commit(self, entry: SidecarEntry) -> None:
+        """Release the slot of a reserved single-use sidecar after admission."""
         with self._lock:
+            if entry.sidecar_id in self._reserved and self._entries.get(entry.sidecar_id) is entry:
+                self._entries.pop(entry.sidecar_id, None)
+                self._reserved.discard(entry.sidecar_id)
+
+    def restore(self, entry: SidecarEntry) -> bool:
+        """Roll back a reservation, or restore a consumed entry if space remains."""
+        now = time.time()
+        with self._lock:
+            self._evict_expired_locked(now)
+            if entry.expires_at <= now:
+                return False
+            if entry.sidecar_id not in self._entries and len(self._entries) >= self._max_entries:
+                return False
+            self._reserved.discard(entry.sidecar_id)
             self._entries[entry.sidecar_id] = entry
+            return True
 
     def stats(self) -> dict[str, int | float]:
         now = time.time()
@@ -222,6 +261,7 @@ class SidecarStore:
         stale = [sid for sid, entry in self._entries.items() if entry.expires_at <= now]
         for sid in stale:
             self._entries.pop(sid, None)
+            self._reserved.discard(sid)
         if stale:
             logger.debug("SidecarStore: evicted %d expired sidecar(s)", len(stale))
 

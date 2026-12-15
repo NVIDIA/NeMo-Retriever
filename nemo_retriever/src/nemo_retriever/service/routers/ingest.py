@@ -205,7 +205,7 @@ def _bind_sidecar_for_admission(
     store = get_sidecar_store()
     if store is None:
         raise HTTPException(status_code=503, detail="Sidecar store not initialised")
-    entry = store.consume(str(sidecar_id), owner_token=_sidecar_owner_fingerprint(request))
+    entry = store.consume(str(sidecar_id), owner_token=_sidecar_owner_fingerprint(request), reserve=True)
     if entry is None:
         raise HTTPException(status_code=404, detail="Sidecar was not found, expired, or is not owned by this caller")
     attachment = SidecarAttachment(payload=entry.payload, filename=entry.filename, content_type=entry.content_type)
@@ -710,7 +710,6 @@ async def _prepare_job_work_item(
     )
 
     pipeline_spec = validated_spec.model_dump(mode="json") if validated_spec is not None else None
-    sidecar_entry, sidecar_attachment, pipeline_spec = _bind_sidecar_for_admission(request, pipeline_spec)
     item = WorkItem(
         id=attempt_id,
         payload=file_bytes,
@@ -718,7 +717,6 @@ async def _prepare_job_work_item(
         callback_headers=_internal_auth_headers(request),
         job_id=job_id,
         pipeline_spec=pipeline_spec,
-        sidecar_attachment=(sidecar_entry, sidecar_attachment) if sidecar_entry is not None else None,
         retain_results=_job_retain_results(job_id),
         write=DocumentWriteContext(
             scope=job.scope,
@@ -729,10 +727,40 @@ async def _prepare_job_work_item(
             document_metadata=meta.metadata,
         ),
     )
+    # Validate the work envelope before reserving a single-use sidecar.
+    sidecar_entry, sidecar_attachment, pipeline_spec = _bind_sidecar_for_admission(request, pipeline_spec)
+    item.pipeline_spec = pipeline_spec
+    item.sidecar_attachment = (sidecar_entry, sidecar_attachment) if sidecar_entry is not None else None
     return item, route, classification
 
 
 async def _submit_job_work_item(
+    request: Request,
+    pool_type: PoolType,
+    item: WorkItem,
+    *,
+    manifest_entry_id: str | None,
+) -> DocumentRecord | None:
+    """Hold sidecar capacity until admission succeeds, including cancellation."""
+    from nemo_retriever.service.services.sidecar_store import get_sidecar_store
+
+    store = get_sidecar_store()
+    try:
+        result = await _admit_job_work_item(request, pool_type, item, manifest_entry_id=manifest_entry_id)
+    except BaseException:
+        _rollback_rejected_work_item(item)
+        raise
+    if store is not None and item.sidecar_attachment is not None:
+        entry = item.sidecar_attachment[0]
+        if result is not None:
+            if entry.consume_on_read:
+                store.restore(entry)
+        else:
+            store.commit(entry)
+    return result
+
+
+async def _admit_job_work_item(
     request: Request,
     pool_type: PoolType,
     item: WorkItem,
@@ -763,38 +791,22 @@ async def _submit_job_work_item(
         manifest_entry_id=manifest_entry_id,
     )
     if not created:
-        # Registration can reject an idempotent duplicate after sidecar admission.
-        # Put the consumed entry back so the duplicate has no side effect.
-        if item.sidecar_attachment is not None:
-            from nemo_retriever.service.services.sidecar_store import get_sidecar_store
-
-            store = get_sidecar_store()
-            if store is not None:
-                store.restore(item.sidecar_attachment[0])
         return record
 
     if _is_gateway(request):
-        try:
-            await _gateway_enqueue(
-                request,
-                pool_type,
-                work_id=item.id,
-                job_id=item.job_id,
-                payload=item.payload,
-                filename=item.filename,
-                pipeline_spec=item.pipeline_spec,
-                write=item.write,
-                sidecar=item.sidecar_attachment[1] if item.sidecar_attachment is not None else None,
-            )
-        except (HTTPException, OSError, ValueError):
-            _rollback_rejected_work_item(item)
-            raise
+        await _gateway_enqueue(
+            request,
+            pool_type,
+            work_id=item.id,
+            job_id=item.job_id,
+            payload=item.payload,
+            filename=item.filename,
+            pipeline_spec=item.pipeline_spec,
+            write=item.write,
+            sidecar=item.sidecar_attachment[1] if item.sidecar_attachment is not None else None,
+        )
     else:
-        try:
-            await _enqueue_or_reject(pool_type, item)
-        except HTTPException:
-            _rollback_rejected_work_item(item)
-            raise
+        await _enqueue_or_reject(pool_type, item)
 
     return None
 
@@ -804,7 +816,7 @@ def _rollback_rejected_work_item(item: WorkItem) -> None:
     tracker = get_job_tracker()
     if tracker is not None:
         tracker.unregister_pending(item.id)
-    if item.sidecar_attachment is not None:
+    if item.sidecar_attachment is not None and item.sidecar_attachment[0].consume_on_read:
         from nemo_retriever.service.services.sidecar_store import get_sidecar_store
 
         store = get_sidecar_store()
@@ -1545,12 +1557,17 @@ async def _status_response(request: Request, item_id: str) -> JSONResponse:
 async def ingest_sidecar(
     request: Request,
     file: UploadFile = File(..., description="Sidecar metadata payload (csv / json / parquet)."),
-    ttl_s: float = Form(default=3600.0, description="Time-to-live in seconds."),
+    ttl_s: float = Form(default=3600.0, gt=0, le=3600.0, description="Time-to-live in seconds (up to 3600)."),
     consume_on_read: bool = Form(default=True, description="Remove after the first admitted ingest."),
 ) -> SidecarUploadResponse | Response:
     """Store one opaque sidecar ID at the gateway admission boundary."""
     from datetime import datetime, timezone
-    from nemo_retriever.service.services.sidecar_store import get_sidecar_store
+    from nemo_retriever.service.services.sidecar_store import get_sidecar_store, validate_sidecar_ttl
+
+    try:
+        ttl_s = validate_sidecar_ttl(ttl_s)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     _check_upload_size(file, request)
     config = request.app.state.config
