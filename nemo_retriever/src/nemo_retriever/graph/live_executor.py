@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 import threading
@@ -37,8 +37,9 @@ if TYPE_CHECKING:
     from ray import ObjectRef
     from ray.actor import ActorHandle
 
-# Calls queued on one actor thread beyond the one it is running, so an actor never waits on the driver.
-_CALLS_QUEUED_PER_THREAD = 4
+# A direct call can prefetch work. Overlapping groups share the same budget,
+# with one outstanding call per group per actor thread.
+_MAX_CALLS_PER_THREAD = 4
 # Files read per source batch. Reading lazily starts the first stage before the last file is read.
 _SOURCE_FILES_PER_BATCH = 16
 _ACTOR_MAX_RESTARTS = 3
@@ -94,6 +95,10 @@ class _Stage:
     spec: _StageSpec
     actors: list[ActorHandle]
     threads: int
+    # Aggregate load across requests. Each request also enforces its own
+    # limit so a long document cannot fill every actor's queue.
+    pending: Counter[int] = field(default_factory=Counter)
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _comparable(value: object) -> object:
@@ -323,9 +328,12 @@ class _LiveExecutor(RayDataExecutor):
     ``REQUIRES_GLOBAL_BATCH`` are rejected. Result row order is not preserved.
     """
 
-    def __init__(self, graph: Graph, *, pools: _LiveActorPools, gpu_share_set: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self, graph: Graph, *, pools: _LiveActorPools, gpu_share_set: bool = False, shared: bool = False, **kwargs: Any
+    ) -> None:
         super().__init__(graph, **kwargs)
         self._pools = pools
+        self._calls_per_thread = 1 if shared else _MAX_CALLS_PER_THREAD
         # Live starts explicit pools at their maximum. Reserve that capacity before the
         # shared planner assigns spare resources to automatic pools, on our own copy.
         self._node_overrides = {name: override.copy() for name, override in self._node_overrides.items()}
@@ -400,7 +408,7 @@ class _LiveExecutor(RayDataExecutor):
             try:
                 frames = self._source_frames(data)
                 for stage in stages:
-                    frames = _run_stage(ray, stage, frames)
+                    frames = _run_stage(ray, stage, frames, self._calls_per_thread)
                     running.append(frames)
                 result = _finish(frames, sink, streams=streams, return_results=return_results, validate=validate_batch)
                 for operator in driver_ops:
@@ -494,28 +502,41 @@ def _rebatch(frames: Iterable[pd.DataFrame], batch_size: int) -> Iterator[pd.Dat
         yield first_empty  # an all-empty input still passes on its columns
 
 
-def _run_stage(ray: ModuleType, stage: _Stage, frames: Iterable[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+def _run_stage(
+    ray: ModuleType, stage: _Stage, frames: Iterable[pd.DataFrame], calls_per_thread: int
+) -> Iterator[pd.DataFrame]:
     """Send batches to the least-loaded actor and yield each result as it completes."""
     in_flight: dict[ObjectRef, int] = {}
     load = [0] * len(stage.actors)
+    limit = calls_per_thread * stage.threads
 
     def finished(*, block: bool) -> Iterator[pd.DataFrame]:
         done, _ = ray.wait(list(in_flight), num_returns=1, timeout=None if block else 0)
         for ref in done:
-            load[in_flight.pop(ref)] -= 1
+            index = in_flight.pop(ref)
+            load[index] -= 1
+            with stage.lock:
+                stage.pending[index] -= 1
             yield ray.get(ref)
 
     try:
         for frame in _rebatch(frames, stage.spec.batch_size):
-            while min(load) >= _CALLS_QUEUED_PER_THREAD * stage.threads:
+            while min(load) >= limit:
                 yield from finished(block=True)
-            index = load.index(min(load))
-            in_flight[stage.actors[index].run.remote(frame)] = index
+            with stage.lock:
+                eligible = (i for i, count in enumerate(load) if count < limit)
+                index = min(eligible, key=stage.pending.__getitem__)
+                stage.pending[index] += 1
             load[index] += 1
+            in_flight[stage.actors[index].run.remote(frame)] = index
             yield from finished(block=False)
         while in_flight:
             yield from finished(block=True)
     finally:
+        if any(load):
+            with stage.lock:
+                for index, outstanding in enumerate(load):
+                    stage.pending[index] -= outstanding
         # After a failure, leave no call running on the actors for the next ingest to wait behind.
         for ref in in_flight:
             ray.cancel(ref)

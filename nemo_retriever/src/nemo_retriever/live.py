@@ -27,16 +27,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from nemo_retriever.common.inline_text import inline_text_source_id, normalize_inline_texts
 from nemo_retriever.common.input_files import _is_explicit_glob_path, input_type_for_path
 from nemo_retriever.common.stage_errors import ERROR_FIELD_KEYS
-from nemo_retriever.graph.live_executor import LiveInputError
+from nemo_retriever.graph.live_executor import LiveInputError, _MAX_CALLS_PER_THREAD
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.ingestor.results import dataframe_to_transport_records
 from nemo_retriever.service.auth import BearerAuthMiddleware
 from nemo_retriever.service.config import AuthConfig
-
-
-# Bound the number of graphs feeding the same Ray workers, independently of
-# how many HTTP requests can be waiting or sharing one call.
-_MAX_ACTIVE_BATCHES = 4
 
 
 class _Result(BaseModel):
@@ -216,7 +211,7 @@ async def _run_batch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], group
 async def _dispatch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], batch_size: int, max_bytes: int) -> None:
     """Form groups in arrival order. Independent groups can use the same warm actors."""
     pending = None
-    active = asyncio.Semaphore(_MAX_ACTIVE_BATCHES)
+    active = asyncio.Semaphore(_MAX_CALLS_PER_THREAD)
     async with asyncio.TaskGroup() as tasks:
         while True:
             first = pending or await queue.get()

@@ -1188,6 +1188,7 @@ class GraphIngestor(ingestor):
             executor = _LiveExecutor(
                 graph,
                 pools=self._live_pools,
+                shared=self._shared_live_request,
                 gpu_share_set=_sets_gpu_share(
                     self._node_overrides, effective_extraction.extract_params, self._embed_params
                 ),

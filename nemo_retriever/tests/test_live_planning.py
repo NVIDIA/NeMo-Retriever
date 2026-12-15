@@ -5,9 +5,11 @@
 """Live actor planning and admission without starting a Ray cluster."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from functools import partial
+from threading import Barrier, Event
 from unittest.mock import Mock, call
 
+import pandas as pd
 import pytest
 import ray
 
@@ -15,7 +17,7 @@ from nemo_retriever.common.params import BatchTuningParams, ExtractParams
 from nemo_retriever.common.ray_resource_hueristics import ClusterResources, Resources
 from nemo_retriever.graph.executor import RayDataExecutor
 from nemo_retriever.graph.ingestor_runtime import batch_tuning_to_node_overrides
-from nemo_retriever.graph.live_executor import _LiveActorPools, _LiveExecutor
+from nemo_retriever.graph.live_executor import _LiveActorPools, _LiveExecutor, _run_stage
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.graph.pipeline_graph import Graph, Node
 from nemo_retriever.ingestor.branch_extraction import merge_node_overrides
@@ -169,3 +171,33 @@ def test_close_waits_for_result_handling_after_actor_work_finishes(workers):
         closed.result(timeout=5)
         runtime.kill.assert_called_once_with(actor, no_restart=True)
         assert _shared_call(pools, runtime, plan) != active
+
+
+def test_overlapping_groups_use_idle_actors_and_release_load_after_failure(workers):
+    pools, runtime, _ = workers
+    plan = _plan(pools, {"extract": {"concurrency": 4}})
+    actors = [Mock() for _ in range(4)]
+    runtime.remote.return_value.options.return_value.remote.side_effect = actors
+    [stage] = _shared_call(pools, runtime, plan)
+    frames = [pd.DataFrame({"text": ["example"]})]
+
+    arrived = Barrier(len(actors))
+
+    def submit(i, frame):
+        arrived.wait(timeout=5)
+        return i
+
+    for i, actor in enumerate(actors):
+        actor.run.remote.side_effect = partial(submit, i)
+    runtime.wait.side_effect = lambda refs, **kw: (refs, [])
+    runtime.get.side_effect = lambda ref: ref
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        groups = [pool.submit(list, _run_stage(runtime, stage, frames, 1)) for _ in actors]
+        assert sorted(result.result()[0] for result in groups) == [0, 1, 2, 3]
+    assert not any(stage.pending.values())
+
+    actors[0].run.remote.side_effect = RuntimeError("submission failed")
+    with pytest.raises(RuntimeError, match="submission failed"):
+        list(_run_stage(runtime, stage, frames, 1))
+    assert not any(stage.pending.values())
