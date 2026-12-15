@@ -91,6 +91,7 @@ class WebhookNotifyOperator(AbstractOperator, CPUOperator):
                 backoff_factor=0.5,
                 status_forcelist=[429, 500, 502, 503, 504],
                 allowed_methods=["POST"],
+                respect_retry_after_header=False,
             )
             session.mount("http://", HTTPAdapter(max_retries=retry_strategy))
             session.mount("https://", HTTPAdapter(max_retries=retry_strategy))
@@ -120,7 +121,9 @@ class WebhookNotifyOperator(AbstractOperator, CPUOperator):
 
         session = self._get_session()
         try:
-            response = session.post(url, json=records, timeout=timeout)
+            response = session.post(url, json=records, timeout=timeout, allow_redirects=False)
+            if 300 <= response.status_code < 400:
+                raise ValueError("Webhook redirects are not followed; configure the final destination URL.")
             response.raise_for_status()
             logger.info(
                 "WebhookNotifyOperator: POST %d records to %s — %s",

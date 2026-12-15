@@ -104,7 +104,8 @@ def test_worker_document_result_endpoint_is_idempotent() -> None:
     )
     rows = [{"text": "hello"}]
     store_result_data("doc-x", rows)
-    with TestClient(create_app(cfg)) as client:
+    cfg.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(cfg), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         assert client.get("/v1/internal/document-result/doc-x").json()["result_data"] == rows
         assert client.get("/v1/internal/document-result/doc-x").json()["result_data"] == rows
 
@@ -334,7 +335,8 @@ def test_worker_result_endpoint_returns_retryable_503(
     monkeypatch.setattr(ingest, "get_result_data", unavailable)
 
     config = ServiceConfig(mode="batch", auth=AuthConfig(allow_unscoped_dev=True))
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         response = client.get("/v1/internal/document-result/doc-unavailable")
 
     assert response.status_code == 503
@@ -419,7 +421,8 @@ def test_gateway_status_routes_read_shared_results_idempotently(
     rows = [{"text": "shared route"}]
 
     config = ServiceConfig(mode="gateway", auth=AuthConfig(allow_unscoped_dev=True))
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         tracker = get_job_tracker()
         assert tracker is not None
         tracker.register_job("job-shared", expected_documents=2, retain_results=True)
@@ -571,7 +574,8 @@ def test_gateway_callback_copies_result_before_completing(
 
     monkeypatch.setenv("NEMO_RETRIEVER_RESULTS_DIR", str(tmp_path))
     config = ServiceConfig(mode="gateway", auth=AuthConfig(allow_unscoped_dev=True))
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         tracker = get_job_tracker()
         assert tracker is not None
         tracker.register_job("handoff-job", expected_documents=1, retain_results=True)
@@ -635,7 +639,8 @@ def test_gateway_callback_does_not_complete_when_result_handoff_fails(
 
     monkeypatch.setenv("NEMO_RETRIEVER_RESULTS_DIR", str(tmp_path))
     config = ServiceConfig(mode="gateway", auth=AuthConfig(allow_unscoped_dev=True))
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         tracker = get_job_tracker()
         assert tracker is not None
         tracker.register_job("failed-handoff-job", expected_documents=1, retain_results=True)
@@ -673,7 +678,8 @@ def test_gateway_callback_permanently_rejects_retained_result_for_unknown_docume
 
     monkeypatch.setenv("NEMO_RETRIEVER_RESULTS_DIR", str(tmp_path))
     config = ServiceConfig(mode="gateway", auth=AuthConfig(allow_unscoped_dev=True))
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         response = client.post(
             "/v1/internal/job-callback",
             json={
