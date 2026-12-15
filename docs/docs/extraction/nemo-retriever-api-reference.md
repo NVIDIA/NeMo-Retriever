@@ -1005,6 +1005,10 @@ when the server returns HTTP `200`. For structured errors, the live HTTP
 response retains `stage` and `type` when available. It omits worker exception
 messages and tracebacks.
 
+The server returns HTTP `422` for incompatible file combinations and,
+if a graph fails unexpectedly, logs the traceback and returns HTTP `500`
+to each affected client.
+
 #### Configure request limits and batching
 
 For concurrent processing, use `.extract()` with optional `.embed()`,

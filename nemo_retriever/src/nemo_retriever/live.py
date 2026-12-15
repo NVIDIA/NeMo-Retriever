@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import ExitStack, asynccontextmanager, suppress
 from copy import copy
@@ -32,6 +33,8 @@ from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.ingestor.results import dataframe_to_transport_records
 from nemo_retriever.service.auth import BearerAuthMiddleware
 from nemo_retriever.service.config import AuthConfig
+
+logger = logging.getLogger(__name__)
 
 
 class _Result(BaseModel):
@@ -162,10 +165,19 @@ async def _run_batch(pipeline: GraphIngestor, queue: asyncio.Queue[_Call], group
                 call.result.set_exception(result)
             else:
                 call.result.set_result(result)
-    except Exception as exc:
+    except LiveInputError as exc:
+        for call in group:
+            call.result.set_exception(HTTPException(422, str(exc)))
+    except Exception:
+        logger.error(
+            "Live ingestion failed (input=%s, requests=%d)",
+            "files" if group[0].files else "texts",
+            len(group),
+            exc_info=True,
+        )
         for call in group:
             if not call.result.done():
-                call.result.set_exception(exc)
+                call.result.set_exception(HTTPException(500, "Ingestion failed."))
     finally:
         for _ in group:
             queue.task_done()
@@ -338,8 +350,6 @@ def create_app(
             with anyio.CancelScope(shield=True):
                 await asyncio.gather(call.result, return_exceptions=True)
             raise
-        except LiveInputError as exc:
-            raise HTTPException(422, str(exc)) from exc
 
     return app
 

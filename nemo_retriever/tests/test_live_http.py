@@ -297,7 +297,7 @@ def test_cancelled_client_keeps_slot_until_worker_finishes(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_unknown_batch_source_fails_closed_and_worker_recovers(monkeypatch):
+def test_unknown_batch_source_fails_closed_and_worker_recovers(monkeypatch, caplog):
     pipeline = create_ingestor(run_mode="live").extract()
     run = Mock(side_effect=[pd.DataFrame({"path": ["unknown"], "text": ["private"]}), pd.DataFrame({"text": ["ok"]})])
     monkeypatch.setattr(GraphIngestor, "ingest", run)
@@ -305,7 +305,10 @@ def test_unknown_batch_source_fails_closed_and_worker_recovers(monkeypatch):
     with TestClient(app, headers={"Authorization": "Bearer key"}, raise_server_exceptions=False) as server:
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(lambda text: server.post("/v1/ingest", data={"texts": text}), ["a", "b"]))
-        assert all(r.status_code == 500 and "private" not in r.text for r in responses)
+        assert all(r.status_code == 500 and r.json() == {"detail": "Ingestion failed."} for r in responses)
+        [failure] = [r for r in caplog.records if r.name == "nemo_retriever.live"]
+        assert failure.getMessage() == "Live ingestion failed (input=texts, requests=2)"
+        assert failure.exc_info[0] is KeyError and failure.exc_info[2] is not None
         assert server.post("/v1/ingest", data={"texts": ["x", "y"]}).json()["rows"] == [{"text": "ok"}]
 
 
