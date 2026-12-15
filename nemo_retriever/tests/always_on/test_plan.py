@@ -12,7 +12,7 @@ def test_the_default_pdf_graph_plans_without_starting_actors():
     """plan_pdf_stages reads RayDataExecutor internals; this fails loudly if a core refactor moves them."""
     ray.init(num_cpus=8, num_gpus=1, include_dashboard=False)  # a logical GPU: nothing is placed on it
     try:
-        plans = plan_pdf_stages(ray, ExtractParams(), EmbedParams())
+        plans = plan_pdf_stages(ExtractParams(), EmbedParams())
     finally:
         ray.shutdown()
     names = [plan.name for plan in plans]
