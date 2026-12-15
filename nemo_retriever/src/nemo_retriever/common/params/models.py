@@ -400,7 +400,13 @@ class HtmlChunkParams(TextChunkParams):
     unset to convert HTML with MarkItDown.
     """
 
-    extractor: Optional[str] = None
+    extractor: Optional[str] = Field(
+        default=None,
+        description=(
+            "Zero-argument extractor factory as 'package.module:factory'. The returned callable receives HTML "
+            "bytes and returns text to chunk. None uses MarkItDown."
+        ),
+    )
 
     @field_validator("extractor")
     @classmethod

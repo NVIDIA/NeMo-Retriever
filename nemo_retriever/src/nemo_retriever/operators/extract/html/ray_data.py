@@ -51,7 +51,12 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
         raise_on_error: bool = False,
     ) -> None:
         super().__init__()
-        self._params = params or HtmlChunkParams()
+        if params is None:
+            params = HtmlChunkParams()
+        elif not isinstance(params, HtmlChunkParams):
+            # split_config may carry plain TextChunkParams for html; keep its chunk settings.
+            params = HtmlChunkParams(**params.model_dump())
+        self._params = params
         if extractor is None and self._params.extractor is not None:
             # Build configured extractors in the worker so clients and models are never pickled.
             extractor = load_html_extractor(self._params.extractor)
@@ -68,7 +73,6 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
             return data
 
         params = self._params
-        extractor_supplied = self._extractor is not None
         out_dfs: List[pd.DataFrame] = []
         for _, row in data.iterrows():
             raw = row.get("bytes")
@@ -78,7 +82,7 @@ class HtmlSplitCPUActor(AbstractOperator, CPUOperator):
                 continue
             path_str = str(path) if path is not None else ""
             try:
-                payload = raw if extractor_supplied and raw is not None else raw or text.encode("utf-8")
+                payload = raw if raw is not None else text.encode("utf-8")
                 chunk_df = html_bytes_to_chunks_df(payload, path_str, params=params, extractor=self._extractor)
                 if not chunk_df.empty:
                     out_dfs.append(chunk_df)
