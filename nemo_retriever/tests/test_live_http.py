@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
 from nemo_retriever.live import LiveClient, create_app
 
@@ -45,6 +46,9 @@ def test_mounted_app_checks_auth_and_body_limits_before_ingestion(pipeline: Grap
 
     parent = FastAPI(lifespan=lifespan)
     parent.mount("/live", child)
+    # A missing parent lifespan must fail promptly, even for requests that normally batch.
+    stopped = TestClient(parent, headers=_HEADERS)
+    assert stopped.post("/live/v1/ingest", data={"texts": "waiting"}).status_code == 503
     with TestClient(parent, base_url="http://testserver/live") as server:
         assert server.post(_URL, headers={"Content-Type": "multipart/form-data"}).status_code == 401
         server.headers.update(_HEADERS)
