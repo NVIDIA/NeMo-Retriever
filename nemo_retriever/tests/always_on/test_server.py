@@ -18,6 +18,8 @@ import pandas as pd
 import pypdfium2 as pdfium
 import pytest
 import uvicorn
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
 
 from nemo_retriever.always_on.server import create_app
 
@@ -74,7 +76,7 @@ def serve(tmp_path: Path):
         threading.Thread(target=server.run, daemon=True).start()
         while not server.started:
             time.sleep(0.01)
-        return httpx.Client(base_url=f"http://127.0.0.1:{port}")
+        return httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30)
 
     yield start
     for server in running:
@@ -167,3 +169,47 @@ def test_a_full_server_refuses_new_requests_but_still_answers_health(serve, limi
     assert c.get("/health").status_code == 200
     release.set()
     held.join()
+
+
+def mcp(c, store, headers, tool, **arguments):
+    async def call():
+        url = f"{str(c.base_url).rstrip('/')}/v1/stores/{store}/mcp"
+        async with Client(StreamableHttpTransport(url, headers=headers)) as client:
+            return (await client.call_tool(tool, arguments)).structured_content
+
+    return asyncio.run(call())
+
+
+def test_mcp_keeps_memory_serves_contract_per_owner_and_store(serve):
+    c = serve()
+    assert mcp(c, "s1", A, "save", text="the cat sat on the mat") == mcp(
+        c, "s1", A, "save", text="the cat sat on the mat"
+    )
+    mcp(c, "s1", A, "save", text="ticket owner is ann", key="t.owner")
+    mcp(c, "s1", A, "save", text="ticket owner is bob", key="t.owner")
+    mcp(c, "s2", A, "save", text="ticket owner is carl", key="t.owner")
+    hits = mcp(c, "s1", A, "search", query="ticket owner", top_k=50)["result"]
+    assert [h["text"] for h in hits] == ["ticket owner is bob", "the cat sat on the mat"]
+    assert {"key", "text", "saved_at", "seq", "distance"} <= hits[0].keys() and hits[0]["seq"] > hits[1]["seq"]
+    assert mcp(c, "s1", B, "search", query="ticket owner")["result"] == []
+    pages = mcp(c, "s1", A, "add_pdf", filename="a.pdf", data_b64=_pdf(2))["result"]
+    assert pages == ["a.pdf#0", "a.pdf#1"]
+    rest = c.post("/v1/stores/s1/search", headers=A, json={"query": "page 1"}).json()
+    assert rest[0]["key"] == "a.pdf#1"
+
+
+def test_mcp_needs_a_token_unless_the_server_is_open(serve):
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    assert serve().post("/v1/stores/s1/mcp", json=init).status_code == 401
+    as_sidecar = {"host": "memory:8766", "origin": "http://agent:1", "accept": "application/json, text/event-stream"}
+    init["params"] = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+    assert serve().post("/v1/stores/s1/mcp", headers=A | as_sidecar, json=init).status_code == 200
+    assert serve().post("/v1/stores/bad.name/mcp", headers=A, json=init).status_code == 422
+    open_ = serve(open_owner="bench")
+    mcp(open_, "s1", {}, "save", text="open fact", key="k")
+    assert mcp(open_, "s1", {}, "search", query="open fact")["result"][0]["key"] == "k"
+    assert c_search(open_, A) == []
+
+
+def c_search(c, headers):
+    return c.post("/v1/stores/s1/search", headers=headers, json={"query": "open fact"}).json()

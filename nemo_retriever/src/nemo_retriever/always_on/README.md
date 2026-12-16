@@ -1,7 +1,7 @@
 # Always-on NRL (experimental)
 
 One long-lived process keeps NRL's default PDF graph and its local HF/vLLM models resident on the GPU and serves
-many concurrent sessions over REST. No NIM is required.
+many concurrent sessions over REST and MCP. No NIM is required.
 
 Experimental: the package is not exported, its API may change, and it runs as one process per data root on one GPU.
 
@@ -45,12 +45,29 @@ The server binds `127.0.0.1` by default. Expose it through a TLS-terminating pro
 | Route | Body | Returns |
 |---|---|---|
 | `POST /v1/stores/{store}/items` | `items`: 1–64 of `{"type": "text", "key", "text"}` or `{"type": "pdf", "filename", "data_b64"}` | Keys saved. PDF pages are keyed `filename#i`. |
-| `POST /v1/stores/{store}/search` | `query`, `top_k` (1–50, default 10) | Hits (`key`, `text`, `distance`), nearest first |
+| `POST /v1/stores/{store}/search` | `query`, `top_k` (1–50, default 10) | Hits (`key`, `text`, `saved_at`, `seq`, `distance`), nearest first |
 | `DELETE /v1/stores/{store}` | — | `204` |
+| `POST /v1/stores/{store}/mcp` | MCP streamable HTTP (stateless, JSON replies) | Tools below |
 | `GET /health` | — | `200`, or `503` once an actor of any stage cannot be restarted. No token needed. |
 
 Saving an existing `key` replaces that row. Uploading a PDF again with the same filename replaces its
 `filename#i` rows. If the new version has fewer pages, its trailing rows from the old version remain.
+
+## MCP
+
+Each store is its own MCP server at `/v1/stores/{store}/mcp`, behind the same token, limits and status codes as REST.
+`save` and `search` take the same arguments and return the same shapes as `retriever memory serve`, so an agent
+switches by changing only the URL.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `save` | `text`, optional `key` | `{"key"}`. The same key replaces the fact. Without a key, the text's hash is the key. |
+| `search` | `query`, `top_k` (default 10, at most 20) | Hits, nearest first. Among hits that disagree, the larger `seq` is newer. |
+| `add_pdf` | `filename`, `data_b64` | Page keys `filename#i`, searchable when it returns |
+
+`--open-owner NAME` lets requests without an `Authorization` header act as owner `NAME`, as `retriever memory serve`
+does for any caller. Use it only when a single private network, such as one benchmark's containers, can reach the
+server.
 
 ## Status codes
 
@@ -67,7 +84,6 @@ Saving an existing `key` replaces that row. Uploading a PDF again with the same 
 
 - One GPU and one process per data root. Store locks and open tables live in that process.
 - A failed stage call is retried one request at a time, so one bad document fails only its own request. This includes a document that crashes the actor process: Ray restarts the actor and runs the lost calls once more. Each crashing document reloads that stage's model up to 4 times, so repeated crashing uploads slow every session down.
-- No MCP endpoint yet; agents call REST.
 - Pages that fail extraction are dropped from the document's rows without being reported.
 - A call past the 600 s timeout keeps running on its actor, so retries queue behind it. `/health` is already 503 by then.
 - No connection cap: requests over `--max-requests` get a cheap 503, but slow uploads each hold a connection. Bind to localhost or put a proxy in front.
