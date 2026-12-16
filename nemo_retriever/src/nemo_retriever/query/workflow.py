@@ -87,10 +87,6 @@ def _build_rerank_kwargs(options: QueryRerankOptions) -> dict[str, str]:
     return local
 
 
-def _build_retriever_kwargs(request: QueryRequest) -> dict[str, Any]:
-    return resolve_query_plan(request).retriever_kwargs()
-
-
 @dataclass(frozen=True)
 class ResolvedQueryPlan:
     """Resolved Retriever query configuration reusable across many queries."""
