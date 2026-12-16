@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import threading
 import time
 
 import pandas as pd
@@ -55,6 +56,8 @@ class Upper(AbstractOperator, GPUOperator):
     def __init__(self):
         super().__init__()
         self._model = _Model()
+        self._serial = threading.Lock()
+        self._kwargs = {"embed_model_name": "fake", "embed_model_revision": "0"}
 
     def preprocess(self, data, **kwargs):
         return data

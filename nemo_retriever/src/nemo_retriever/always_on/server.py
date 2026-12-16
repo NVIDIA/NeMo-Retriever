@@ -159,6 +159,17 @@ class Stores:
             await asyncio.to_thread(self._db(owner).drop_table, store, ignore_missing=True)
 
 
+def _check_model(root: Path, model: str) -> None:
+    """Vectors from different models are not comparable, even at the same width, so a root keeps one model."""
+    record = root / "embedder.json"
+    if not record.exists():
+        root.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({"model": model}))
+    elif (saved := json.loads(record.read_text())["model"]) != model:
+        msg = f"{root} holds vectors from {saved}, not {model}. Start with that model or a new root."
+        raise ValueError(msg)
+
+
 def _parse(model: type[M], raw: bytes) -> M:
     try:
         return model.model_validate_json(raw)
@@ -233,9 +244,21 @@ def create_app(
     max_requests: int = 256,
     open_owner: str | None = None,  # requests without an Authorization header act as this owner
 ) -> FastAPI:
+    """The REST and MCP app over ``graph``, with each owner's stores under ``root / owner``.
+
+    Raises ValueError for a limit that is not positive, ``max_request_bytes`` over ``max_inflight_bytes``, an owner
+    name that is not a valid store name, or a ``root`` whose vectors came from another embedding model.
+    """
+    if min(max_request_bytes, max_inflight_bytes, max_requests) < 1:
+        msg = "max_request_bytes, max_inflight_bytes and max_requests must be positive."
+        raise ValueError(msg)
     if max_request_bytes > max_inflight_bytes:
         msg = "max_request_bytes must not exceed max_inflight_bytes, or every large request would get 503."
         raise ValueError(msg)
+    if bad := [name for name in [*tokens.values(), open_owner or "ok"] if not re.fullmatch(NAME, name)]:
+        msg = f"Owner names become directories, so they must match {NAME}: {bad!r}."
+        raise ValueError(msg)
+    _check_model(root, graph.model)
     stores = Stores(root, graph.dim)
     mcp = _mcp(graph, stores).http_app(path="/mcp", stateless_http=True, json_response=True)
 
@@ -265,15 +288,18 @@ def create_app(
             raise HTTPException(401, "Missing or unknown bearer token.")
         return owners[0]
 
-    @asynccontextmanager
-    async def admitted(request: Request) -> AsyncIterator[None]:
-        """Admit a body only if it fits; it counts against the budget until the reply."""
-        nonlocal held, active
+    def size_of(request: Request) -> int:
         size = int(request.headers.get("content-length", -1))  # the HTTP parser rejects a malformed one
         if size < 0:
             raise HTTPException(411, "Send a Content-Length header.")
         if size > max_request_bytes:
             raise HTTPException(413, f"Request body is over {max_request_bytes} bytes.")
+        return size
+
+    @asynccontextmanager
+    async def admitted(size: int) -> AsyncIterator[None]:
+        """Admit a request only if it fits; it and its body count against the budget until the reply."""
+        nonlocal held, active
         if held + size > max_inflight_bytes or active >= max_requests:
             raise HTTPException(503, "Server is at capacity; retry later.", {"Retry-After": "1"})
         held, active = held + size, active + 1
@@ -283,7 +309,7 @@ def create_app(
             held, active = held - size, active - 1
 
     async def body(request: Request, _: Annotated[str, Depends(owner)]) -> AsyncIterator[bytes]:
-        async with admitted(request):
+        async with admitted(size_of(request)):
             yield await request.body()
 
     async def gated_mcp(scope: Scope, receive: Receive, send: Send) -> None:
@@ -292,7 +318,7 @@ def create_app(
         request.state.owner = owner(request)
         if not re.fullmatch(NAME, request.path_params["store"]):
             raise HTTPException(422, f"Store names match {NAME}.")
-        async with admitted(request):
+        async with admitted(size_of(request)):
             await mcp(scope, receive, send)
 
     @app.post("/v1/stores/{store}/items")
@@ -322,7 +348,8 @@ def create_app(
 
     @app.delete("/v1/stores/{store}", status_code=204)
     async def delete(store: Name, who: Annotated[str, Depends(owner)]) -> None:
-        await stores.delete(who, store)
+        async with admitted(0):
+            await stores.delete(who, store)
 
     @app.get("/health")
     async def health() -> Response:
@@ -350,11 +377,14 @@ def main(
     Authorization header act as that owner: only for a server that just one private network can reach.
     """
     ensure_local_ray_runtime()
-    graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model)))
     owners = json.loads(tokens.read_text())
-    app = create_app(graph, root, owners, max_request_bytes, max_inflight_bytes, max_requests, open_owner)
-    # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
-    uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
+    graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model)))
+    try:
+        app = create_app(graph, root, owners, max_request_bytes, max_inflight_bytes, max_requests, open_owner)
+        # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
+        uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
+    finally:
+        graph.close()
 
 
 async def upload(url: str, store: str, files: list[Path], headers: dict[str, str], concurrency: int) -> list[str]:

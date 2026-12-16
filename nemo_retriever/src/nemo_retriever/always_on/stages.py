@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -50,6 +51,8 @@ CALL_TIMEOUT_S = 600.0  # a call this slow means its actor is stuck restarting
 
 @dataclass(frozen=True)
 class StagePlan:
+    """One graph stage: ``actors`` copies of ``operator_class``, each running ``threads`` calls of ``batch_rows``."""
+
     name: str
     operator_class: type
     operator_kwargs: dict[str, object]
@@ -83,13 +86,24 @@ class _Actor:
         return [out.loc[out[REQ] == i].drop(columns=REQ).reset_index(drop=True) for i in range(len(frames))]
 
     def passages(self, texts: list[str]) -> list[np.ndarray]:
-        return _float32(self._model().embed(texts))
+        with self._serial():
+            return _float32(self._model().embed(texts))
 
     def queries(self, texts: list[str]) -> list[np.ndarray]:
-        return _float32(self._model().embed_queries(texts))
+        with self._serial():
+            return _float32(self._model().embed_queries(texts))
+
+    def identity(self) -> str:
+        kwargs = self._operator._kwargs
+        return f"{kwargs['embed_model_name']}@{kwargs['embed_model_revision']}"
 
     def _model(self) -> _Embedder:
         return cast("_Embedder", self._operator._model)  # NRL's embed operator has no public model
+
+    def _serial(self) -> AbstractContextManager[object]:
+        """The embed operator's own lock, unless its model takes concurrent calls (as its process() does)."""
+        concurrent = getattr(self._model(), "supports_concurrent_calls", False)
+        return nullcontext() if concurrent else cast("AbstractContextManager[object]", self._operator._serial)
 
 
 def _float32(vectors: torch.Tensor) -> list[np.ndarray]:
@@ -102,6 +116,7 @@ class Stage[Input: (pd.DataFrame, str), Output]:
 
     def __init__(self, actors: list[ActorHandle[_Actor]], method: Method, plan: StagePlan) -> None:
         self.batch_rows = plan.batch_rows
+        self._name = f"{plan.name}.{method}"
         # One call queued on each actor beyond those it runs, so it never waits for the driver. Actors alternate,
         # so the free slot that serves first (the longest waiting) is on an idle actor when there is one.
         self._slots = [getattr(actor, method) for _ in range(plan.threads + 1) for actor in actors]
@@ -170,6 +185,7 @@ class Stage[Input: (pd.DataFrame, str), Output]:
             if len(out) != len(items):
                 return ValueError("Expected one result per stage input.")
         except Exception as error:  # every failure goes back to the requests in the call
+            LOG.warning("%s call of %d items failed on slot %d", self._name, len(items), slot, exc_info=error)
             self._dead[slot] = isinstance(error, ActorDiedError | TimeoutError)  # the actor is not coming back
             return error
         self._dead[slot] = False
@@ -190,8 +206,14 @@ class Live:
     """A linear NRL graph on resident actors, plus text embedding on the graph's last stage."""
 
     def __init__(self, plans: list[StagePlan]) -> None:
+        """Start every stage's actors and load their models; the last stage must be NRL's embed operator."""
         pools = [_start(plan) for plan in plans]
-        ray.get([actor.__ray_ready__.remote() for pool in pools for actor in pool])  # the models load here
+        self._actors = [actor for pool in pools for actor in pool]
+        try:
+            ray.get([actor.__ray_ready__.remote() for actor in self._actors])  # the models load here
+        except BaseException:
+            self.close()
+            raise
         self.stages = [
             Stage[pd.DataFrame, pd.DataFrame](pool, "run", plan) for plan, pool in zip(plans, pools, strict=True)
         ]
@@ -199,6 +221,7 @@ class Live:
         warm: np.ndarray
         (warm,) = ray.get(pools[-1][0].passages.remote(["warm up"]))
         self.dim: int = len(warm)
+        self.model: str = ray.get(pools[-1][0].identity.remote())  # name@revision; stores reject other models
 
     async def run(self, frame: pd.DataFrame, start: int = 0, request: object | None = None) -> pd.DataFrame:
         """A chunk moves on as soon as its stage returns it, so one document's pages fill every stage at once."""
@@ -212,11 +235,17 @@ class Live:
         return frame
 
     async def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray]:
+        """One float32 vector per text, in order, as one request; texts from other requests share its calls."""
         stage, request = self._embed[kind], object()
         return await asyncio.gather(*(stage(text, request) for text in texts))
 
     def healthy(self) -> bool:
         return not any(stage.dead for stage in self.stages) and not any(stage.dead for stage in self._embed.values())
+
+    def close(self) -> None:
+        """Kill every actor, which frees their GPU memory; calls still waiting fail."""
+        for actor in self._actors:
+            ray.kill(actor, no_restart=True)
 
 
 def _start(plan: StagePlan) -> list[ActorHandle[_Actor]]:
