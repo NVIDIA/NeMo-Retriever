@@ -1024,7 +1024,7 @@ def test_build_graph_pdf_does_not_route_through_audio_when_asr_params_set() -> N
     """Regression: a configured ``asr_params`` must not force PDF ingestion
     through the audio-only ``MediaChunkActor → ASRActor`` graph.
 
-    When the retriever-service's ``serviceConfig.nimEndpoints.audioGrpcEndpoint``
+    When the retriever-service's ``nim_endpoints.audio_grpc_endpoint``
     is configured, the worker builds an ``ASRParams`` even for PDF uploads
     (the value is auto-derived from cluster config, not user intent).
     Previously this short-circuited :func:`build_graph` into the audio-only

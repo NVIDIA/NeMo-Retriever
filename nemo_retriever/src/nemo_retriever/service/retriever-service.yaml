@@ -98,8 +98,7 @@ local_models:
     max_length: null
     batch_size: 32
 
-# Remote LLM endpoint used by POST /v1/answer. Helm auto-wires these
-# fields when the answer LLM NIM is enabled.
+# Remote LLM endpoint used by POST /v1/answer.
 llm:
   enabled: false
   model: "openai/nvidia/nemotron-3.5-lightning-30b-a3b"
@@ -180,8 +179,7 @@ resources:
   gpu_devices: []
 
 # Gateway backend URLs (only used when mode: gateway).
-# Defaults point at the Kubernetes Services created by the Helm chart
-# when topology.mode is "split".
+# Override these service DNS names to match your deployment network.
 gateway:
   realtime_url: "http://nemo-retriever-realtime:7670"
   batch_url: "http://nemo-retriever-batch:7670"

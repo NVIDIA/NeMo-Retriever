@@ -240,8 +240,7 @@ NIM, configure `nemotron_parse_invoke_url` or `invoke_url` with its
 chat-completions endpoint and set
 `nemotron_parse_model="nvidia/nemotron-parse-v1.2"`. Refer to
 [Parse endpoint contracts](prerequisites-support-matrix.md#nemotron-parse-hosted-vs-self-hosted)
-for hosted Build and native Parse 3.5 endpoints. Hosted endpoint selection,
-Helm NIM defaults, and the `nemotron_parse_v1_2` result column are unchanged.
+for hosted Build and native Parse 3.5 endpoints. Hosted endpoint selection and the `nemotron_parse_v1_2` result column are unchanged.
 
 #### Configure DFlash2 for local Parse 3.5
 
@@ -970,7 +969,7 @@ for row in result.dataframe.to_dict(orient="records"):
 Reranking remains opt-in. With `Retriever(rerank=True)` and no remote reranking
 endpoint, local GPU reranking defaults to
 `nvidia/Nemotron-3.5-Rerank-8B-BF16`. Explicit legacy model selections retain
-their existing adapters. Hosted NVIDIA endpoints, NIM, Helm, and Compose
+their existing adapters. Hosted NVIDIA endpoints, NIM, and Compose
 reranker defaults are unchanged.
 
 When execution selects the CPU actor and no reranker model or endpoint is

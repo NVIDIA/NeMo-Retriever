@@ -431,7 +431,7 @@ class ASRParams(_ParamsModel):
     audio_endpoints: Tuple[Optional[str], Optional[str]] = (None, None)
     audio_infer_protocol: str = "grpc"
     # ``auto``: streaming (online) for NVCF; offline recognize for other gRPC
-    # endpoints (e.g. Helm Parakeet NIM with ``mode=ofl``).
+    # endpoints (e.g. self-hosted Parakeet NIM with ``mode=ofl``).
     audio_infer_mode: Literal["auto", "online", "offline"] = "auto"
     function_id: Optional[str] = None
     auth_token: Optional[str] = None

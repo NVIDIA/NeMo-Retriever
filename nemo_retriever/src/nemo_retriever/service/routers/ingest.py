@@ -2263,7 +2263,7 @@ _LEGACY_INGEST_DETAIL = (
     "POST /v1/ingest/job and then upload each document via "
     "POST /v1/ingest/job/{job_id}/document. This 410 typically means "
     "the Python SDK is older than the deployed nrl-service image — "
-    "upgrade the SDK (or downgrade the chart/image) so the two match."
+    "upgrade the SDK (or downgrade the service image) so the two match."
 )
 
 _LEGACY_FIREHOSE_DETAIL = (
@@ -2272,7 +2272,7 @@ _LEGACY_FIREHOSE_DETAIL = (
     "GET /v1/ingest/job/{job_id}/events with the job_id returned by "
     "POST /v1/ingest/job. This 410 typically means the Python SDK is "
     "older than the deployed nrl-service image — upgrade the SDK (or "
-    "downgrade the chart/image) so the two match."
+    "downgrade the service image) so the two match."
 )
 
 

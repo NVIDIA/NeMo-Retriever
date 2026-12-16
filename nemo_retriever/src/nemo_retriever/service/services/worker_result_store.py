@@ -18,7 +18,7 @@ The storage protocol intentionally has no claims or reader leases:
 * I/O or decode failures preserve the generation and remain retryable.
 
 An in-memory TTL-bounded store provides the same read semantics for local and
-non-Helm deployments that do not configure shared storage.
+deployments that do not configure shared storage.
 """
 
 from __future__ import annotations

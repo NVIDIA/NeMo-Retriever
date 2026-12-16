@@ -4,13 +4,13 @@ Use this page for speech and audio extraction with Parakeet ASR and for video wo
 
 For air-gapped or disconnected deployments, refer to [Air-gapped and disconnected deployment](deployment-options.md#air-gapped-deployment).
 
-**Sections:** [Speech and audio (Parakeet)](#speech-and-audio-extraction) · [Run Parakeet on the cluster (Helm)](#run-parakeet-on-the-cluster-helm) · [Parakeet with hosted inference (build.nvidia.com)](#parakeet-hosted-inference-build-nvidia) · [Video and frame OCR](#video-and-frame-ocr)
+**Sections:** [Speech and audio (Parakeet)](#speech-and-audio-extraction) · [Parakeet with hosted inference (build.nvidia.com)](#parakeet-hosted-inference-build-nvidia) · [Video and frame OCR](#video-and-frame-ocr)
 
 ## Speech and audio extraction { #speech-and-audio-extraction }
 
 This documentation describes two ways to run [NeMo Retriever Library](overview.md) with the [parakeet-1-1b-ctc-en-us ASR NIM microservice](https://docs.nvidia.com/nim/speech/latest/asr/deploy-asr-models/parakeet-ctc-en-us.html) (`nvcr.io/nim/nvidia/parakeet-1-1b-ctc-en-us`) to extract speech from audio files:
 
-- Run the NIM locally on your cluster with the [NeMo Retriever Helm chart](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md)
+- Run the NIM with the [development Docker Compose audio profile](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/dev/compose/README.md#self-hosted-nim-profiles).
 - Use NVIDIA Cloud Functions (NVCF) endpoints for cloud-based inference
 
 Supported file types for speech extraction today:
@@ -43,14 +43,6 @@ source-built FFmpeg release. If your workflow depends on exact FFmpeg version
 or codec behavior, verify the package inside the image against those
 requirements.
 
-For Kubernetes deployments with network access to package repositories, set
-`service.installFfmpeg=true` in the
-[Helm chart](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#1-service-image)
-to install ffmpeg/ffprobe at service startup. This runtime path requires
-package-repository network egress, a writable root filesystem, and a security
-policy that allows the image's scoped sudo use. For air-gapped clusters, refer to
-[Air-gapped and disconnected deployment](deployment-options.md#air-gapped-deployment).
-
 !!! important
 
     Due to limitations in available VRAM controls in the current release, the parakeet-1-1b-ctc-en-us ASR NIM must run on a [dedicated additional GPU](prerequisites-support-matrix.md#model-hardware-requirements). For the full list of requirements, refer to the [Pre-Requisites & Support Matrix](prerequisites-support-matrix.md#model-hardware-requirements).
@@ -59,52 +51,28 @@ This pipeline enables retrieval at the speech segment level when you enable segm
 
 ![Overview diagram](images/audio.png)
 
-## Run Parakeet on the cluster (Helm) { #run-parakeet-on-the-cluster-helm }
+## Use a self-hosted Parakeet endpoint
 
-Use the following procedure to run the NIM on your own infrastructure. Self-hosted Parakeet runs on Kubernetes through the [NeMo Retriever Helm chart](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md). Parakeet is disabled by default and is not auto-wired into the retriever service. Refer to [Optional Helm NIMs](prerequisites-support-matrix.md#optional-helm-nims-not-auto-wired-by-default) for the enablement table. GPU pinning is documented in [Parakeet ASR](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#audio-video-parakeet).
+Start Parakeet with the [development Compose audio profile](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/dev/compose/README.md#self-hosted-nim-profiles), then pass its gRPC endpoint to `ASRParams.audio_endpoints` for graph ingestion. With the default Compose host port, a client on the host uses `localhost:50051`.
 
-1. Deploy or upgrade with the [NeMo Retriever Helm chart](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md). Set both of the following values, then follow [Deployment options](deployment-options.md).
+```python
+from nemo_retriever import create_ingestor
+from nemo_retriever.common.params.models import ASRParams
 
-    ```yaml
-    nimOperator:
-      audio:
-        enabled: true
-
-    serviceConfig:
-      nimEndpoints:
-        audioGrpcEndpoint: audio:50051
-    ```
-
-    Equivalent Helm flags are `--set nimOperator.audio.enabled=true` and `--set serviceConfig.nimEndpoints.audioGrpcEndpoint=audio:50051`.
-
-    Enabling only the audio NIM deploys Parakeet and leaves `audio_grpc_endpoint` set to `null`.
-
-2. If the service will process audio or video files, set `service.installFfmpeg=true` in the Helm chart when your cluster allows runtime package installation; for air-gapped clusters, refer to [Air-gapped and disconnected deployment](deployment-options.md#air-gapped-deployment) and the [Helm chart README](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#1-service-image) for `service.image` overrides.
-
-3. After the services are running, interact with the pipeline from Python (refer to the [Python API guide](nemo-retriever-api-reference.md) for parameter details).
-
-    - In `batch` mode, pass the in-cluster Parakeet gRPC endpoint through `ASRParams.audio_endpoints`. Use `audio:50051` from your Helm release. Graph ingest does not read the Helm service endpoint.
-
-    ```python
-    from nemo_retriever import create_ingestor
-    from nemo_retriever.common.params.models import ASRParams
-
-    ingestor = (
-        create_ingestor(run_mode="batch")
-        .files("./data/*.wav")
-        .extract_audio(
-            asr_params=ASRParams(
-                audio_endpoints=("audio:50051", None),  # (grpc_endpoint, http_endpoint)
-                segment_audio=True,
-            ),
-        )
+results = (
+    create_ingestor(run_mode="batch")
+    .files("./data/*.wav")
+    .extract_audio(
+        asr_params=ASRParams(
+            audio_endpoints=("localhost:50051", None),
+            segment_audio=True,
+        ),
     )
-    results = ingestor.ingest()
-    ```
+    .ingest()
+)
+```
 
-    To generate one extracted element for each sentence-like ASR segment, pass `asr_params=ASRParams(segment_audio=True)` to `.extract_audio(...)`. This option applies when audio extraction runs with a self-hosted Parakeet NIM or using build.nvidia.com hosted inference, but has no effect when using the local Hugging Face Parakeet model.
-
-    For more runnable examples, refer to [Workflow: Ingest documents](workflow-document-ingestion.md).
+To emit one extracted element for each sentence-like ASR segment, pass `ASRParams(segment_audio=True)`. This option applies to self-hosted and hosted Parakeet NIMs. It has no effect on the local Hugging Face Parakeet model.
 
 ## Parakeet with hosted inference (build.nvidia.com) { #parakeet-hosted-inference-build-nvidia }
 
@@ -152,7 +120,6 @@ For end-to-end RAG stacks that include multimodal ingestion, refer to the [NVIDI
 ## Related topics { #related-topics }
 
 - [Pre-Requisites & Support Matrix](prerequisites-support-matrix.md)
-- [Optional Helm NIMs](prerequisites-support-matrix.md#optional-helm-nims-not-auto-wired-by-default)
 - [Troubleshoot NeMo Retriever extraction](troubleshoot.md)
 - [Use the Python API](nemo-retriever-api-reference.md)
 - [Chunking](concepts.md#chunking) (includes audio and video segmenting defaults)

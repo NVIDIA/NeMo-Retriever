@@ -27,8 +27,8 @@ answer, citation IDs, hydrated citation hits, and status/error metadata.
 Local CLI runs default to an in-process vLLM agent LLM. Retriever
 Service requires a remote OpenAI-compatible chat-completions endpoint. A
 self-hosted vLLM-backed NIM must enable automatic tool choice and a tool-call
-parser. Helm `answer_llm` configures the classic `/v1/answer` path; agentic
-answer mode additionally requires `serviceConfig.agentic`.
+parser. Service agentic answer mode requires the `agentic` configuration in
+`retriever-service.yaml`.
 
 For commands, service configuration, request and response contracts, and failure behavior, refer to [Workflow: Agentic retrieval](workflow-agentic-retrieval.md).
 

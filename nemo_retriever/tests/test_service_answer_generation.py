@@ -37,7 +37,7 @@ def test_llm_config_defaults_to_lightning() -> None:
     assert LLMConfig().max_tokens == 4096
 
 
-def test_llm_config_allows_empty_model_when_disabled_for_helm_default() -> None:
+def test_llm_config_allows_empty_model_when_disabled() -> None:
     assert LLMConfig(enabled=False, model="").model == ""
 
 

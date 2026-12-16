@@ -132,7 +132,6 @@ celerybeat-schedule
 
 # Environments
 .env
-.helm-env
 .venv
 env/
 venv/
@@ -211,7 +210,6 @@ triton_models/paddle
 # Ignore saved benchmark data
 tests/benchmarks/.benchmarks/
 
-helm/charts/*
 
 # Ignore output from common examples
 processed_docs

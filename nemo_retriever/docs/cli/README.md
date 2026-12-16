@@ -66,7 +66,7 @@ The Nemotron 3.5 integration remains experimental while checkpoint access is pri
 
 The default modality remains text. Nemotron 3.5 also supports image and combined text-and-image embeddings when you select the matching modality. Its prerelease repositories require access: set `HF_TOKEN` to a token from an authorized Hugging Face account. Do not add query or document prefixes yourself; the library applies the checkpoint's retrieval chat template.
 
-Remote embedding and Helm default to `nvidia/nemotron-3.5-embed-1b`.
+Remote embedding defaults to `nvidia/nemotron-3.5-embed-1b`.
 
 When graph execution selects the CPU embedding actor without an explicit URL, it uses `https://integrate.api.nvidia.com/v1/embeddings`. This hosted fallback uses `nvidia/nemotron-3.5-embed-1b` and records that model on the index. Set `NVIDIA_API_KEY` or `NGC_API_KEY` before ingest.
 
@@ -159,13 +159,13 @@ profile: 10,240 tokens for Nemotron 3.5, or 512 for an explicit legacy model.
 The service loads the local reranker lazily on the first reranking request
 and unloads it during shutdown.
 A configured `nim_endpoints.rerank_invoke_url` takes precedence and retains
-the remote reranker default. Helm and Compose NIM defaults are unchanged.
+the remote reranker default. Compose NIM defaults are unchanged.
 
 ```bash
 retriever service start --config my-retriever-service.yaml --launch-vectordb
 ```
 
-Use the command above when `nim_endpoints.embed_invoke_url` is configured. Omit the flag to use an existing VectorDB. Helm continues to deploy VectorDB as a separate pod.
+Use the command above when `nim_endpoints.embed_invoke_url` is configured. Omit the flag to use an existing VectorDB.
 
 If VectorDB exits during startup or does not become ready, inspect the VectorDB output in the terminal that started the service. Verify the VectorDB configuration, embedding model setup and credentials, writable LanceDB directory, and that port `7671` is available.
 

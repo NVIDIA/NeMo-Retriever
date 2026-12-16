@@ -183,7 +183,7 @@ def _compat_error_message(
         "(POST /v1/ingest/job + POST /v1/ingest/job/{job_id}/document "
         "+ GET /v1/ingest/job/{job_id}/events) introduced in 26.08.1, "
         "but the deployed nrl-service does not advertise that route. "
-        "Upgrade the chart/image to a 26.08.1+ build, or downgrade the "
+        "Upgrade the service image to a 26.08.1+ build, or downgrade the "
         "Python SDK to match the deployed service version. Server "
         f"response body: {body_clip}"
     )

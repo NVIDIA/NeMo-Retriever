@@ -3,9 +3,9 @@
 NeMo Retriever uses different credentials depending on what you are doing:
 
 - **`NVIDIA_API_KEY`** — Authorizes HTTP calls to [NVIDIA-hosted NIMs](https://build.nvidia.com/) (for example `ai.api.nvidia.com` and `integrate.api.nvidia.com`). Obtain this key from [build.nvidia.com](https://build.nvidia.com/). Keys typically start with `nvapi-`.
-- **NGC personal key** — Used when you install the [NeMo Retriever Helm chart](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md) so the cluster can authenticate to NGC Helm repos, pull images from `nvcr.io`, and provide `NGC_API_KEY` to in-cluster NIM workloads.
+- **NGC personal key** — Authenticates image pulls from `nvcr.io` and NGC access for self-hosted NIM workloads.
 
-You may need one or both, for example if you deploy with Helm from NGC and also call hosted inference APIs.
+You may need one or both, for example if you self-host NIM containers and also call hosted inference APIs.
 
 ## NVIDIA API key (`NVIDIA_API_KEY`) { #nvidia-api-key }
 
@@ -29,7 +29,7 @@ Hosted object-detection NIMs (Page Elements, Table Structure, Graphic Elements) 
 
 !!! note
 
-    The `NVIDIA_API_KEY` from build.nvidia.com is not the same string as your NGC personal key used for Helm and `nvcr.io` access. Do not substitute one for the other unless your tooling explicitly documents that mapping.
+    The `NVIDIA_API_KEY` from build.nvidia.com is not the same string as your NGC personal key used for `nvcr.io` access. Do not substitute one for the other unless your tooling explicitly documents that mapping.
 
 ## Credential references in persisted graphs { #credential-references-in-persisted-graphs }
 
@@ -47,9 +47,9 @@ Literal keys remain available for non-persisted local execution, but attempting 
 
 For how persisted graphs store credential references, refer to [Persisted graphs are trusted configuration](nemo-retriever-api-reference.md#persisted-graphs-are-trusted-configuration) in the Python API guide.
 
-## NGC personal key (Helm and `nvcr.io`) { #ngc-personal-key }
+## NGC personal key (`nvcr.io`) { #ngc-personal-key }
 
-Many public assets on NGC can be used without authentication. For a Kubernetes deployment, the cluster must still pull NIM and microservice images from `nvcr.io` and may need NGC API access; the Helm chart expects credentials derived from an NGC personal key.
+Many public assets on NGC can be used without authentication. Self-hosted NIM containers can require an NGC personal key to pull images from `nvcr.io` and access model artifacts.
 
 To create a key, go to [https://org.ngc.nvidia.com/setup/api-keys](https://org.ngc.nvidia.com/setup/api-keys).
 
@@ -64,30 +64,10 @@ When you create an NGC key, select the following for **Services Included**.
 
 ![Generate Personal Key](images/generate_personal_key.png)
 
-After you copy the key, set it in your environment. The Helm example below reads `$NGC_API_KEY`. If that variable is empty, Helm fails because `ngcImagePullSecret.password` is required when `create=true`.
+After you copy the key, set it in your environment. Provide this variable to the containers that require NGC access.
 
 ```bash
 export NGC_API_KEY="<ngc-personal-key>"
 ```
 
 On Windows PowerShell you can use `$env:NGC_API_KEY = "<ngc-personal-key>"`.
-
-## Using your NGC key with Helm { #using-your-ngc-key-with-helm }
-
-Set the chart values in the [Secrets](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#secrets) section of the Helm chart README so the chart renders `ngc-secret` and `ngc-api`:
-
-- `ngcImagePullSecret.create` and `ngcImagePullSecret.password` create the `ngc-secret` dockerconfigjson Secret for pulls from `nvcr.io`.
-- `ngcApiSecret.create` and `ngcApiSecret.password` create the `ngc-api` Secret with `NGC_API_KEY` and `NGC_CLI_API_KEY`. The service container maps `NGC_API_KEY` and `NVIDIA_API_KEY` from the Secret `NGC_API_KEY` key when the Secret exists.
-- Overriding `ngcImagePullSecret.name` or `ngcApiSecret.name` also updates every rendered NIMCache and NIMService unless you set a non-empty per-NIM `image.pullSecrets` or `authSecret` override.
-
-```bash
-helm install retriever ./nemo_retriever/helm \
-  --set ngcImagePullSecret.create=true \
-  --set ngcImagePullSecret.password=$NGC_API_KEY \
-  --set ngcApiSecret.create=true \
-  --set ngcApiSecret.password=$NGC_API_KEY
-```
-
-Helm accepts unknown `--set` paths without error. Paths such as `imagePullSecret`, `nimApiKey`, and `nims.ngcApiKey` do not create either Secret.
-
-For defaults and additional fields, refer to [`values.yaml`](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/values.yaml).
