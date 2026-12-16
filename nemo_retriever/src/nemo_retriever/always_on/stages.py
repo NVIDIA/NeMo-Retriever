@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 REQ = "_req"
 Method = Literal["run", "passages", "queries"]
 Embedding = Literal["passages", "queries"]
-Pending = tuple[pd.DataFrame, "asyncio.Future[pd.DataFrame]"]
+type Pending[Input, Output] = tuple[Input, asyncio.Future[Output]]
 LOG = logging.getLogger(__name__)
 CALL_TIMEOUT_S = 600.0  # a call this slow means its actor is stuck restarting
 
@@ -69,7 +69,8 @@ class _Actor:
     def __init__(self, cls: type, kwargs: dict[str, object]) -> None:
         self._operator = cls(**kwargs)
 
-    def run(self, frame: pd.DataFrame) -> pd.DataFrame:
+    def run(self, frames: list[pd.DataFrame]) -> list[pd.DataFrame]:
+        frame = pd.concat([part.assign(**{REQ: i}) for i, part in enumerate(frames)], ignore_index=True)
         out: object = self._operator(frame)
         if not isinstance(out, pd.DataFrame):  # NRL's PDF extractor returns error records when it fails
             msg = f"{type(self._operator).__name__} failed: {out!r:.1000}"
@@ -77,13 +78,15 @@ class _Actor:
         if REQ not in out and not out.empty:  # NRL's split returns a bare empty frame for a zero-page PDF
             msg = f"{type(self._operator).__name__} returned rows without the {REQ} column"
             raise TypeError(msg)
-        return out if REQ in out else pd.DataFrame({REQ: []})
+        if out.empty:
+            return [out.drop(columns=REQ, errors="ignore") for _ in frames]
+        return [out.loc[out[REQ] == i].drop(columns=REQ).reset_index(drop=True) for i in range(len(frames))]
 
-    def passages(self, frame: pd.DataFrame) -> pd.DataFrame:
-        return frame.assign(vector=_float32(self._model().embed(frame["text"].tolist())))
+    def passages(self, texts: list[str]) -> list[np.ndarray]:
+        return _float32(self._model().embed(texts))
 
-    def queries(self, frame: pd.DataFrame) -> pd.DataFrame:
-        return frame.assign(vector=_float32(self._model().embed_queries(frame["text"].tolist())))
+    def queries(self, texts: list[str]) -> list[np.ndarray]:
+        return _float32(self._model().embed_queries(texts))
 
     def _model(self) -> _Embedder:
         return cast("_Embedder", self._operator._model)  # NRL's embed operator has no public model
@@ -94,8 +97,8 @@ def _float32(vectors: torch.Tensor) -> list[np.ndarray]:
     return list(torch.as_tensor(vectors).float().cpu().numpy())
 
 
-class Stage:
-    """One method on a pool of actors, awaited by any number of requests at once."""
+class Stage[Input: (pd.DataFrame, str), Output]:
+    """Each actor call returns one result per input, in order. Only PDF stages need row tags."""
 
     def __init__(self, actors: list[ActorHandle[_Actor]], method: Method, plan: StagePlan) -> None:
         self.batch_rows = plan.batch_rows
@@ -103,7 +106,7 @@ class Stage:
         # so the free slot that serves first (the longest waiting) is on an idle actor when there is one.
         self._slots = [getattr(actor, method) for _ in range(plan.threads + 1) for actor in actors]
         self._dead = [False] * len(self._slots)
-        self._waiting: dict[object, deque[Pending]] = {}
+        self._waiting: dict[object, deque[Pending[Input, Output]]] = {}
         self._changed = asyncio.Condition()
         self._isolating = asyncio.Lock()
         self._serving: list[asyncio.Task[None]] = []
@@ -114,14 +117,14 @@ class Stage:
         stopped = any(task.done() and not task.cancelled() for task in self._serving)  # by an error
         return any(self._dead) or stopped
 
-    async def __call__(self, frame: pd.DataFrame, request: object) -> pd.DataFrame:
+    async def __call__(self, item: Input, request: object) -> Output:
         if not self._serving:
             self._serving = [asyncio.create_task(self._serve(i)) for i in range(len(self._slots))]
             for task in self._serving:
                 task.add_done_callback(_log_stop)
-        future: asyncio.Future[pd.DataFrame] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[Output] = asyncio.get_running_loop().create_future()
         async with self._changed:
-            self._waiting.setdefault(request, deque()).append((frame, future))
+            self._waiting.setdefault(request, deque()).append((item, future))
             self._changed.notify()
         return await future
 
@@ -138,25 +141,34 @@ class Stage:
                 for one in batch:
                     _deliver([one], await self._call(slot, [one]))
 
-    def _take(self) -> list[Pending]:
-        batch: list[Pending] = []
+    def _take(self) -> list[Pending[Input, Output]]:
+        batch: list[Pending[Input, Output]] = []
         rows = 0
         while self._waiting:
             request, queue = next(iter(self._waiting.items()))  # the request waiting longest for its turn
-            if batch and rows + len(queue[0][0]) > self.batch_rows:
+            item, future = queue[0]
+            if future.done():  # its caller was cancelled, so skip the work
+                queue.popleft()
+                if not queue:
+                    del self._waiting[request]
+                continue
+            size = 1 if isinstance(item, str) else len(item)
+            if batch and rows + size > self.batch_rows:
                 break
             del self._waiting[request]
             batch.append(queue.popleft())
-            rows += len(batch[-1][0])
+            rows += size
             if queue:
                 self._waiting[request] = queue  # back of the line
         return batch
 
-    async def _call(self, slot: int, batch: list[Pending]) -> pd.DataFrame | Exception:
-        merged = pd.concat([frame.assign(**{REQ: i}) for i, (frame, _) in enumerate(batch)], ignore_index=True)
+    async def _call(self, slot: int, batch: list[Pending[Input, Output]]) -> list[Output] | Exception:
+        items = [item for item, _ in batch]
         self.calls += 1
         try:
-            out = cast("pd.DataFrame", await asyncio.wait_for(self._slots[slot].remote(merged), CALL_TIMEOUT_S))
+            out = cast("list[Output]", await asyncio.wait_for(self._slots[slot].remote(items), CALL_TIMEOUT_S))
+            if len(out) != len(items):
+                return ValueError("Expected one result per stage input.")
         except Exception as error:  # every failure goes back to the requests in the call
             self._dead[slot] = isinstance(error, ActorDiedError | TimeoutError)  # the actor is not coming back
             return error
@@ -164,14 +176,14 @@ class Stage:
         return out
 
 
-def _deliver(batch: list[Pending], out: pd.DataFrame | Exception) -> None:
+def _deliver[Input, Output](batch: list[Pending[Input, Output]], out: list[Output] | Exception) -> None:
     for i, (_, future) in enumerate(batch):
         if future.done():  # its caller was cancelled
             continue
         if isinstance(out, Exception):
             future.set_exception(out)
         else:
-            future.set_result(out.loc[out[REQ] == i].drop(columns=REQ).reset_index(drop=True))
+            future.set_result(out[i])
 
 
 class Live:
@@ -180,10 +192,13 @@ class Live:
     def __init__(self, plans: list[StagePlan]) -> None:
         pools = [_start(plan) for plan in plans]
         ray.get([actor.__ray_ready__.remote() for pool in pools for actor in pool])  # the models load here
-        self.stages = [Stage(pool, "run", plan) for plan, pool in zip(plans, pools, strict=True)]
-        self._embed = {kind: Stage(pools[-1], kind, plans[-1]) for kind in ("passages", "queries")}
-        (warm,) = ray.get([pools[-1][0].passages.remote(pd.DataFrame({"text": ["warm up"]}))])
-        self.dim = len(warm["vector"][0])
+        self.stages = [
+            Stage[pd.DataFrame, pd.DataFrame](pool, "run", plan) for plan, pool in zip(plans, pools, strict=True)
+        ]
+        self._embed = {kind: Stage[str, np.ndarray](pools[-1], kind, plans[-1]) for kind in ("passages", "queries")}
+        warm: np.ndarray
+        (warm,) = ray.get(pools[-1][0].passages.remote(["warm up"]))
+        self.dim: int = len(warm)
 
     async def run(self, frame: pd.DataFrame, start: int = 0, request: object | None = None) -> pd.DataFrame:
         """A chunk moves on as soon as its stage returns it, so one document's pages fill every stage at once."""
@@ -198,14 +213,10 @@ class Live:
 
     async def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray]:
         stage, request = self._embed[kind], object()
-        n = stage.batch_rows
-        parts = await asyncio.gather(
-            *(stage(pd.DataFrame({"text": texts[i : i + n]}), request) for i in range(0, len(texts), n))
-        )
-        return [vector for part in parts for vector in part["vector"]]
+        return await asyncio.gather(*(stage(text, request) for text in texts))
 
     def healthy(self) -> bool:
-        return not any(stage.dead for stage in [*self.stages, *self._embed.values()])
+        return not any(stage.dead for stage in self.stages) and not any(stage.dead for stage in self._embed.values())
 
 
 def _start(plan: StagePlan) -> list[ActorHandle[_Actor]]:

@@ -106,6 +106,24 @@ def test_save_search_upsert_isolation_and_delete(serve):
     ]
 
 
+def test_a_pdf_upload_replaces_every_page_of_that_filename(serve):
+    c = serve()
+
+    def pdf(pages):
+        return {"type": "pdf", "filename": "a.pdf", "data_b64": _pdf(pages)}
+
+    def keys():
+        hits = c.post("/v1/stores/s1/search", headers=A, json={"query": "page", "top_k": 50}).json()
+        return sorted(h["key"] for h in hits)
+
+    first = c.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(3), text("a.pdf", "page notes")]})
+    assert first.json() == ["a.pdf", "a.pdf#0", "a.pdf#1", "a.pdf#2"]
+    c.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(1)]})
+    assert keys() == ["a.pdf", "a.pdf#0"]
+    clash = c.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(1), text("a.pdf#0", "clash")]})
+    assert clash.status_code == 422
+
+
 def test_bad_requests_are_rejected_before_the_pipeline(serve):
     c = serve()
     truncated = base64.b64encode(base64.b64decode(_pdf(2))[:150]).decode()
@@ -213,3 +231,14 @@ def test_mcp_needs_a_token_unless_the_server_is_open(serve):
 
 def c_search(c, headers):
     return c.post("/v1/stores/s1/search", headers=headers, json={"query": "open fact"}).json()
+
+
+def test_mcp_pdf_respects_the_configured_body_limit(serve):
+    # Whitespace before startxref leaves all object offsets intact. Base64 takes the request past 4 MiB.
+    pdf = base64.b64decode(_pdf(1)).replace(b"startxref", b" " * (3 << 20) + b"startxref")
+    payload = base64.b64encode(pdf).decode()
+    assert len(payload) > 4 << 20
+    client = serve(max_request_bytes=5 << 20)
+    assert mcp(client, "s", A, "add_pdf", filename="big.pdf", data_b64=payload)["result"] == ["big.pdf#0"]
+    limited = serve(max_request_bytes=4 << 20)
+    assert limited.post("/v1/stores/s/mcp", headers=A, content=payload).status_code == 413

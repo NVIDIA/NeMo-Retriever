@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -30,8 +31,10 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_request
+from fastmcp.server.http import StreamableHTTPASGIApp
 from lancedb.db import LanceDBConnection
 from pydantic import BaseModel, Field, StringConstraints, ValidationError, model_validator
+from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from nemo_retriever.always_on.stages import Live, plan_pdf_stages
@@ -45,6 +48,7 @@ Body = Annotated[str, StringConstraints(min_length=1, max_length=32_768)]
 Query = Annotated[str, StringConstraints(min_length=1, max_length=8_192)]
 Row = tuple[str, str, np.ndarray]
 M = TypeVar("M", bound=BaseModel)
+PDFIUM = threading.Lock()  # PDFium is not thread-safe, even across documents
 COMPACT_EVERY = 100  # each write adds a fragment, and search slows with every fragment until compaction
 
 
@@ -65,9 +69,11 @@ class Add(BaseModel):
 
     @model_validator(mode="after")
     def _unique(self) -> Self:
-        names = [item.key if isinstance(item, Text) else item.filename for item in self.items]
-        if len(names) != len(set(names)):
-            msg = "Keys and filenames must be unique within a request."
+        keys = [item.key for item in self.items if isinstance(item, Text)]
+        files = [item.filename for item in self.items if isinstance(item, Pdf)]
+        pages = tuple(f"{name}#" for name in files)
+        if len(keys) != len(set(keys)) or len(files) != len(set(files)) or any(k.startswith(pages) for k in keys):
+            msg = "Keys, filenames, and the page keys of a filename must be unique within a request."
             raise ValueError(msg)
         return self
 
@@ -105,10 +111,14 @@ class Stores:
             self._tables[owner, store] = self._db(owner).create_table(store, schema=schema, exist_ok=True)
         return self._tables[owner, store]
 
-    def _add(self, owner: str, store: str, rows: list[Row]) -> None:
+    def _add(self, owner: str, store: str, rows: list[Row], documents: list[str]) -> None:
+        table = self._table(owner, store)
+        stale = " OR ".join(f"starts_with(key, '{name.replace("'", "''")}#')" for name in documents)
+        if not rows:
+            table.delete(stale)
+            return
         keys, texts, vectors = zip(*rows, strict=True)
         flat = pa.array(np.asarray(vectors, dtype=np.float32).reshape(-1))
-        table = self._table(owner, store)
         now = datetime.now(UTC).isoformat(timespec="milliseconds")
         data = pa.table(
             {
@@ -119,17 +129,25 @@ class Stores:
                 "vector": pa.FixedSizeListArray.from_arrays(flat, self.dim),
             }
         )
-        table.merge_insert("key").when_matched_update_all().when_not_matched_insert_all().execute(data)
+        merge = table.merge_insert("key").when_matched_update_all().when_not_matched_insert_all()
+        if stale:  # one write, so a search sees the old document or the new one, never neither or both
+            merge = merge.when_not_matched_by_source_delete(stale)
+        merge.execute(data)
         if table.version % COMPACT_EVERY == 0:
             table.optimize(cleanup_older_than=timedelta(minutes=1))  # readers keep a minute-old version
 
     def _search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[Hit]:
-        found = self._table(owner, store).search(vector).limit(top_k).to_list()
+        table = self._table(owner, store)
+        columns = ["key", "text", "saved_at", "seq", "_distance"]
+        found = table.search(vector).select(columns).limit(top_k).to_list()
         return [Hit.model_validate({**row, "distance": row["_distance"]}) for row in found]
 
-    async def add(self, owner: str, store: str, rows: list[Row]) -> None:
+    async def add(self, owner: str, store: str, rows: list[Row], documents: list[str]) -> None:
+        """Upsert rows by key; each document listed loses its pages that are not in rows."""
+        if not rows and not documents:
+            return
         async with self._locks[owner, store]:
-            await asyncio.to_thread(self._add, owner, store, rows)
+            await asyncio.to_thread(self._add, owner, store, rows, documents)
 
     async def search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[Hit]:
         return await asyncio.to_thread(self._search, owner, store, vector, top_k)
@@ -151,17 +169,17 @@ def _decode(pdf: Pdf) -> bytes:
     """Reject an unreadable upload before it takes pipeline capacity; the graph would return it as zero rows."""
     try:
         data = base64.b64decode(pdf.data_b64, validate=True)
-        pdfium.PdfDocument(data).close()
+        with PDFIUM:
+            pdfium.PdfDocument(data).close()
     except (binascii.Error, pdfium.PdfiumError) as error:
-        raise HTTPException(422, f"{pdf.filename}: not a readable PDF ({error}).") from None
+        raise HTTPException(422, f"{pdf.filename!r}: not a readable PDF ({error}).") from None
     return data
 
 
-async def _extract(graph: Live, pdf: Pdf) -> list[Row]:
-    data = await asyncio.to_thread(_decode, pdf)
-    frame = await graph.run(pd.DataFrame({"bytes": [data], "path": [pdf.filename]}))
+async def _extract(graph: Live, filename: str, data: bytes) -> list[Row]:
+    frame = await graph.run(pd.DataFrame({"bytes": [data], "path": [filename]}))
     pages = zip(frame["text"], frame["embedding"], strict=True)
-    return [(f"{pdf.filename}#{i}", str(text), vector) for i, (text, vector) in enumerate(pages) if np.ndim(vector)]
+    return [(f"{filename}#{i}", str(text), vector) for i, (text, vector) in enumerate(pages) if np.ndim(vector)]
 
 
 def _mcp(graph: Live, stores: Stores) -> FastMCP:
@@ -182,15 +200,15 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
         """
         key = key or hashlib.sha256(text.encode()).hexdigest()[:16]
         (vector,) = await graph.embed([text], "passages")
-        await stores.add(*where(), [(key, text, vector)])
+        await stores.add(*where(), [(key, text, vector)], [])
         return {"key": key}
 
     @mcp.tool
     async def add_pdf(filename: Key, data_b64: str) -> list[str]:
         """Extract a base64 PDF and save each page as filename#0, filename#1, ...; returns the page keys."""
-        rows = await _extract(graph, Pdf(type="pdf", filename=filename, data_b64=data_b64))
-        if rows:
-            await stores.add(*where(), rows)
+        data = await asyncio.to_thread(_decode, Pdf(type="pdf", filename=filename, data_b64=data_b64))
+        rows = await _extract(graph, filename, data)
+        await stores.add(*where(), rows, [filename])
         return [key for key, _, _ in rows]
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -219,7 +237,21 @@ def create_app(
         raise ValueError(msg)
     stores = Stores(root, graph.dim)
     mcp = _mcp(graph, stores).http_app(path="/mcp", stateless_http=True, json_response=True)
-    app = FastAPI(title="NeMo Retriever, always-on (experimental)", lifespan=mcp.lifespan)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        async with mcp.lifespan(app):
+            # FastMCP creates a new SDK session manager at startup. Its HTTP helper does not
+            # expose the SDK's 4 MiB request limit, which would reject larger base64 PDFs.
+            (endpoint,) = [
+                route.endpoint
+                for route in mcp.routes
+                if isinstance(route, Route) and isinstance(route.endpoint, StreamableHTTPASGIApp)
+            ]
+            endpoint.session_manager.asgi_app.max_body_size = max_request_bytes
+            yield
+
+    app = FastAPI(title="NeMo Retriever, always-on (experimental)", lifespan=lifespan)
     held = active = 0  # body bytes and requests in flight
 
     def owner(request: Request) -> str:
@@ -266,12 +298,17 @@ def create_app(
     async def add(store: Name, who: Annotated[str, Depends(owner)], raw: Annotated[bytes, Depends(body)]) -> list[str]:
         items = _parse(Add, raw).items
         texts = [item for item in items if isinstance(item, Text)]
-        pdfs = [_extract(graph, item) for item in items if isinstance(item, Pdf)]
-        vectors, *pages = await asyncio.gather(graph.embed([text.text for text in texts], "passages"), *pdfs)
-        rows = [(text.key, text.text, vector) for text, vector in zip(texts, vectors, strict=True)]
-        rows += [row for rows_of_one in pages for row in rows_of_one]
-        if rows:
-            await stores.add(who, store, rows)
+        pdfs = [item for item in items if isinstance(item, Pdf)]
+        datas = [await asyncio.to_thread(_decode, pdf) for pdf in pdfs]  # all valid before any takes capacity
+        try:
+            async with asyncio.TaskGroup() as group:  # one failure cancels the rest, before admission is released
+                vectors = group.create_task(graph.embed([text.text for text in texts], "passages"))
+                pages = [group.create_task(_extract(graph, p.filename, d)) for p, d in zip(pdfs, datas, strict=True)]
+        except* Exception as errors:
+            raise errors.exceptions[0] from None
+        rows = [(text.key, text.text, vector) for text, vector in zip(texts, vectors.result(), strict=True)]
+        rows += [row for task in pages for row in task.result()]
+        await stores.add(who, store, rows, [pdf.filename for pdf in pdfs])
         return [key for key, _, _ in rows]
 
     @app.post("/v1/stores/{store}/search")
@@ -319,5 +356,8 @@ def main(
     uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
 
 
+app = typer.Typer(help="Always-on NeMo Retriever (experimental): resident models shared by every session.")
+app.command("serve")(main)
+
 if __name__ == "__main__":
-    typer.run(main)
+    app()

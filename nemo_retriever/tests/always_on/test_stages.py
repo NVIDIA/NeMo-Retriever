@@ -84,15 +84,18 @@ def test_text_is_embedded_on_the_last_stage_as_float32(cluster):
     assert live.dim == 2
 
     async def main():
-        return (
-            await live.embed(["abc"], "passages"),
-            await live.embed(["abcd"], "queries"),
-            await live.embed([], "queries"),
+        return await asyncio.gather(
+            live.embed(["a" * n for n in range(1, 13)], "passages"),
+            live.embed(["concurrent request"], "passages"),
+            live.embed(["abcd"], "queries"),
+            live.embed([], "queries"),
         )
 
-    (passage,), (query,), none = asyncio.run(main())
-    assert passage.dtype == np.float32 and passage.tolist() == [3.0, 0.0] and query.tolist() == [4.0, 1.0]
-    assert none == []
+    passages, (other,), (query,), none = asyncio.run(main())
+    assert all(v.dtype == np.float32 for v in passages)
+    assert [v.tolist() for v in passages] == [[n, 0.0] for n in range(1, 13)]
+    assert other.tolist() == [18.0, 0.0] and query.tolist() == [4.0, 1.0] and none == []
+    assert live._embed["passages"].calls == 2  # 13 strings in two batches of at most eight
 
 
 def test_a_small_request_is_not_held_behind_a_large_one(cluster):
@@ -129,6 +132,20 @@ def test_empty_and_untagged_outputs_and_cancelled_callers_keep_every_slot_servin
         assert (await asyncio.wait_for(empty.run(rows("again")), 5)).empty
 
     asyncio.run(main())
+
+
+def test_a_cancelled_request_leaves_its_queued_chunks_unrun(cluster):
+    live = Live([plan(Upper, 1)])
+
+    async def main():
+        call = asyncio.create_task(live.run(rows(*(f"w{i}" for i in range(40)))))
+        await asyncio.sleep(0.05)
+        call.cancel()
+        await asyncio.sleep(0.5)
+        assert (await asyncio.wait_for(live.run(rows("next")), 5))["text"].tolist() == ["NEXT"]
+
+    asyncio.run(main())
+    assert live.stages[0].calls < 20
 
 
 def test_a_stuck_call_fails_its_request_and_marks_the_stage_unhealthy(cluster, monkeypatch):

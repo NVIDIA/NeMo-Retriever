@@ -27,7 +27,7 @@ keeps the extraction models resident.
 
 ```bash
 echo '{"<token>": "<owner>"}' > tokens.json
-python -m nemo_retriever.always_on.server ./stores tokens.json --port 8080
+retriever always-on serve ./stores tokens.json --port 8080
 ```
 
 ```bash
@@ -50,8 +50,8 @@ The server binds `127.0.0.1` by default. Expose it through a TLS-terminating pro
 | `POST /v1/stores/{store}/mcp` | MCP streamable HTTP (stateless, JSON replies) | Tools below |
 | `GET /health` | — | `200`, or `503` once an actor of any stage cannot be restarted. No token needed. |
 
-Saving an existing `key` replaces that row. Uploading a PDF again with the same filename replaces its
-`filename#i` rows. If the new version has fewer pages, its trailing rows from the old version remain.
+Saving an existing `key` replaces that row. Uploading a PDF again with the same filename replaces all of its
+`filename#i` rows in one write, so a search sees either the old version or the new one.
 
 ## MCP
 
@@ -65,6 +65,9 @@ switches by changing only the URL.
 | `search` | `query`, `top_k` (default 10, at most 20) | Hits, nearest first. Among hits that disagree, the larger `seq` is newer. |
 | `add_pdf` | `filename`, `data_b64` | Page keys `filename#i`, searchable when it returns |
 
+For `add_pdf`, `--max-request-bytes` limits the entire JSON request, including the base64 PDF and MCP fields.
+The default 256 MiB limit fits a PDF of about 190 MiB. Check that any proxy also accepts the encoded request size.
+
 `--open-owner NAME` lets requests without an `Authorization` header act as owner `NAME`, as `retriever memory serve`
 does for any caller. Use it only when a single private network, such as one benchmark's containers, can reach the
 server.
@@ -75,8 +78,8 @@ server.
 |---|---|
 | `401` | Missing or unknown bearer token. Sent before the body is read. |
 | `411` | No `Content-Length` header. |
-| `413` | The body is over `--max-request-bytes` (default 256 MiB, about 190 MB of PDF after base64). Sent before the body is read. |
-| `422` | Malformed body, a repeated key or filename, or a PDF that is not valid base64 or not readable. Nothing from that request is stored. |
+| `413` | The REST or MCP request body exceeds `--max-request-bytes` (default 256 MiB). Sent before the body is read. |
+| `422` | Malformed body, a repeated key or filename, a text key that is one of a PDF's page keys in the same request, or a PDF that is not valid base64 or not readable. Nothing from that request is stored. |
 | `500` | A stage failed on this request's own document, even when run alone. Other requests in the same call are unaffected. |
 | `503` | Overloaded, sent at once with `Retry-After: 1`: `--max-requests` (default 256) are in flight, or their bodies already hold `--max-inflight-bytes` (default 4 GiB). From `/health`: an actor that Ray cannot restart, a call stuck for 10 minutes, or a stopped stage worker. `/health` is never refused for load. |
 
@@ -88,4 +91,3 @@ server.
 - A call past the 600 s timeout keeps running on its actor, so retries queue behind it. `/health` is already 503 by then.
 - No connection cap: requests over `--max-requests` get a cheap 503, but slow uploads each hold a connection. Bind to localhost or put a proxy in front.
 - A search that races a delete of the same store can return an empty result or a 500.
-- A text key such as `a.pdf#0` in the same request as the PDF `a.pdf` collides with its page key and fails the request.
