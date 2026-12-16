@@ -204,6 +204,25 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _snapshot_job(agg: JobAggregate) -> JobAggregate:
+    """Copy *agg* for readers, terminal observers and events.
+
+    Uploads and completions each take a copy per document, and
+    ``model_copy(deep=True)`` walks every document id and manifest entry, which
+    costs O(N²) Python work per job. The containers are copied; manifest entries
+    are shared and must be treated as read-only.
+    """
+    return agg.model_copy(
+        update={
+            "document_ids": list(agg.document_ids),
+            "document_manifest": list(agg.document_manifest),
+            "counts": dict(agg.counts),
+            "metadata": copy.deepcopy(agg.metadata),
+            "trace_context": dict(agg.trace_context),
+        }
+    )
+
+
 def _empty_counts() -> dict[str, int]:
     return {s.value: 0 for s in DocumentStatus}
 
@@ -258,8 +277,8 @@ class JobTracker:
         self._started_mono: dict[str, float] = {}  # per-document elapsed timing
         self._job_started_mono: dict[str, float] = {}  # per-job elapsed timing
         self._event_bus: Any = None
-        # Observers receive defensive snapshots after a genuine terminal
-        # document transition. This keeps all completion paths consistent.
+        # Observers receive snapshots (manifest entries are read-only) after a
+        # genuine terminal document transition. This keeps all completion paths consistent.
         self._terminal_observers: list[Callable[[DocumentRecord, JobAggregate | None], None]] = []
         self._ttl_s = ttl_s
         self._stale_job_ttl_s = stale_job_ttl_s
@@ -379,7 +398,7 @@ class JobTracker:
     def get_job(self, job_id: str) -> JobAggregate | None:
         with self._lock:
             agg = self._get_live_job_locked(job_id)
-            return agg.model_copy(deep=True) if agg is not None else None
+            return _snapshot_job(agg) if agg is not None else None
 
     def all_jobs(self) -> list[JobAggregate]:
         """Return a snapshot of every aggregate (defensive deep copies)."""
@@ -659,13 +678,14 @@ class JobTracker:
                     agg.finalized_at = _utcnow_iso()
                     t0 = self._job_started_mono.pop(rec.job_id, None)
                     agg.elapsed_s = round(time.monotonic() - t0, 4) if t0 is not None else None
-                    finalized_snapshot = agg.model_copy(deep=True)
+                    finalized_snapshot = aggregate_snapshot = _snapshot_job(agg)
                 elif terminal_count > 0:
                     last_published = self._progress_published.get(rec.job_id, 0)
                     if terminal_count - last_published >= self._progress_step:
                         self._progress_published[rec.job_id] = terminal_count
-                        progress_snapshot = agg.model_copy(deep=True)
-                aggregate_snapshot = agg.model_copy(deep=True)
+                        progress_snapshot = aggregate_snapshot = _snapshot_job(agg)
+                if aggregate_snapshot is None:
+                    aggregate_snapshot = _snapshot_job(agg)
 
         # Phase 2: project and publish with the lock released.
         for observer in tuple(self._terminal_observers):

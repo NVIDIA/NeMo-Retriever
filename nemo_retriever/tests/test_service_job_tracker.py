@@ -763,3 +763,34 @@ def test_get_result_data_is_idempotent_until_job_eviction() -> None:
     first_read[0]["metadata"]["tags"].append("reader-mutation")
 
     assert tracker.get_result_data("d") == expected
+
+
+def test_job_snapshots_copy_containers_but_not_manifest_entries() -> None:
+    """A snapshot is taken per uploaded and per finished document; deep-copying the manifest there is O(N²)."""
+    tracker = JobTracker()
+    observed: list[Any] = []
+    tracker.add_terminal_observer(lambda _doc, job: observed.append(job))
+    manifest = [{"manifest_entry_id": f"e{i}"} for i in range(3)]
+    tracker.register_job("j", expected_documents=3, document_manifest=manifest, metadata={"tags": ["a"]})
+    tracker.register_document("d1", job_id="j")
+    tracker.register_document("d2", job_id="j")
+    read = tracker.get_job("j")
+    tracker.mark_completed("d1")
+    tracker.register_document("d3", job_id="j")
+    tracker.mark_completed("d2")
+
+    first, second = observed
+    live = tracker._jobs["j"]
+    for snapshot in (read, first, second):
+        assert snapshot.document_manifest[0] is live.document_manifest[0]
+        # Every container is the snapshot's own, including ones added to the model later.
+        for name in type(live).model_fields:
+            value = getattr(live, name)
+            if isinstance(value, (list, dict, set)):
+                assert getattr(snapshot, name) is not value, name
+    assert read.metadata["tags"] is not live.metadata["tags"]
+    assert read.counts["completed"] == 0
+    assert first.document_ids == ["d1", "d2"]
+    assert second.document_ids == ["d1", "d2", "d3"]
+    assert first.counts["completed"] == 1
+    assert second.counts["completed"] == 2
