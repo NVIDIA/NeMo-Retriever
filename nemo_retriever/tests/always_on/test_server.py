@@ -21,7 +21,7 @@ import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-from nemo_retriever.always_on.server import create_app, upload
+from nemo_retriever.always_on.server import Access, create_app, upload
 
 DIM = 64
 A, B = {"authorization": "Bearer tokA"}, {"authorization": "Bearer tokB"}
@@ -68,7 +68,7 @@ def serve(tmp_path: Path):
     running = []
 
     def start(graph=None, **limits):
-        app = create_app(graph or FakeGraph(), tmp_path, {"tokA": "alice", "tokB": "bob"}, **limits)
+        app = create_app(graph or FakeGraph(), tmp_path, Access(tokens={"tokA": "alice", "tokB": "bob"}, **limits))
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -157,9 +157,9 @@ def test_body_limits_apply_after_auth_and_before_reading(serve):
     assert client.post("/v1/stores/s1/items", headers=headers, content=iter([body[:10]])).status_code == 411
     with pytest.raises(ValueError, match="max_request_bytes must not"):
         serve(max_request_bytes=8192, max_inflight_bytes=4096)
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match="greater than 0"):
         serve(max_requests=0)
-    with pytest.raises(ValueError, match="Owner names"):
+    with pytest.raises(ValueError, match="should match pattern"):
         serve(open_owner="../escape")
 
 

@@ -34,7 +34,7 @@ from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.http import StreamableHTTPASGIApp
 from lancedb.db import LanceDBConnection
-from pydantic import BaseModel, Field, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, ValidationError, model_validator
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
@@ -51,6 +51,24 @@ Row = tuple[str, str, np.ndarray]
 M = TypeVar("M", bound=BaseModel)
 PDFIUM = threading.Lock()  # PDFium is not thread-safe, even across documents
 COMPACT_EVERY = 100  # each write adds a fragment, and search slows with every fragment until compaction
+
+
+class Access(BaseModel):
+    """Who may call the server, and how much work it admits at once."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    tokens: dict[str, Name] = Field(description="Bearer token to owner. An owner's stores live under root/owner.")
+    open_owner: Name | None = Field(None, description="Owner for requests with no Authorization header.")
+    max_requests: PositiveInt = Field(256, description="Requests in flight before new ones get 503.")
+    max_request_bytes: PositiveInt = Field(256 << 20, description="Largest body: a 190 MB PDF after base64.")
+    max_inflight_bytes: PositiveInt = Field(4 << 30, description="Body bytes held at once before new ones get 503.")
+
+    @model_validator(mode="after")
+    def _fits(self) -> Self:
+        if self.max_request_bytes > self.max_inflight_bytes:
+            msg = "max_request_bytes must not exceed max_inflight_bytes, or every large request would get 503."
+            raise ValueError(msg)
+        return self
 
 
 class Text(BaseModel):
@@ -235,29 +253,11 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
     return mcp
 
 
-def create_app(
-    graph: Live,
-    root: Path,
-    tokens: dict[str, str],  # bearer token -> owner
-    max_request_bytes: int = 256 << 20,  # a 190 MB PDF after base64
-    max_inflight_bytes: int = 4 << 30,
-    max_requests: int = 256,
-    open_owner: str | None = None,  # requests without an Authorization header act as this owner
-) -> FastAPI:
+def create_app(graph: Live, root: Path, access: Access) -> FastAPI:
     """The REST and MCP app over ``graph``, with each owner's stores under ``root / owner``.
 
-    Raises ValueError for a limit that is not positive, ``max_request_bytes`` over ``max_inflight_bytes``, an owner
-    name that is not a valid store name, or a ``root`` whose vectors came from another embedding model.
+    Raises ValueError for a ``root`` whose vectors came from another embedding model.
     """
-    if min(max_request_bytes, max_inflight_bytes, max_requests) < 1:
-        msg = "max_request_bytes, max_inflight_bytes and max_requests must be positive."
-        raise ValueError(msg)
-    if max_request_bytes > max_inflight_bytes:
-        msg = "max_request_bytes must not exceed max_inflight_bytes, or every large request would get 503."
-        raise ValueError(msg)
-    if bad := [name for name in [*tokens.values(), open_owner or "ok"] if not re.fullmatch(NAME, name)]:
-        msg = f"Owner names become directories, so they must match {NAME}: {bad!r}."
-        raise ValueError(msg)
     _check_model(root, graph.model)
     stores = Stores(root, graph.dim)
     mcp = _mcp(graph, stores).http_app(path="/mcp", stateless_http=True, json_response=True)
@@ -272,7 +272,7 @@ def create_app(
                 for route in mcp.routes
                 if isinstance(route, Route) and isinstance(route.endpoint, StreamableHTTPASGIApp)
             ]
-            endpoint.session_manager.asgi_app.max_body_size = max_request_bytes
+            endpoint.session_manager.asgi_app.max_body_size = access.max_request_bytes
             yield
 
     app = FastAPI(title="NeMo Retriever, always-on (experimental)", lifespan=lifespan)
@@ -280,10 +280,10 @@ def create_app(
 
     def owner(request: Request) -> str:
         header = request.headers.get("authorization")
-        if header is None and open_owner:
-            return open_owner
+        if header is None and access.open_owner:
+            return access.open_owner
         scheme, _, token = (header or "").partition(" ")
-        owners = [name for known, name in tokens.items() if hmac.compare_digest(token, known)]
+        owners = [name for known, name in access.tokens.items() if hmac.compare_digest(token, known)]
         if scheme.lower() != "bearer" or not owners:
             raise HTTPException(401, "Missing or unknown bearer token.")
         return owners[0]
@@ -292,15 +292,15 @@ def create_app(
         size = int(request.headers.get("content-length", -1))  # the HTTP parser rejects a malformed one
         if size < 0:
             raise HTTPException(411, "Send a Content-Length header.")
-        if size > max_request_bytes:
-            raise HTTPException(413, f"Request body is over {max_request_bytes} bytes.")
+        if size > access.max_request_bytes:
+            raise HTTPException(413, f"Request body is over {access.max_request_bytes} bytes.")
         return size
 
     @asynccontextmanager
     async def admitted(size: int) -> AsyncIterator[None]:
         """Admit a request only if it fits; it and its body count against the budget until the reply."""
         nonlocal held, active
-        if held + size > max_inflight_bytes or active >= max_requests:
+        if held + size > access.max_inflight_bytes or active >= access.max_requests:
             raise HTTPException(503, "Server is at capacity; retry later.", {"Retry-After": "1"})
         held, active = held + size, active + 1
         try:
@@ -377,10 +377,16 @@ def main(
     Authorization header act as that owner: only for a server that just one private network can reach.
     """
     ensure_local_ray_runtime()
-    owners = json.loads(tokens.read_text())
+    access = Access(
+        tokens=json.loads(tokens.read_text()),
+        open_owner=open_owner,
+        max_requests=max_requests,
+        max_request_bytes=max_request_bytes,
+        max_inflight_bytes=max_inflight_bytes,
+    )
     graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model)))
     try:
-        app = create_app(graph, root, owners, max_request_bytes, max_inflight_bytes, max_requests, open_owner)
+        app = create_app(graph, root, access)
         # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
         uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
     finally:
