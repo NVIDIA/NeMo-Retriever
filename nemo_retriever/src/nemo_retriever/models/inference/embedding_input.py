@@ -45,7 +45,13 @@ from nemo_retriever.models.inference.retrieval_template import load_retrieval_te
 
 _NEMOTRON_35_NIM_MAX_INPUT_BYTES = 65536
 _NEMOTRON_35_EMBED_MODELS = frozenset(
-    {NEMOTRON_35_EMBED_MODEL, NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL}
+    {
+        NEMOTRON_35_EMBED_MODEL,
+        NEMOTRON_35_EMBED_BF16_MODEL,
+        NEMOTRON_35_EMBED_NVFP4_MODEL,
+        "nvidia/Nemotron-3.5-Embed-8B-BF16",
+        "nvidia/Nemotron-3.5-Embed-8B-NVFP4",
+    }
 )
 
 

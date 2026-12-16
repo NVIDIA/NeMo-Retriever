@@ -146,6 +146,8 @@ def test_input_byte_limit_must_be_positive(tokenizer, limit):
         NEMOTRON_35_EMBED_MODEL,
         NEMOTRON_35_EMBED_BF16_MODEL,
         NEMOTRON_35_EMBED_NVFP4_MODEL,
+        "nvidia/Nemotron-3.5-Embed-8B-BF16",
+        "nvidia/Nemotron-3.5-Embed-8B-NVFP4",
         "custom/model",
     ],
 )
@@ -228,3 +230,94 @@ def test_byte_split_reaches_http_losslessly_without_failing_neighbor_rows(tokeni
     assert all(row["source_id"] == "two" and row["page_number"] == 7 for row in result.metadata.tolist()[1:-1])
     assert frame.iloc[1].metadata == original_metadata
     assert [row["source_id"] for row in (result.iloc[0].metadata, result.iloc[-1].metadata)] == ["one", "three"]
+
+
+@pytest.mark.parametrize("model", ["nvidia/Nemotron-3.5-Embed-8B-BF16", "nvidia/Nemotron-3.5-Embed-8B-NVFP4"])
+@pytest.mark.parametrize("input_type", ["passage", "query"])
+@pytest.mark.parametrize(
+    "text", ["a" * 73514, "aaaaaaaaé" * 6600, "passage: " + "a" * 65521], ids=["ascii", "utf8", "literal-prefix"]
+)
+def test_remote_8b_byte_admission_reaches_http_losslessly(tokenizer, monkeypatch, model, input_type, text):
+    checkpoint = SimpleNamespace(
+        model_id="test/tokenizer",
+        revision="pinned",
+        max_input_tokens=32768,
+        model_type="mistral3",
+        document_prefix="passage: ",
+        document_prefix_declared=True,
+        query_prefix="query: ",
+        query_prefix_declared=True,
+    )
+    monkeypatch.setattr(embedding_input, "load_chunk_tokenizer", lambda *args, **kwargs: tokenizer)
+    monkeypatch.setattr(embedding_input, "load_retrieval_template", lambda *args, **kwargs: TEMPLATE)
+    endpoint = "http://embedding.test/v1/embeddings"
+    policy = embedding_input.configure_embedding_input_policy(
+        {
+            "embed_model_name": model,
+            "embedding_endpoint": endpoint,
+            "input_type": input_type,
+            "max_length": 32768,
+            "query_max_length": 32768,
+            "_embedding_checkpoint": checkpoint,
+        }
+    )
+    assert policy._formatted_token_count(text) < policy.max_tokens
+    requests = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        prefix = "query: " if payload["input_type"] == "query" else "passage: "
+        if any(len((prefix + prompt.replace("[", "[\u200c")).encode("utf-8")) > 65536 for prompt in payload["input"]):
+            return httpx.Response(400, json={"message": "formatted input exceeds 65536 UTF-8 bytes"})
+        return httpx.Response(
+            200, json={"data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(payload["input"]))]}
+        )
+
+    frame = pd.DataFrame({"text": ["before", text, "after"]})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(main_text_embed, "_get_embed_http_client", lambda: client)
+        result = runtime.embed_text_main_text_embed(
+            frame,
+            model_name=model,
+            embedding_endpoint=endpoint,
+            embedding_input_policy=policy,
+            input_type=input_type,
+        )
+    assert result.embedding_error.isna().all()
+    assert result.embedding.notna().all()
+    sent = [prompt for payload in requests for prompt in payload["input"]]
+    assert sent[0] == "before" and sent[-1] == "after"
+    assert "".join(sent[1:-1]) == text
+    assert len(sent) > len(frame)
+    assert all(payload["truncate"] == "NONE" and payload["model"] == model for payload in requests)
+    assert all(len(policy._format(prompt).encode("utf-8")) <= 65536 for prompt in sent)
+    assert all(policy._formatted_token_count(prompt) <= policy.max_tokens for prompt in sent)
+
+
+@pytest.mark.parametrize("model", ["nvidia/Nemotron-3.5-Embed-8B-BF16", "nvidia/Nemotron-3.5-Embed-8B-NVFP4"])
+@pytest.mark.parametrize("max_tokens", [32, 32768])
+def test_local_8b_admission_uses_tokens_without_remote_byte_cap(tokenizer, monkeypatch, model, max_tokens):
+    checkpoint = SimpleNamespace(
+        model_id="test/tokenizer",
+        revision="pinned",
+        max_input_tokens=32768,
+        model_type="bert",
+        document_prefix="passage: ",
+        document_prefix_declared=True,
+    )
+    monkeypatch.setattr(embedding_input, "load_chunk_tokenizer", lambda *args, **kwargs: tokenizer)
+    policy = embedding_input.configure_embedding_input_policy(
+        {
+            "embed_model_name": model,
+            "max_length": max_tokens,
+            "_embedding_checkpoint": checkpoint,
+        }
+    )
+    text = "a" * 73514
+    plan = policy.plan([text])[0]
+    assert policy.max_input_bytes is None
+    assert plan.requires_split is (max_tokens == 32)
+    if plan.requires_split:
+        assert "".join(child.content for child in plan.children) == text
+        assert all(policy._formatted_token_count(child.content) <= max_tokens for child in plan.children)

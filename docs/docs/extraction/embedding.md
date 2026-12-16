@@ -120,15 +120,23 @@ losslessly, not truncated.
 formatted embedding-input limit. `EmbedParams.query_max_length` controls the
 separate query limit.
 
-For remote requests using the model name `nvidia/nemotron-3.5-embed-1b`,
-`nvidia/Nemotron-3.5-Embed-1B-BF16`, or `nvidia/Nemotron-3.5-Embed-1B-NVFP4`, text
-admission also enforces a safety limit of 65,536 UTF-8 bytes per formatted input.
+For remote requests using any of the following model names, text admission also
+enforces a safety limit of 65,536 UTF-8 bytes per formatted input:
+
+- `nvidia/nemotron-3.5-embed-1b`.
+- `nvidia/Nemotron-3.5-Embed-1B-BF16`.
+- `nvidia/Nemotron-3.5-Embed-1B-NVFP4`.
+- `nvidia/Nemotron-3.5-Embed-8B-BF16`.
+- `nvidia/Nemotron-3.5-Embed-8B-NVFP4`.
+
 The budget includes template escaping and the server-added prefix, even when
 your content already starts with that prefix.
 Token and byte limits are independent: text can fit the token budget and
 still require splitting. Unicode characters can occupy multiple UTF-8 bytes.
 Each split child fits both limits and preserves its exact source text.
-Increasing `max_length` does not raise this byte limit.
+Increasing `max_length` does not raise this byte limit. This automatic byte cap
+applies only to remote requests; local `hf` and `vllm` inference use the token
+admission policy without the remote byte cap.
 
 With its default query graph, `Retriever` searches every split query chunk
 using the chunk's embedding and matching text for hybrid retrieval. It combines
