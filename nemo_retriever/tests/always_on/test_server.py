@@ -110,17 +110,20 @@ def test_save_search_upsert_isolation_and_delete(serve):
 def test_a_pdf_upload_replaces_every_page_of_that_filename(serve):
     client = serve()
 
-    def pdf(pages):
-        return {"type": "pdf", "filename": "a.pdf", "data_b64": _pdf(pages)}
+    def pdf(pages, name="a.pdf"):
+        return {"type": "pdf", "filename": name, "data_b64": _pdf(pages)}
 
     def keys():
         hits = client.post("/v1/stores/s1/search", headers=A, json={"query": "page", "top_k": 50}).json()
         return sorted(h["key"] for h in hits)
 
+    client.post(
+        "/v1/stores/s1/items", headers=A, json={"items": [text("a.pdf#notes", "page notes"), pdf(2, "it's.pdf")]}
+    )
     first = client.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(3), text("a.pdf", "page notes")]})
     assert first.json() == ["a.pdf", "a.pdf#0", "a.pdf#1", "a.pdf#2"]
-    client.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(1)]})
-    assert keys() == ["a.pdf", "a.pdf#0"]
+    client.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(1), pdf(1, "it's.pdf")]})
+    assert keys() == ["a.pdf", "a.pdf#0", "a.pdf#notes", "it's.pdf#0"]
     clash = client.post("/v1/stores/s1/items", headers=A, json={"items": [pdf(1), text("a.pdf#0", "clash")]})
     assert clash.status_code == 422
 
@@ -267,3 +270,5 @@ def test_upload_sends_each_pdf_as_its_own_request(serve, tmp_path):
     assert keys == ["one.pdf#0", "two.pdf#0", "two.pdf#1"]
     with pytest.raises(RuntimeError, match="401"):
         asyncio.run(upload(str(client.base_url), "docs", files, {}, concurrency=2))
+    with pytest.raises(ValueError, match="positive"):
+        asyncio.run(upload(str(client.base_url), "docs", files, A, concurrency=0))

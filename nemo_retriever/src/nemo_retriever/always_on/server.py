@@ -132,7 +132,9 @@ class Stores:
 
     def _add(self, owner: str, store: str, rows: list[Row], documents: list[str]) -> None:
         table = self._table(owner, store)
-        stale = " OR ".join(f"starts_with(key, '{name.replace("'", "''")}#')" for name in documents)
+        # LanceDB filters are SQL text with no bound parameters, so the regex literal is quoted SQL-style.
+        pages = [f"^{re.escape(name)}#[0-9]+$".replace("'", "''") for name in documents]
+        stale = " OR ".join(f"regexp_like(key, '{pattern}')" for pattern in pages)
         if not rows:
             table.delete(stale)
             return
@@ -395,11 +397,14 @@ def main(
 
 async def upload(url: str, store: str, files: list[Path], headers: dict[str, str], concurrency: int) -> list[str]:
     """POST each PDF as its own request, ``concurrency`` at a time, so each is searchable as soon as it finishes."""
+    if concurrency < 1:
+        msg = "concurrency must be positive."
+        raise ValueError(msg)
     limit = asyncio.Semaphore(concurrency)
 
     async def one(client: httpx.AsyncClient, path: Path) -> list[str]:
-        pdf = {"type": "pdf", "filename": path.name, "data_b64": base64.b64encode(path.read_bytes()).decode()}
-        async with limit:
+        async with limit:  # read each file only when it can be sent, so a large folder is never all in memory
+            pdf = {"type": "pdf", "filename": path.name, "data_b64": base64.b64encode(path.read_bytes()).decode()}
             reply = await client.post(f"/v1/stores/{store}/items", json={"items": [pdf]})
         if reply.is_error:
             msg = f"{path}: HTTP {reply.status_code}: {reply.text}"
@@ -423,7 +428,11 @@ app.command("serve")(main)
 
 @app.command("add")
 def add_cli(
-    store: str, files: list[Path], url: Url = "http://127.0.0.1:8080", token: Token = None, concurrency: int = 8
+    store: str,
+    files: list[Path],
+    url: Url = "http://127.0.0.1:8080",
+    token: Token = None,
+    concurrency: Annotated[int, typer.Option(min=1, help="PDFs in flight at once.")] = 8,
 ) -> None:
     """Extract and save PDFs into STORE on a running server; prints the saved page keys."""
     for key in asyncio.run(upload(url, store, files, _headers(token), concurrency)):
