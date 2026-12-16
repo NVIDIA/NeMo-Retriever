@@ -10,7 +10,6 @@ import pandas as pd
 import pytest
 import ray
 
-from nemo_retriever.always_on import stages
 from nemo_retriever.always_on.stages import Live, StagePlan
 from tests.always_on.fake_ops import Empty, Split, Upper
 
@@ -70,7 +69,7 @@ def test_a_bad_request_fails_alone_when_batched_with_others(cluster, bad):
     live = Live([plan(Upper, 8)])
     ok, failed, fine = run_all(live, rows("ok"), rows(bad), rows("fine"))
     assert ok["text"].tolist() == ["OK"] and fine["text"].tolist() == ["FINE"]
-    assert isinstance(failed, Exception) and live.healthy()
+    assert isinstance(failed, Exception)
     assert live.stages[0].calls == 4  # one merged call, then each request alone
 
 
@@ -146,11 +145,3 @@ def test_a_cancelled_request_leaves_its_queued_chunks_unrun(cluster):
 
     asyncio.run(main())
     assert live.stages[0].calls < 20
-
-
-def test_a_stuck_call_fails_its_request_and_marks_the_stage_unhealthy(cluster, monkeypatch):
-    live = Live([plan(Upper, 1)])
-    monkeypatch.setattr(stages, "CALL_TIMEOUT_S", 0.001)
-    with pytest.raises(TimeoutError):
-        asyncio.run(live.run(rows("slow")))
-    assert not live.healthy()

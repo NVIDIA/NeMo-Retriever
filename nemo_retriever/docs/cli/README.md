@@ -15,7 +15,7 @@ for PDF, HTML, TXT, image, Office, audio, and video inputs; it owns extraction,
 embedding, and index creation as one workflow.
 
 `retriever always-on` is an experimental server that keeps the extraction and
-embedding models loaded on one GPU and serves many sessions through REST and MCP.
+embedding models loaded on one GPU and serves many sessions over MCP.
 For usage, refer to the [always-on server README](../../src/nemo_retriever/always_on/README.md).
 
 ## Public ingest shape
