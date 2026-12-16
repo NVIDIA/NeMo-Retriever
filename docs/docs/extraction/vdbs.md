@@ -184,6 +184,20 @@ raises an error. With explicit `return_results=False`, missing streaming
 support or a stage after VDB upload also raises an error.
 Valid blank input does not start Ray or write to the VDB.
 
+### Per-request service destinations
+
+For a per-request `.vdb_upload()` sink in service mode, set `vdb_kwargs.uri` to an explicit destination, such as `s3://corpus/lancedb`.
+The service validates its scheme against `pipeline_overrides.sinks.vdb_uri_schemes` in `retriever-service.yaml` before forwarding that destination to LanceDB.
+Per-request vector database overrides are disabled when this allowlist is empty.
+
+The service accepts `vdb_kwargs.lancedb_uri` as a compatibility alias and normalizes it to `uri`.
+If you supply both fields, their values must match.
+Conflicting values, missing destinations, empty destinations, and non-string destinations return HTTP `400`, including when the allowlist contains `"*"`.
+A destination with a disallowed scheme returns HTTP `403`.
+
+Service requests require an explicit destination and do not fall back to the local `lancedb` directory.
+The local Python and CLI defaults described above still apply outside service mode.
+
 ### Direct LanceDB ingest and retrieval { #direct-lancedb-ingest-and-retrieval }
 
 You can also construct a `LanceDB` instance and call `run` and `retrieval` directly. This is the optional low-level path. Prefer `.vdb_upload()` for typical ingest.

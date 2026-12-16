@@ -88,6 +88,7 @@ from nemo_retriever.ingestor.results import ResultSchema, concat_ingest_results
 from nemo_retriever.ingestor import _merge_params, ingestor
 from nemo_retriever.common.inline_text import inline_text_source_id, is_blank_inline_corpus, normalize_inline_texts
 from nemo_retriever.ingestor.execute_flags import resolve_return_results_option
+from nemo_retriever.common.vdb.uri import normalize_vdb_upload_kwargs
 from nemo_retriever.common.params import (
     CaptionParams,
     IngestExecuteParams,
@@ -929,8 +930,9 @@ class ServiceIngestor(ingestor):
     def vdb_upload(self, params: Any = None, **kwargs: Any) -> "ServiceIngestor":
         """Record a vector-DB upload sink targeting a remote LanceDB URI.
 
-        ``vdb_kwargs.lancedb_uri`` must be a non-local URI matching the
-        server's ``sinks.vdb_uri_schemes`` allowlist.
+        ``vdb_kwargs.uri`` must be a non-local URI matching the server's
+        ``sinks.vdb_uri_schemes`` allowlist. ``lancedb_uri`` is accepted as
+        an alias; if both are supplied, their values must match.
 
         Sidecar metadata (``meta_dataframe`` + ``meta_source_field`` +
         ``meta_fields``) is uploaded eagerly via ``POST /v1/ingest/sidecar``
@@ -940,6 +942,9 @@ class ServiceIngestor(ingestor):
         """
         merged = _merge_params(params, kwargs) if (params or kwargs) else VdbUploadParams()
         params_dict = _params_to_dict(merged)
+        vdb_kwargs = normalize_vdb_upload_kwargs(params_dict.get("vdb_kwargs"))
+        _require_remote_uri(vdb_kwargs["uri"], "vdb_upload", "vdb_kwargs.uri")
+        params_dict["vdb_kwargs"] = vdb_kwargs
 
         # Resolve sidecar metadata: if the caller supplied a path or an
         # in-memory DataFrame, upload it now and substitute the returned id.
@@ -959,11 +964,6 @@ class ServiceIngestor(ingestor):
             params_dict["meta_fields"] = [str(x) for x in meta_fields]
             params_dict["meta_join_key"] = meta_join
 
-        vdb_kwargs = params_dict.get("vdb_kwargs") or {}
-        if vdb_kwargs:
-            uri = vdb_kwargs.get("lancedb_uri") or vdb_kwargs.get("uri")
-            if uri is not None:
-                _require_remote_uri(uri, "vdb_upload", "vdb_kwargs.lancedb_uri")
         self._pipeline_spec["vdb_upload_params"] = params_dict
         return self
 

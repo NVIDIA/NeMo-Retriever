@@ -15,6 +15,22 @@ Use the sections below to pick documentation and deployment options that match y
 
 Build and run the NeMo Retriever service image with the [Docker service image guide](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/docker.md). Use this for local service-container validation; use Helm for multi-service Kubernetes deployments.
 
+Internal service routes under `/v1/internal/` require the dedicated
+`vectordb.internal_api_token`, sent in `X-NRL-Internal-Token`.
+Public bearer tokens do not authorize these routes, and requests are rejected
+with HTTP `401` when no internal token is configured, even if public
+authentication is disabled.
+Standalone workers update job state directly and do not need an HTTP callback.
+
+With public authentication enabled, ingest metrics snapshots and individual
+job, document, and page lookups are restricted to your authorized scope.
+Snapshots include only retained records associated with jobs still tracked in
+that scope; their counts summarize those visible records.
+Service-wide request counts, error counts, and throughput are omitted.
+Individual lookups outside your scope, or without a tracked scope owner, return
+HTTP `404`.
+With public authentication disabled, metrics snapshots retain their global view.
+
 ### I want a Kubernetes / Helm deployment
 
 1. [Pre-Requisites & Support Matrix](prerequisites-support-matrix.md)
@@ -30,16 +46,24 @@ In split topology, the realtime and batch init containers reach `/v1/live`
 through the chart's internal gateway startup Service
 (`<release>-nemo-retriever-gateway-startup`) so a clean install is not blocked
 by that readiness gate. Refer to the Helm chart [health probe guidance](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#health-probes).
-In split topology, the gateway authenticates public requests. When internal
-service authentication is configured, the gateway uses it for restricted worker
-handoffs instead of forwarding public credentials. Without internal service
-authentication, the gateway forwards the configured public authentication header
-to workers, which must share the same public-authentication configuration.
+In split topology, the gateway authenticates public requests.
+Configure the same dedicated `vectordb.internal_api_token` on the gateway and workers
+for internal work claims, result retrieval, and completion callbacks.
+Public bearer authentication remains independent of that internal credential.
 
 If you use `ServiceIngestor.vdb_upload()` sidecar metadata in split topology,
 upload and reference the metadata while the singleton gateway remains running.
 At ingest admission, the gateway binds the metadata to the work item. Workers
 receive the bound attachment and do not resolve sidecar IDs.
+Sidecar uploads accept a finite `ttl_s` greater than zero and at most
+`3600` seconds; the default is `3600` seconds.
+Invalid lifetimes return HTTP `422` before the payload enters the store.
+Admission reserves capacity until work is accepted or rolled back, so a failed
+submission can restore an unexpired sidecar without exceeding the store's entry
+limit.
+A request to `/v1/ingest/job/{job_id}/whole` with `X-Nemo-Dry-Run: true` does
+not consume or reserve its sidecar.
+You can reuse an unexpired sidecar in a later real submission.
 Refer to [Sidecar metadata in split topology](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#sidecar-metadata-in-split-topology).
 **Core NIMs for the default extraction pipeline:** `page_elements`, `table_structure`, `ocr`, and `vlm_embed`. These four are enabled and auto-wired into the retriever service by default. The current development chart uses native `nemotron-embed:latest` with served alias `nvidia/nemotron-3.5-embed-1b`; this Helm change is unreleased. The default embedding modality remains text. Refer to [Self-hosted embedding defaults](embedding.md#self-hosted-helm-and-development-compose-defaults) for the operator prerequisite and model/index migration. **Nemotron Parse**, **Nemotron 3 Nano Omni**, the **VL reranker**, **Parakeet ASR**, and the **answer-generation LLM** (`answer_llm`, Nemotron 3.5 Lightning defaults) are optional and disabled by default. When you opt in, Omni captioning and VL reranking auto-wire into `nim_endpoints`; Parakeet ASR still needs an explicit `audioGrpcEndpoint`. Enabling Nemotron Parse in Helm also sets the default PDF extract method to `nemotron_parse`. Enabling the Omni caption key does not enable `POST /v1/answer`. For `/v1/answer`, enable `nimOperator.answer_llm` or point `serviceConfig.llm` at a supported OpenAI-compatible LLM or vision-language model (VLM), including Omni. For a minimal GPU footprint, leave optional keys disabled (refer to [Recommended minimal install](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.2/nemo_retriever/helm/README.md#recommended-minimal-install-26082)). Refer to [Pre-Requisites & Support Matrix — Default NIMs](prerequisites-support-matrix.md#default-helm-nims), [Answer generation](prerequisites-support-matrix.md#answer-generation), and [Default NVCF endpoints](prerequisites-support-matrix.md#default-nvcf-endpoints).
 
@@ -53,6 +77,26 @@ For audio and video extraction in Kubernetes, refer to [Audio and video](audio-v
 
 1. [Get your API key](api-keys.md)
 2. [API reference — PDF pre-splitting](nemo-retriever-api-reference.md#pdf-pre-splitting-for-parallel-ingest) if applicable
+
+### I need service webhook notifications
+
+In service mode, `.webhook()` can POST processed rows to destinations allowed by
+`pipeline_overrides.sinks.webhook_url_prefixes` in `retriever-service.yaml`.
+The allowlist checks the URL scheme, host, effective port, and path boundary.
+For example, `/hooks` permits `/hooks` and `/hooks/results`, but not `/hooks-other`.
+URLs cannot contain user information, path traversal, or encoded path separators.
+URLs are limited to 8,192 characters.
+Path segments requiring more than three percent-decoding passes are rejected.
+Custom headers cannot override `Host` or `:authority`.
+
+For per-request webhook settings, `timeout_s` must be finite, greater than zero,
+and at most `30` seconds.
+`max_retries` must be an integer from `0` through `3`.
+
+Webhook delivery does not follow redirects and ignores `Retry-After` headers.
+These transport rules also apply to local webhook stages.
+Configure the final destination URL directly; the receiver cannot extend retry
+delays through response headers.
 
 ### I am tuning performance or cost
 
