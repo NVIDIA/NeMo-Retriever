@@ -23,6 +23,7 @@ retriever benchmark audio-extract --help
 retriever benchmark page-elements --help
 retriever benchmark ocr --help
 retriever benchmark all --help
+retriever benchmark pdf-rasterization --help
 ```
 
 The following example extracts from a directory of PDF files that you supply.
@@ -36,3 +37,27 @@ retriever benchmark extract /path/to/your/pdfs \
 Stage commands report rows per second, or chunk rows per second for audio. They
 do not produce end-to-end benchmark results and should not be used as retrieval
 quality evidence.
+
+### Matched PDFium and CUDA rasterization
+
+For renderer development, `pdf-rasterization run` measures the NRL PDFium page
+conversion path and a CUDA PDF renderer library against the same in-memory PDF
+bytes. It reports file read and document open costs separately from per-page
+rasterization. The benchmark also checks page dimensions and RGB pixels, and
+records CUDA geometry-edge counts for offline routing analysis. It does not run
+model inference, encode JPEG or Base64, send HTTP requests, or index documents.
+
+```bash
+retriever benchmark pdf-rasterization run \
+  --dataset-dir /path/to/pdfs \
+  --renderer-library /path/to/libcuda_pdf_renderer.so \
+  --output-dir /path/to/results \
+  --dpi 200 \
+  --max-edge 1024
+```
+
+The PDF directory may contain `manifest.jsonl`, or the manifest may be in its
+parent directory. Results include `pages.csv`, `pdfs.csv`, `threshold-sweep.csv`,
+`metadata.json`, and `report.md`. The per-PDF threshold sweep is exploratory
+evidence for the measured corpus and should not by itself enable production
+renderer routing.
