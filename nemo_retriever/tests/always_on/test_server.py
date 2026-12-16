@@ -21,7 +21,7 @@ import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-from nemo_retriever.always_on.server import create_app
+from nemo_retriever.always_on.server import create_app, upload
 
 DIM = 64
 A, B = {"authorization": "Bearer tokA"}, {"authorization": "Bearer tokB"}
@@ -242,3 +242,14 @@ def test_mcp_pdf_respects_the_configured_body_limit(serve):
     assert mcp(client, "s", A, "add_pdf", filename="big.pdf", data_b64=payload)["result"] == ["big.pdf#0"]
     limited = serve(max_request_bytes=4 << 20)
     assert limited.post("/v1/stores/s/mcp", headers=A, content=payload).status_code == 413
+
+
+def test_upload_sends_each_pdf_as_its_own_request(serve, tmp_path):
+    c = serve()
+    files = [tmp_path / "one.pdf", tmp_path / "two.pdf"]
+    for path, pages in zip(files, (1, 2), strict=True):
+        path.write_bytes(base64.b64decode(_pdf(pages)))
+    keys = asyncio.run(upload(str(c.base_url), "docs", files, A, concurrency=2))
+    assert keys == ["one.pdf#0", "two.pdf#0", "two.pdf#1"]
+    with pytest.raises(RuntimeError, match="401"):
+        asyncio.run(upload(str(c.base_url), "docs", files, {}, concurrency=2))

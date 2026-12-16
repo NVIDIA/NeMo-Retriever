@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, Self, TypeVar
 
+import httpx
 import lancedb
 import numpy as np
 import pandas as pd
@@ -356,8 +357,55 @@ def main(
     uvicorn.run(app, host=host, port=port, timeout_keep_alive=75)
 
 
+async def upload(url: str, store: str, files: list[Path], headers: dict[str, str], concurrency: int) -> list[str]:
+    """POST each PDF as its own request, ``concurrency`` at a time, so each is searchable as soon as it finishes."""
+    limit = asyncio.Semaphore(concurrency)
+
+    async def one(client: httpx.AsyncClient, path: Path) -> list[str]:
+        pdf = {"type": "pdf", "filename": path.name, "data_b64": base64.b64encode(path.read_bytes()).decode()}
+        async with limit:
+            reply = await client.post(f"/v1/stores/{store}/items", json={"items": [pdf]})
+        if reply.is_error:
+            msg = f"{path}: HTTP {reply.status_code}: {reply.text}"
+            raise RuntimeError(msg)
+        return reply.json()
+
+    async with httpx.AsyncClient(base_url=url, headers=headers, timeout=None) as client:
+        keys = await asyncio.gather(*(one(client, path) for path in files))
+    return [key for one_file in keys for key in one_file]
+
+
+def _headers(token: str | None) -> dict[str, str]:
+    return {"authorization": f"Bearer {token}"} if token else {}
+
+
+Url = Annotated[str, typer.Option(help="Server address.")]
+Token = Annotated[str | None, typer.Option(envvar="NRL_ALWAYS_ON_TOKEN", help="Bearer token; none for --open-owner.")]
 app = typer.Typer(help="Always-on NeMo Retriever (experimental): resident models shared by every session.")
 app.command("serve")(main)
+
+
+@app.command("add")
+def add_cli(
+    store: str, files: list[Path], url: Url = "http://127.0.0.1:8080", token: Token = None, concurrency: int = 8
+) -> None:
+    """Extract and save PDFs into STORE on a running server; prints the saved page keys."""
+    for key in asyncio.run(upload(url, store, files, _headers(token), concurrency)):
+        typer.echo(key)
+
+
+@app.command("search")
+def search_cli(
+    store: str, query: str, url: Url = "http://127.0.0.1:8080", token: Token = None, top_k: int = 10
+) -> None:
+    """Search STORE on a running server; prints one JSON hit per line, nearest first."""
+    reply = httpx.post(
+        f"{url}/v1/stores/{store}/search", json={"query": query, "top_k": top_k}, headers=_headers(token)
+    )
+    reply.raise_for_status()
+    for hit in reply.json():
+        typer.echo(json.dumps(hit))
+
 
 if __name__ == "__main__":
     app()

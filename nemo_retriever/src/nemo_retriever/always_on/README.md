@@ -38,6 +38,14 @@ curl -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
   -d '{"query": "when is the invoice due"}' localhost:8080/v1/stores/chat1/search
 ```
 
+To extract a folder of PDFs into a store, one request per file, and search it from the command line:
+
+```bash
+export NRL_ALWAYS_ON_TOKEN=<token>
+retriever always-on add reports ./pdfs/*.pdf --concurrency 8
+retriever always-on search reports "fuel pump inspection interval"
+```
+
 The server binds `127.0.0.1` by default. Expose it through a TLS-terminating proxy, not directly.
 
 ## Routes
