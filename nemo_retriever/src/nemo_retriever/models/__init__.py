@@ -213,6 +213,10 @@ def _create_local_embedder_from_spec(
     effective_query_max_length = (
         min(int(query_max_length), spec.max_input_tokens) if spec.max_input_tokens else int(query_max_length)
     )
+    # Passing the checkpoint's native width is interpreted by vLLM as a
+    # Matryoshka override. Preserve the native projector output and only pass a
+    # dimension when the caller truly requests truncation.
+    effective_dimensions = None if dimensions == spec.output_dimension else dimensions
 
     if spec.model_type == "mistral3":
         from nemo_retriever.models.local.nemotron35_embedder import Nemotron35Embedder
@@ -293,12 +297,13 @@ def _create_local_embedder_from_spec(
         device=device,
         gpu_memory_utilization=gpu_memory_utilization,
         enforce_eager=enforce_eager,
-        dimensions=dimensions,
+        dimensions=effective_dimensions,
         normalize=normalize,
         max_length=effective_max_length,
         revision=spec.revision,
         query_prefix=spec.query_prefix,
         document_prefix=spec.document_prefix,
+        pooling_type=spec.pooling_type,
     )
 
 

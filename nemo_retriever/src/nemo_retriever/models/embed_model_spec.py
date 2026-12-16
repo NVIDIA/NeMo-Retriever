@@ -21,8 +21,9 @@ _MODEL_PROFILES: dict[str, tuple[EmbedModelFamily, str]] = {
     "gemma3_text": ("text", "Gemma3TextModel"),
     "llama_bidirec": ("text", "LlamaBidirectionalModel"),
     "llama_nemotron_vl": ("vl", "LlamaNemotronVLModel"),
+    "mistral3": ("text", "Mistral3Model"),
     "ministral3": ("text", "Ministral3Model"),
-    "mistral3": ("vl", "Mistral3Model"),
+    "qwen3": ("text", "Qwen3ForCausalLM"),
 }
 _DEFAULT_QUERY_PREFIX = "query: "
 _DEFAULT_DOCUMENT_PREFIX = "passage: "
@@ -42,6 +43,7 @@ class EmbedModelSpec:
     output_dimension: int
     query_prefix: str
     document_prefix: str
+    pooling_type: str = "MEAN"
     quantization: str | None = None
     requires_vllm: bool = False
     max_input_tokens: int | None = None
@@ -169,9 +171,14 @@ def _spec_from_config(
             f"expected [{expected_architecture!r}] for the {family} dense embedding profile."
         )
 
-    if model_type == "ministral3" and config.get("is_causal") is not False:
+    is_causal = config.get("is_causal")
+    if model_type == "mistral3" and is_causal is None:
+        text_config = config.get("text_config")
+        if isinstance(text_config, dict):
+            is_causal = text_config.get("is_causal")
+    if model_type in {"mistral3", "ministral3"} and is_causal is not False:
         raise ValueError(
-            f"Embedding model {model_id!r} uses unsupported is_causal={config.get('is_causal')!r}; "
+            f"Embedding model {model_id!r} uses unsupported is_causal={is_causal!r}; "
             "dense Ministral3 embedding profiles require is_causal=false."
         )
 
@@ -203,6 +210,8 @@ def _spec_from_config(
             )
         # Gemma embedders pool and project through Sentence Transformers modules, which only vLLM applies.
         requires_vllm = True
+    elif model_type == "qwen3":
+        requires_vllm = True
     else:
         pooling = str(config.get("pooling") or "").strip().lower()
         if pooling != "avg":
@@ -224,6 +233,8 @@ def _spec_from_config(
     max_input_tokens = sentence_config.get("max_seq_length") if isinstance(sentence_config, dict) else None
     if max_input_tokens is None and family == "vl":
         max_input_tokens = config.get("p_max_length")
+    if max_input_tokens is None and model_type == "qwen3":
+        max_input_tokens = config.get("max_position_embeddings")
     if max_input_tokens is not None:
         if isinstance(max_input_tokens, bool) or not isinstance(max_input_tokens, int) or max_input_tokens <= 0:
             raise ValueError(
@@ -238,6 +249,7 @@ def _spec_from_config(
         output_dimension=dimension,
         query_prefix=query_prefix,
         document_prefix=document_prefix,
+        pooling_type="LAST" if model_type == "qwen3" else "MEAN",
         max_input_tokens=max_input_tokens,
         query_prefix_declared=query_prefix_declared,
         document_prefix_declared=document_prefix_declared,
@@ -265,7 +277,7 @@ def resolve_embed_model_spec(
     """
     local_config = _local_config_path(model_id)
     if local_config is not None:
-        if revision is not None:
+        if revision:
             raise ValueError("A Hugging Face revision cannot be used with a local embedding model directory.")
         return _spec_from_config(
             model_id,
