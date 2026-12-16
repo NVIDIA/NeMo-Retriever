@@ -4,13 +4,10 @@
 
 from __future__ import annotations
 
-import base64
 import warnings
-from io import BytesIO
 from typing import Any, List, Optional
 
 import nvtx
-from PIL import Image
 
 from nemo_retriever.common.modality.caption.model_profiles import (
     CaptionTarget,
@@ -26,11 +23,6 @@ from nemo_retriever.models.hf_cache import configure_global_hf_cache_base
 from nemo_retriever.models.model import BaseModel, ModelRunMode
 
 _DEFAULT_MAX_NUM_SEQS = 256
-
-
-def _b64_to_pil(b64: str) -> Image.Image:
-    """Decode a base64-encoded image string to a PIL Image."""
-    return Image.open(BytesIO(base64.b64decode(b64))).convert("RGB")
 
 
 def resolve_caption_model_name(name: str, *, target: CaptionTarget | str = "local") -> str:
