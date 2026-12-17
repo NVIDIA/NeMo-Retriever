@@ -47,6 +47,7 @@ from nemo_retriever.common.params import RemoteRetryParams
 from nemo_retriever.common.params.utils import (
     NEMOTRON_PARSE35_MODEL,
     NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT,
+    NEMOTRON_PARSE35_PICTURE_TEXT_TASK_PROMPT,
     NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL,
     NEMOTRON_PARSE_LOCAL_MODELS,
     validate_nemotron_parse_endpoint_list,
@@ -72,7 +73,16 @@ except Exception:  # pragma: no cover
 
 NEMOTRON_PARSE_REMOTE_DEFAULT_MODEL = "nvidia/nemotron-parse-v1.2"
 NEMOTRON_PARSE_HOSTED_MODEL = "nvidia/nemotron-parse"
+# Keep remote and legacy prompts independent of the local full-page default.
 NEMOTRON_PARSE_DEFAULT_TASK_PROMPT = NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT
+NEMOTRON_PARSE_LOCAL_DEFAULT_TASK_PROMPT = NEMOTRON_PARSE35_PICTURE_TEXT_TASK_PROMPT
+
+
+def _local_page_prompt(extract_text: bool, extract_infographics: bool) -> str:
+    # Avoid spending output tokens on picture text that neither output retains.
+    if extract_text or extract_infographics:
+        return NEMOTRON_PARSE_LOCAL_DEFAULT_TASK_PROMPT
+    return NEMOTRON_PARSE_DEFAULT_TASK_PROMPT
 
 
 def _is_parse35_model(model_name: Optional[str]) -> bool:
@@ -473,8 +483,9 @@ def nemotron_parse_pages(
     Unset single-pass settings retain the selected backend's defaults.
     Unsupported models or endpoints raise ValueError before inference.
     With no format selection, legacy models retain Markdown tables.
-    ``task_prompt=None`` preserves the default prompt with picture text disabled.
-    An explicit prompt takes precedence.
+    Local single-pass Parse 3.5 reads picture text when extracting text or
+    infographics. A prompt supplied here overrides the adapter's configured
+    prompt, and both take precedence over the output-based default.
     An explicit format requires an identified Parse 3.5 model; invalid selections
     raise ``ValueError`` before inference.
 
@@ -525,6 +536,11 @@ def nemotron_parse_pages(
     )
     if task_prompt is None:
         task_prompt = NEMOTRON_PARSE_DEFAULT_TASK_PROMPT
+        if not use_remote and parse_mode == "single" and parse35:
+            configured = getattr(model, "task_prompt", None)
+            task_prompt = (
+                configured if isinstance(configured, str) else _local_page_prompt(extract_text, extract_infographics)
+            )
     if use_remote:
         validate_nemotron_parse_endpoint_list(invoke_url)
     if not use_remote and model is None:
@@ -881,6 +897,13 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
         self._parse_mode = parse_mode
         selected_model = nemotron_parse_model or (NEMOTRON_PARSE_LOCAL_DEFAULT_MODEL if not self._invoke_url else None)
         _validate_parse_mode(parse_mode, selected_model, self._invoke_url, task_prompt)
+        if (
+            task_prompt is None
+            and parse_mode == "single"
+            and not self._invoke_url
+            and selected_model == NEMOTRON_PARSE35_MODEL
+        ):
+            task_prompt = _local_page_prompt(extract_text, extract_infographics)
         self._task_prompt = task_prompt
         self._remote_retry = RemoteRetryParams(
             remote_max_pool_workers=int(remote_max_pool_workers),
