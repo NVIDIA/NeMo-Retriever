@@ -3,6 +3,7 @@
 
 from typing import Optional
 
+from ..usage_utils import bind_usage_agent
 from . import llm_handler
 
 _SYSTEM_PROMPT_WITH_QUERY = """You are the image understanding component of an agentic retrieval system.
@@ -30,7 +31,7 @@ Notes and best practices:
 
 <Formatting>
 You should generate only the target text without any additional announcements, prefixes, or suffixes. All your output for the image is directly given to the search agent.
-</Formatting>"""
+</Formatting>"""  # noqa: E501
 
 
 _SYSTEM_PROMPT_SIMPLE = """Your task is to convert an image to text.
@@ -39,7 +40,7 @@ I want to input the screenshot from some documents to a Large Language Model (LL
 For images that only contain text data, this is identical to OCR (optical character recognition).
 But, for documents that involve figures, charts, tables, etc., you should describe all the details in these documents such that reading the text provides similar information to seeing the original image.
 
-You should generate only the target text without any additional comments, explanations, etc. All your output is used as the text description for the image."""
+You should generate only the target text without any additional comments, explanations, etc. All your output is used as the text description for the image."""  # noqa: E501
 
 
 async def explain_image(
@@ -76,9 +77,10 @@ async def explain_image(
     else:
         raise ValueError(f"Unknown prompt_type: {prompt_type}")
 
-    response = await llm.acompletion(
-        messages=msg_list,
-        return_metadata=True,
-    )
+    with bind_usage_agent("image_explainer"):
+        response = await llm.acompletion(
+            messages=msg_list,
+            return_metadata=True,
+        )
     response = response["response"]
     return response.choices[0].message.content

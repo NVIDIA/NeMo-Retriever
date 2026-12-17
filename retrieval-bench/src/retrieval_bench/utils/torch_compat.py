@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from __future__ import annotations
-
 """
 Compatibility shims for mismatched torch/transformers versions.
 
@@ -10,6 +8,8 @@ We occasionally update `transformers` on systems where `torch` is older (or vice
 Some transformers versions call `torch.is_autocast_enabled(device_type)` while older
 torch versions only support `torch.is_autocast_enabled()` (no args).
 """
+
+from __future__ import annotations
 
 from typing import Any
 
