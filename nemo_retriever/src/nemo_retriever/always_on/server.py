@@ -114,10 +114,13 @@ class Stores:
             await asyncio.to_thread(self._write, owner, store, rows, document)
         return [key for key, _, _ in rows]
 
+    def _search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[dict[str, object]]:
+        query = self._table(owner, store).search(vector).select(["key", "text", "saved_at", "seq", "_distance"])
+        return query.limit(top_k).to_list()
+
     async def search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[Hit]:
         """The ``top_k`` rows nearest ``vector``, nearest first."""
-        query = self._table(owner, store).search(vector).select(["key", "text", "saved_at", "seq", "_distance"])
-        found = await asyncio.to_thread(query.limit(top_k).to_list)
+        found = await asyncio.to_thread(self._search, owner, store, vector, top_k)
         return [Hit.model_validate({**row, "distance": row["_distance"]}) for row in found]
 
 
@@ -131,6 +134,14 @@ def _decode(filename: str, data_b64: str) -> bytes:
         msg = f"{filename!r}: not a readable PDF ({error})."
         raise ValueError(msg) from None
     return data
+
+
+def _whole(vector: np.ndarray | None, what: str) -> np.ndarray:
+    """Reject rather than truncate, as ``retriever memory serve`` does, so no saved detail is unsearchable."""
+    if vector is None:
+        msg = f"The {what} is longer than the embedding model's input limit. Use a shorter {what}."
+        raise ValueError(msg)
+    return vector
 
 
 def _check_model(root: Path, model: str) -> None:
@@ -163,7 +174,7 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
         """
         key = key or hashlib.sha256(text.encode()).hexdigest()[:16]
         (vector,) = await graph.embed([text], "passages")
-        await stores.write(*where(), [(key, text, vector)])
+        await stores.write(*where(), [(key, text, _whole(vector, "text"))])
         return {"key": key}
 
     @mcp.tool
@@ -188,7 +199,7 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
         top_k is at most 20. When hits disagree, the one with the later saved_at, then the higher seq, is newer.
         """
         (vector,) = await graph.embed([query], "queries")
-        return await stores.search(*where(), vector, min(top_k, 20))
+        return await stores.search(*where(), _whole(vector, "query"), min(top_k, 20))
 
     return mcp
 

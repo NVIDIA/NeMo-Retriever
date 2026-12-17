@@ -88,9 +88,12 @@ def test_text_is_embedded_on_the_last_stage_as_float32(cluster):
             live.embed(["concurrent request"], "passages"),
             live.embed(["abcd"], "queries"),
             live.embed([], "queries"),
+            live.embed(["x" * 33, "fits", "y" * 9], "passages"),
+            live.embed(["x" * 9], "queries"),
         )
 
-    passages, (other,), (query,), none = asyncio.run(main())
+    passages, (other,), (query,), none, (long, fits, ok), (long_query,) = asyncio.run(main())
+    assert long is None and long_query is None and fits.tolist() == [4.0, 0.0] and ok.tolist() == [9.0, 0.0]
     assert all(v.dtype == np.float32 for v in passages)
     assert [v.tolist() for v in passages] == [[n, 0.0] for n in range(1, 13)]
     assert other.tolist() == [18.0, 0.0] and query.tolist() == [4.0, 1.0] and none == []

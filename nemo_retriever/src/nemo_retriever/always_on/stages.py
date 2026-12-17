@@ -37,6 +37,10 @@ from nemo_retriever.graph.ingestor_runtime import (
 )
 from nemo_retriever.graph.operator_resolution import resolve_graph
 from nemo_retriever.ingestor.plans import resolve_effective_extract_params
+from nemo_retriever.models.inference.embedding_input import (
+    EmbeddingInputPolicy,
+    configure_embedding_input_policy,
+)
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -65,6 +69,7 @@ class StagePlan:
 class _Actor:
     def __init__(self, cls: type, kwargs: dict[str, object]) -> None:
         self._operator = cls(**kwargs)
+        self._policies: dict[Embedding, EmbeddingInputPolicy] = {}
 
     def run(self, frames: list[pd.DataFrame]) -> list[pd.DataFrame]:
         frame = pd.concat([part.assign(**{REQ: i}) for i, part in enumerate(frames)], ignore_index=True)
@@ -77,13 +82,20 @@ class _Actor:
         parts = [cast("pd.DataFrame", out[tags == i]) for i in range(len(frames))]
         return [part.drop(columns=REQ, errors="ignore").reset_index(drop=True) for part in parts]
 
-    def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray]:
+    def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray | None]:
+        """One vector per text, or None for a text over the model's input limit, which the model would truncate."""
+        if kind not in self._policies:  # the embed operator's own input limits, per input type
+            kwargs = {**self._operator._kwargs, "input_type": "passage" if kind == "passages" else "query"}
+            self._policies[kind] = configure_embedding_input_policy(kwargs)
+        whole = [not plan.requires_split for plan in self._policies[kind].plan(texts)]
+        fits = [text for text, ok in zip(texts, whole, strict=True) if ok]
         model = self._operator._model  # NRL's embed operator has no public model
         vectors = model.embed if kind == "passages" else model.embed_queries
         # The operator's own lock, unless its model takes concurrent calls, as the operator's process() does.
         concurrent = getattr(model, "supports_concurrent_calls", False)
         with nullcontext() if concurrent else cast("AbstractContextManager[object]", self._operator._serial):
-            return list(torch.as_tensor(vectors(texts)).float().cpu().numpy())
+            out = iter(torch.as_tensor(vectors(fits)).float().cpu().numpy() if fits else [])
+        return [next(out) if ok else None for ok in whole]
 
     def identity(self) -> str:
         kwargs = self._operator._kwargs
@@ -193,10 +205,11 @@ class Live:
         ]
         embedders = slots(pools[-1], plans[-1].threads)
         self._embed = {
-            kind: Stage[str, np.ndarray](kind, [_bind(a, kind) for a in embedders], plans[-1].batch_rows)
+            kind: Stage[str, np.ndarray | None](kind, [_bind(a, kind) for a in embedders], plans[-1].batch_rows)
             for kind in get_args(Embedding)
         }
-        self.dim = len(ray.get(embedders[0].embed.remote(["warm up"], "passages"))[0])
+        (warm,) = ray.get(embedders[0].embed.remote(["warm up"], "passages"))
+        self.dim = len(cast("np.ndarray", warm))
         self.model = cast("str", ray.get(embedders[0].identity.remote()))  # name@revision; stores reject other models
 
     async def run(self, frame: pd.DataFrame, start: int = 0, request: object | None = None) -> pd.DataFrame:
@@ -210,8 +223,11 @@ class Live:
             frame = await self.stages[i](frame, request) if len(frame) else frame
         return frame
 
-    async def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray]:
-        """One float32 vector per text, in order; texts from other requests share its calls."""
+    async def embed(self, texts: list[str], kind: Embedding) -> list[np.ndarray | None]:
+        """One float32 vector per text, in order, or None for one over the model's input limit.
+
+        Texts from other requests share its calls.
+        """
         request = object()
         return await asyncio.gather(*(self._embed[kind](text, request) for text in texts))
 
@@ -221,7 +237,7 @@ class Live:
             ray.kill(actor, no_restart=True)
 
 
-def _bind(actor: ActorHandle[_Actor], kind: Embedding) -> Slot[str, np.ndarray]:
+def _bind(actor: ActorHandle[_Actor], kind: Embedding) -> Slot[str, np.ndarray | None]:
     return lambda texts: actor.embed.remote(texts, kind)
 
 

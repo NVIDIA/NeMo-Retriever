@@ -9,8 +9,29 @@ import time
 import pandas as pd
 import torch
 
+from nemo_retriever.always_on import stages
+from nemo_retriever.models.inference.embedding_input import EmbeddingInputPolicy
 from nemo_retriever.operators.abstract_operator import AbstractOperator
 from nemo_retriever.operators.gpu_operator import GPUOperator
+
+
+class _Chars:
+    """Tokenizer stand-in: one token per character."""
+
+    def encode(self, text, add_special_tokens=True):
+        return [ord(c) for c in text]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(map(chr, ids))
+
+
+def _policy(kwargs):
+    return EmbeddingInputPolicy(
+        tokenizer=_Chars(), max_tokens=32 if kwargs["input_type"] == "passage" else 8, prefix=""
+    )
+
+
+stages.configure_embedding_input_policy = _policy  # the fake model has no tokenizer to resolve; runs in each worker
 
 
 class Split(AbstractOperator):

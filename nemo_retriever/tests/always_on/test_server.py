@@ -46,7 +46,7 @@ class FakeGraph:
     model = "fake@0"
 
     async def embed(self, texts, kind):
-        return [_vec(t) for t in texts]
+        return [None if len(t) > 1000 else _vec(t) for t in texts]
 
     async def run(self, frame):
         texts = [f"page {i}" for i in range(len(pdfium.PdfDocument(frame["bytes"][0])))]
@@ -112,6 +112,8 @@ def test_save_and_search_keep_memory_serves_contract_per_owner_and_store(serve):
     assert [h["text"] for h in hits] == ["ticket owner is bob", "the cat sat on the mat"]
     assert {"key", "text", "saved_at", "seq", "distance"} <= hits[0].keys() and hits[0]["seq"] > hits[1]["seq"]
     assert keys(client, headers=B) == ["b"]
+    assert "input limit" in call(client, "s1", A, "save", text="x" * 1001)
+    assert "input limit" in call(client, "s1", A, "search", query="x" * 1001)
 
 
 def test_a_pdf_upload_replaces_every_page_of_that_filename(serve):
