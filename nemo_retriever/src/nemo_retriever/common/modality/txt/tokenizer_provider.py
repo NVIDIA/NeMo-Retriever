@@ -52,6 +52,17 @@ class _FastTokenizer:
             for encoding in self._tokenizer.encode_batch(texts, add_special_tokens=add_special_tokens)
         ]
 
+    def source_offsets(self, text: str) -> list[tuple[int, int]]:
+        """Return original character spans for tokens encoded without special tokens.
+
+        Args:
+            text: Original source, before the tokenizer's normalization.
+
+        Returns:
+            One half-open source character range per token, in token order.
+        """
+        return list(self._tokenizer.encode(text, add_special_tokens=False).offsets)
+
 
 @lru_cache(maxsize=16)
 def load_chunk_tokenizer(

@@ -129,6 +129,14 @@ enforces a safety limit of 65,536 UTF-8 bytes per formatted input:
 - `nvidia/Nemotron-3.5-Embed-8B-BF16`.
 - `nvidia/Nemotron-3.5-Embed-8B-NVFP4`.
 
+For either remote 8B model, set `EmbedParams.embed_model_revision` to the
+immutable 40-character Hugging Face commit SHA for the checkpoint served by
+your endpoint. Neither 8B ID has a built-in revision pin in
+`HF_MODEL_REVISIONS`. A model ID and endpoint alone fail text admission before
+an embedding request is sent. The client needs the pinned tokenizer, prompt
+configuration, and retrieval template even when inference runs remotely.
+Pass the same `embed_model_revision` in `Retriever`'s `embed_kwargs` for queries.
+
 The budget includes template escaping and the server-added prefix, even when
 your content already starts with that prefix.
 Token and byte limits are independent: text can fit the token budget and
@@ -162,7 +170,7 @@ If the image and template leave no text budget, planning raises an actionable er
 For a registered revision-pinned model, an explicitly revision-pinned model,
 or a local checkpoint, the library loads the tokenizer and prompt configuration
 for that exact model version. If the text does not fit, the library splits it
-into deterministic contiguous token ranges that fit. This split does not
+into deterministic contiguous text chunks that fit. This split does not
 truncate text and occurs before either local or remote embedding.
 The tokenizer used for text counting and splitting disables checkpoint-defined
 truncation and padding so it measures the complete input. This does not change
@@ -181,6 +189,14 @@ embedding-specific children:
 - `chunk_index` and `chunk_count` describe the child order.
 - `start_token` and `end_token` describe the source token range.
 - `content` preserves the child's exact text, including whitespace.
+
+If a fast tokenizer normalizes or removes characters, splitting preserves the
+original source text and still enforces the same formatted token and byte
+limits. Token ranges map each child to the original input's token spans.
+Ranges can overlap when a text boundary falls inside a token, or be empty
+when the tokenizer removes all characters in that child. Use `chunk_index`
+and `chunk_count` to order children, and join their `content` values to
+reconstruct the exact source text.
 
 The returned `DataFrame` can therefore contain more rows than the embedding
 stage received. Existing fields such as `chunk_index` and the physical page
