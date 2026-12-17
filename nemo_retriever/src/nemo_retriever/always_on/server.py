@@ -141,7 +141,8 @@ def _check_model(root: Path, model: str) -> None:
     if saved != model:
         msg = f"{root} holds vectors from {saved}, not {model}. Start with that model or a new root."
         raise ValueError(msg)
-    record.write_text(json.dumps({"model": model}))
+    if not record.exists():
+        record.write_text(json.dumps({"model": model}))
 
 
 def _mcp(graph: Live, stores: Stores) -> FastMCP:
