@@ -288,7 +288,7 @@ async def upload(url: str, store: str, files: list[Path], token: str | None, con
             result = await client.call_tool("add_pdf", {"filename": path.name, "data_b64": pdf})
         return cast("dict[str, list[str]]", result.structured_content)["result"]
 
-    async with Client(StreamableHttpTransport(f"{url}/v1/stores/{store}/mcp", headers=headers)) as client:
+    async with Client(StreamableHttpTransport(f"{url.rstrip('/')}/v1/stores/{store}/mcp", headers=headers)) as client:
         keys = await asyncio.gather(*(one(client, path) for path in files))
     return [key for file_keys in keys for key in file_keys]
 
