@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,7 +46,13 @@ from nemo_retriever.models.inference.retrieval_template import load_retrieval_te
 
 _NEMOTRON_35_NIM_MAX_INPUT_BYTES = 65536
 _NEMOTRON_35_EMBED_MODELS = frozenset(
-    {NEMOTRON_35_EMBED_MODEL, NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_NVFP4_MODEL}
+    {
+        NEMOTRON_35_EMBED_MODEL,
+        NEMOTRON_35_EMBED_BF16_MODEL,
+        NEMOTRON_35_EMBED_NVFP4_MODEL,
+        "nvidia/Nemotron-3.5-Embed-8B-BF16",
+        "nvidia/Nemotron-3.5-Embed-8B-NVFP4",
+    }
 )
 
 
@@ -226,8 +233,49 @@ class EmbeddingInputPolicy:
             )
         return best
 
+    def _split_source(self, text: str) -> tuple[EmbeddingSplitChild, ...]:
+        # Normalizers can remove or replace source characters. Never rebuild
+        # such inputs from decoded tokens: slice the original string instead.
+        source_offsets = getattr(self.tokenizer, "source_offsets", None)
+        if not callable(source_offsets):
+            raise ValueError(
+                "Embedding input cannot be split without changing its source text because the tokenizer "
+                "does not expose source offsets. "
+                "Use the pinned fast tokenizer artifact for this embedding model."
+            )
+        offsets = source_offsets(text)
+        token_starts = [start for start, _ in offsets]
+        token_ends = [end for _, end in offsets]
+        children: list[EmbeddingSplitChild] = []
+        start = 0
+        while start < len(text):
+            low, high, best = start + 1, len(text), start
+            while low <= high:
+                end = (low + high) // 2
+                if self._fits(text[start:end]):
+                    best = end
+                    low = end + 1
+                else:
+                    high = end - 1
+            if best == start:
+                raise ValueError(
+                    "Embedding input cannot fit a source character within the formatted input limits. "
+                    "Increase the token or byte budget if supported by the endpoint, or use a model with larger limits."
+                )
+            children.append(
+                EmbeddingSplitChild(
+                    content=text[start:best],
+                    start_token=bisect_right(token_ends, start),
+                    end_token=bisect_left(token_starts, best),
+                )
+            )
+            start = best
+        return tuple(children)
+
     def _split(self, text: str) -> tuple[EmbeddingSplitChild, ...]:
         token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+        if self.tokenizer.decode(token_ids, skip_special_tokens=False) != text:
+            return self._split_source(text)
         children: list[EmbeddingSplitChild] = []
         start = 0
         while start < len(token_ids):
@@ -278,15 +326,21 @@ def _split_row_updates(
     parent_id = _parent_id(row.to_dict(), text)
     source_metadata = row.get("metadata")
     updates: list[dict[str, Any]] = []
+    token_ranges: set[tuple[int, int]] = set()
     for chunk_index, split_child in enumerate(plan.children):
         child: dict[str, Any] = {selected_column: split_child.content}
         if selected_column == "text" and "content" in row:
             child["content"] = split_child.content
         metadata = copy.deepcopy(source_metadata) if isinstance(source_metadata, dict) else {}
         child["metadata"] = metadata
-        chunk_id = hashlib.sha256(
-            f"{parent_id}\0{split_child.start_token}\0{split_child.end_token}".encode("utf-8")
-        ).hexdigest()
+        token_range = (split_child.start_token, split_child.end_token)
+        identity = f"{parent_id}\0{split_child.start_token}\0{split_child.end_token}"
+        if token_range in token_ranges:
+            # Several source slices can share a normalized token span, even
+            # an empty span when every character in the slice is normalized away.
+            identity += f"\0{chunk_index}"
+        token_ranges.add(token_range)
+        chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
         metadata.update(
             embedding_split_metadata(
                 content=split_child.content,
@@ -417,7 +471,8 @@ def resolve_embedding_input_policy(
         if model_id not in HF_MODEL_REVISIONS and not Path(model_id).expanduser().is_dir() and revision is None:
             raise ValueError(
                 f"Embedding model {model_id!r} is not revision-pinned, so the embedding stage cannot enforce "
-                "its tokenizer, prefix, and input limit. Use a registered model or a local checkpoint."
+                "its tokenizer, prefix, and input limit. Set embed_model_revision to the checkpoint's immutable "
+                "commit SHA, or use a registered model or a local checkpoint."
             )
         spec = resolve_embed_model_spec(model_id, revision=revision, hf_cache_dir=cache_dir)
     if spec.max_input_tokens is None:

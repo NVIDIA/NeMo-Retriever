@@ -411,8 +411,10 @@ def test_unicode_splits_preserve_text_tokens_and_neighbors(text: str) -> None:
 def test_policy_fails_closed_when_tokenizer_decode_changes_source_text() -> None:
     policy = EmbeddingInputPolicy(tokenizer=_NormalizingWhitespaceTokenizer(), max_tokens=4, prefix="passage: ")
 
-    with pytest.raises(ValueError, match="without changing its (token sequence|source text)"):
+    with pytest.raises(ValueError, match="without changing its (token sequence|source text)") as exc_info:
         prepare_embedding_inputs(pd.DataFrame({"text": ["one  two three four five"]}), policy=policy)
+    assert "does not expose source offsets" in str(exc_info.value)
+    assert "pinned fast tokenizer" in str(exc_info.value)
 
 
 def test_policy_batches_admission_and_preserves_non_overlength_rows_exactly() -> None:
@@ -684,7 +686,8 @@ def test_unpinned_model_fails_closed_before_embedding() -> None:
             input_type="passage",
         )
 
-    assert "embed_model_revision" not in str(exc_info.value)
+    assert "Set embed_model_revision" in str(exc_info.value)
+    assert "immutable commit SHA" in str(exc_info.value)
 
 
 def test_local_actor_reuses_checkpoint_when_local_metadata_changes(monkeypatch, tmp_path) -> None:
