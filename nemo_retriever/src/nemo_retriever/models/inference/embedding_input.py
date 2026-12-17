@@ -239,7 +239,8 @@ class EmbeddingInputPolicy:
         source_offsets = getattr(self.tokenizer, "source_offsets", None)
         if not callable(source_offsets):
             raise ValueError(
-                "Embedding tokenizer changes source text and does not expose source offsets. "
+                "Embedding input cannot be split without changing its source text because the tokenizer "
+                "does not expose source offsets. "
                 "Use the pinned fast tokenizer artifact for this embedding model."
             )
         offsets = source_offsets(text)
