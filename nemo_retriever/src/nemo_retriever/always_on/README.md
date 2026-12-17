@@ -69,6 +69,9 @@ retriever always-on add reports ./pdfs/*.pdf --concurrency 8
 
 A data root keeps the embedding model it was built with; the server refuses to start on it with another model.
 
+A `save` text or `search` query longer than the embedding model's input limit returns a tool error instead of being
+truncated, as in `retriever memory serve`.
+
 ## Known gaps
 
 - One GPU and one process per data root. Store locks and open tables live in that process.
