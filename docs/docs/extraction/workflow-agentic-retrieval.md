@@ -66,7 +66,7 @@ retriever query "explain the parser behavior" \
 
 `--agentic-local-tensor-parallel-size` is ignored when `--agentic-invoke-url` is set. For hosted model IDs, refer to [Default NVCF endpoints](prerequisites-support-matrix.md#default-nvcf-endpoints). For key setup, refer to [Authentication and API keys](api-keys.md).
 
-This self-hosted NIM configuration gap does not apply to NVIDIA-hosted Build endpoints. A Helm-deployed Nemotron 3.5 Lightning NIM rejects tool-call requests until you add the passthrough arguments. Refer to [Self-hosted Helm Nemotron 3.5 Lightning](#self-hosted-helm-lightning).
+A self-hosted vLLM-backed NIM must enable automatic tool choice and the model-specific tool-call parser. For Nemotron 3.5 Lightning, include `--enable-auto-tool-choice --tool-call-parser qwen3_coder` and retain `--reasoning-parser nemotron_v3` in `NIM_PASSTHROUGH_ARGS`.
 
 ### CLI options { #cli-options }
 
@@ -83,91 +83,6 @@ The following options apply only with `--agentic`. For the full flag list, refer
 | `--include-usage` | off | In select mode, print an object with `hits` and provider-reported LLM `usage`. In answer mode, add `usage` to the answer response object. |
 
 Embedding credentials use `NVIDIA_API_KEY` or `NGC_API_KEY` when you call a remote embedding endpoint. The CLI also reuses `--embed-invoke-url`, `--top-k`, `--lancedb-uri`, and `--table-name` from standard retrieval.
-
-## Self-hosted Helm Nemotron 3.5 Lightning { #self-hosted-helm-lightning }
-
-Use this path when the agent LLM is the Helm-deployed Nemotron 3.5 Lightning NIM rather than local in-process vLLM or an NVIDIA-hosted Build endpoint.
-
-`nimOperator.answer_llm.enabled=true` deploys Nemotron 3.5 Lightning and auto-wires it only
-to `serviceConfig.llm` for the default `POST /v1/answer` classic path. That path
-sends a plain text-generation request and does not require tool calling.
-`POST /v1/answer` with `"mode": "agentic"` uses `serviceConfig.agentic`
-instead. That block stays empty unless you set it, and its LLM must support tool
-calling.
-
-The chart starts that NIM with `NIM_PASSTHROUGH_ARGS=--reasoning-parser nemotron_v3`. The agentic ReAct loop sends OpenAI-style tool-call messages with `tool_choice=auto`. A self-hosted vLLM-backed Nemotron 3.5 Lightning NIM rejects those requests with HTTP 400 unless you also pass `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`.
-
-You can reuse the same Nemotron 3.5 Lightning NIM for agentic retrieval after you add those arguments. `POST /v1/answer` continues to work.
-
-If you set `nimOperator.answer_llm.env` in a values file, include the full list. Change only the `NIM_PASSTHROUGH_ARGS` value.
-
-```yaml
-nimOperator:
-  answer_llm:
-    enabled: true
-    env:
-      - name: NIM_HTTP_API_PORT
-        value: "8000"
-      - name: NIM_MODEL_NAME
-        value: "nvidia/nemotron-3.5-lightning-30b-a3b"
-      - name: NIM_SERVED_MODEL_NAME
-        value: "nvidia/nemotron-3.5-lightning-30b-a3b"
-      - name: NIM_TENSOR_PARALLEL_SIZE
-        value: "1"
-      - name: NIM_PASSTHROUGH_ARGS
-        value: "--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"
-```
-
-Equivalent `--set` override when you do not use a values file. Helm `--set` replaces the `env` list, so include every Nemotron 3.5 Lightning environment entry and change only the `NIM_PASSTHROUGH_ARGS` value:
-
-```bash
-helm upgrade --install retriever ./nemo_retriever/helm \
-  --set nimOperator.answer_llm.enabled=true \
-  --set nimOperator.answer_llm.env[0].name=NIM_HTTP_API_PORT \
-  --set-string nimOperator.answer_llm.env[0].value=8000 \
-  --set nimOperator.answer_llm.env[1].name=NIM_MODEL_NAME \
-  --set-string nimOperator.answer_llm.env[1].value=nvidia/nemotron-3.5-lightning-30b-a3b \
-  --set nimOperator.answer_llm.env[2].name=NIM_SERVED_MODEL_NAME \
-  --set-string nimOperator.answer_llm.env[2].value=nvidia/nemotron-3.5-lightning-30b-a3b \
-  --set nimOperator.answer_llm.env[3].name=NIM_TENSOR_PARALLEL_SIZE \
-  --set-string nimOperator.answer_llm.env[3].value=1 \
-  --set nimOperator.answer_llm.env[4].name=NIM_PASSTHROUGH_ARGS \
-  --set-string nimOperator.answer_llm.env[4].value="--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"
-```
-
-After the NIM is Ready, confirm the passthrough arguments:
-
-```bash
-kubectl exec -n <namespace> deploy/answer-llm -- printenv NIM_PASSTHROUGH_ARGS
-```
-
-The value must include `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`.
-
-Forward the answer LLM for CLI use:
-
-```bash
-kubectl port-forward -n <namespace> service/answer-llm 9000:8000
-```
-
-Then run the remote command in [Remote OpenAI-compatible NIM or hosted endpoint](#remote-openai-compatible-endpoint). Point `--agentic-invoke-url` at `http://localhost:9000/v1/chat/completions` and set `--agentic-llm-model` to `nvidia/nemotron-3.5-lightning-30b-a3b`. Reuse the same embedding invoke URL and model name that you used at ingest.
-
-For service-mode `POST /v1/query` with `agentic=true` and the MCP `agentic_query` tool, also set `serviceConfig.agentic`. The chart does not copy `answer_llm` into this block.
-
-```yaml
-serviceConfig:
-  agentic:
-    enabled: true
-    llmModel: nvidia/nemotron-3.5-lightning-30b-a3b
-    invokeUrl: http://answer-llm:8000/v1/chat/completions
-```
-
-`invokeUrl` uses the in-cluster Nemotron 3.5 Lightning service. Change the hostname if you override `nimOperator.answer_llm.nimServiceName`. `llmModel` is the model ID advertised by the NIM, not the LiteLLM `openai/` prefix used by `serviceConfig.llm.model`.
-
-If you register MCP retrieval tools, also set `serviceConfig.mcp.enabled=true` and set `serviceConfig.mcp.queryMethods` to `agentic` or `all`. Helm leaves MCP disabled by default. Agentic MCP tools are omitted unless `serviceConfig.agentic.enabled` is true. Refer to [Enable MCP on Helm](#enable-mcp-on-helm).
-
-For other self-hosted OpenAI-compatible NIMs, enable automatic tool choice and the parser that model requires. Nemotron 3.5 Lightning uses `qwen3_coder` for tool calls and `nemotron_v3` for reasoning.
-
-For chart keys, refer to [Agentic retrieval (self-hosted Nemotron 3.5 Lightning)](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#agentic-retrieval-llm) in the Helm chart README.
 
 ## Enable agentic retrieval in the service { #enable-agentic-retrieval-in-the-service }
 
@@ -192,8 +107,6 @@ agentic:
 `agentic.invoke_url` and `agentic.llm_model` are required when `agentic.enabled` is true. The VectorDB process owns the LanceDB volume and executes the agentic workflow. Start it with matching `--agentic`, `--agentic-llm-model`, and `--agentic-invoke-url` options. LLM and embedding credentials are resolved from the service process environment (`NVIDIA_API_KEY`, then `NGC_API_KEY`).
 
 Agentic service requests use the configured remote embedding endpoint for retrieval. The result-selection graph does not require a local embedding model or Hugging Face cache.
-
-On Kubernetes, the Helm chart maps the same knobs under `serviceConfig.agentic`. Enabling `nimOperator.answer_llm` does not populate this block. Refer to [Self-hosted Helm Nemotron 3.5 Lightning](#self-hosted-helm-lightning) and the [Helm chart README](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#agentic-retrieval-llm).
 
 The VectorDB service runs up to four non-agentic queries concurrently by default.
 Set `--max-concurrent-queries` when starting `nemo_retriever.service.vectordb_app`
@@ -227,9 +140,7 @@ When service auth is enabled, send `Authorization: Bearer <token>` (`NEMO_RETRIE
 
 ## Query with MCP { #query-with-mcp }
 
-`retriever service start` mounts a FastMCP HTTP endpoint when `mcp.enabled` is true. The default mount path is `/mcp`. Set `mcp.path`, or Helm `serviceConfig.mcp.path`, to use a different path. The bundled non-Helm `retriever-service.yaml` sets `mcp.enabled` to `true` by default. Model Context Protocol (MCP) agents can use that endpoint to call the running service for health checks, pipeline introspection, document ingestion, job status, VectorDB query, agentic retrieval, and answer generation. If service auth is enabled, the MCP endpoint uses the same bearer-token middleware as the REST API.
-
-The Helm chart does not enable that mount. `serviceConfig.mcp.enabled` is `false`, so a chart-rendered service returns HTTP `404` at the MCP path until you opt in. Refer to [Enable MCP on Helm](#enable-mcp-on-helm).
+`retriever service start` mounts a FastMCP HTTP endpoint when `mcp.enabled` is true. The default mount path is `/mcp`. Set `mcp.path` to use a different path. The bundled `retriever-service.yaml` sets `mcp.enabled` to `true` by default. Model Context Protocol (MCP) agents can use that endpoint to call the running service for health checks, pipeline introspection, document ingestion, job status, VectorDB query, agentic retrieval, and answer generation. If service auth is enabled, the MCP endpoint uses the same bearer-token middleware as the REST API.
 
 Plain and agentic selection share `POST /v1/query` and the same hits response
 envelope. Integrated agentic answering has a separate response contract. MCP
@@ -257,44 +168,7 @@ For remote agents, expose the retriever service URL and configure the agent to c
 https://<retriever-service-host>/mcp
 ```
 
-If you set `mcp.path` or Helm `serviceConfig.mcp.path`, use that configured path instead of `/mcp`. Helm does not mount the path until you set `serviceConfig.mcp.enabled=true`. Refer to [Enable MCP on Helm](#enable-mcp-on-helm).
-
 The `ingest_documents` MCP tool accepts either paths visible to the MCP server process or inline `content_base64` document bytes. Use inline base64 for remote agents whose local files are not present on the service host.
-
-### Enable MCP on Helm { #enable-mcp-on-helm }
-
-The supported Helm chart renders `mcp.enabled: false`. Remote agents that connect to the MCP path receive HTTP `404` unless you enable the mount. The default path is `/mcp`. If you set `serviceConfig.mcp.path`, agents must use that path.
-
-Add the following flag to your chart install:
-
-```bash
-helm upgrade --install retriever ./nemo_retriever/helm \
-  --set serviceConfig.mcp.enabled=true
-```
-
-`serviceConfig.mcp.queryMethods` selects which retrieval tools FastMCP registers: `classic` (default, `query` only), `agentic` (`agentic_query` only), or `all` (both). The `agentic_query` tool is omitted unless `serviceConfig.agentic.enabled` is also `true`. Enable both when remote agents must call agentic retrieval:
-
-```bash
-helm upgrade --install retriever ./nemo_retriever/helm \
-  --set serviceConfig.mcp.enabled=true \
-  --set serviceConfig.mcp.queryMethods=all \
-  --set serviceConfig.agentic.enabled=true \
-  --set serviceConfig.agentic.llmModel=nvidia/nemotron-3.5-lightning-30b-a3b \
-  --set serviceConfig.agentic.invokeUrl=http://answer-llm:8000/v1/chat/completions
-```
-
-The agentic `--set` values still require a remote chat-completions endpoint. For self-hosted Nemotron 3.5 Lightning, also add the tool-call passthrough arguments in [Self-hosted Helm Nemotron 3.5 Lightning](#self-hosted-helm-lightning).
-
-Confirm the rendered ConfigMap before you rely on the endpoint:
-
-```bash
-helm template retriever ./nemo_retriever/helm \
-  --set serviceConfig.vectordb.enabled=false \
-  --set serviceConfig.mcp.enabled=true \
-  | sed -n '/^    mcp:/,/^    llm:/p'
-```
-
-The block must show `enabled: true`. For chart keys, refer to [Service configuration](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#service-configuration-rendered-into-retriever-serviceyaml) in the Helm chart README.
 
 ## Result contract { #result-contract }
 
@@ -384,7 +258,7 @@ document ranking rather than an answer.
 
 Operational failures from the agent LLM or retrieval tool, including embedding, vector database, and reranker endpoint failures, terminate the query with an error instead of returning a successful empty result.
 
-An HTTP `400` from the chat-completions NIM with `"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set` means the self-hosted endpoint is not tool-call ready. Refer to [Self-hosted Helm Nemotron 3.5 Lightning](#self-hosted-helm-lightning). The CLI then exits with `Agentic retrieval failed (llm_call_failed)`.
+An HTTP `400` from the chat-completions NIM with `"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set` means the self-hosted endpoint is not tool-call ready. Enable automatic tool choice and the tool-call parser required by your model. The CLI then exits with `Agentic retrieval failed (llm_call_failed)`.
 
 On the service:
 
@@ -401,8 +275,6 @@ Agentic runs use a dedicated worker pool in the VectorDB process so they cannot 
 - Local in-process agent LLMs are limited to the tested `nemotron-8b` and `super-49b` profiles. Custom in-process models require an OpenAI-compatible endpoint instead.
 - Local CLI runs need a CUDA GPU host and the `[local]` extra. `super-49b` needs two visible GPUs and `--agentic-local-tensor-parallel-size 2`.
 - Retriever Service agentic queries require a remote chat-completions URL, a remote embedding endpoint, and matching credentials in the process environment.
-- The default Helm `answer_llm` Nemotron 3.5 Lightning NIM is limited to `POST /v1/answer` until you add the tool-call passthrough arguments. Enabling `nimOperator.answer_llm` does not configure `serviceConfig.agentic`.
-- Helm leaves `serviceConfig.mcp.enabled` at `false`. Remote MCP agents require `--set serviceConfig.mcp.enabled=true` and must use the configured mount path, which defaults to `/mcp`. Refer to [Enable MCP on Helm](#enable-mcp-on-helm).
 - Agentic ranking is document-level. Rehydrated hits include chunk `text` when a retrieval hop returned the document. Otherwise load the source document by `doc_id`.
 - Service agentic queries accept a single query string, `format=hits` only, and cannot combine `rerank=true` on the same `/v1/query` request. On the CLI, `--rerank` applies to each agent retrieve hop.
 
@@ -414,6 +286,4 @@ Agentic runs use a dedicated worker pool in the VectorDB process so they cannot 
 - [Evaluate on your data](evaluate-on-your-data.md)
 - [Authentication and API keys](api-keys.md)
 - [CLI reference: Agentic retrieval](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/docs/cli/README.md#agentic-retrieval)
-- [Helm chart README: Agentic retrieval (self-hosted Nemotron 3.5 Lightning)](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#agentic-retrieval-llm)
-- [Helm chart README: Service configuration](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/helm/README.md#service-configuration-rendered-into-retriever-serviceyaml)
 - [Release notes](releasenotes.md#retrieval-and-rag)

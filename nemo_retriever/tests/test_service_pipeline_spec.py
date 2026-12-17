@@ -555,7 +555,7 @@ def test_build_graph_ingestor_applies_spec_extraction_mode(monkeypatch: pytest.M
 # ----------------------------------------------------------------------
 #
 # Regression coverage for the bug where the worker's ``ASRParams`` (built
-# from ``serviceConfig.nimEndpoints.audioGrpcEndpoint``) leaked into every
+# from ``nim_endpoints.audio_grpc_endpoint``) leaked into every
 # per-request ingestor and forced PDF uploads through the audio-only
 # graph, crashing inside ``MediaChunkActor`` with
 # ``RuntimeError: MediaChunkActor requires media dependencies; missing:

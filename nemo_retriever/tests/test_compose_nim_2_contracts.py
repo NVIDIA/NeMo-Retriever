@@ -134,7 +134,7 @@ def test_reranker_nim_uses_native_runtime_and_persistent_model_cache() -> None:
         assert service["healthcheck"][setting] == compose["x-nim-service"]["healthcheck"][setting]
 
 
-def test_caption_nim_uses_the_helm_aligned_omni_image_tag() -> None:
+def test_caption_nim_uses_the_expected_omni_image_tag() -> None:
     caption_image = _compose()["services"]["nim-caption"]["image"]
     assert caption_image == (
         "${NIM_CAPTION_IMAGE:-nvcr.io/nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning}:"

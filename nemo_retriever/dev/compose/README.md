@@ -1,8 +1,7 @@
 # NeMo Retriever Development Compose Helpers
 
 These files provide a development-only, standalone service deployment. Hosted
-inference remains the zero-profile default. Production deployments and split
-gateway/realtime/batch topology use the [Helm chart](../../helm/README.md).
+inference remains the zero-profile default.
 
 Run commands from the repository root. Docker Compose 2.23.1 or newer is
 required for optional dependencies and inline configs.
@@ -207,8 +206,7 @@ defaults to match the active profiles and host before startup. The one-GPU
 answer NIM uses `NIM_ANSWER_GPU_ID_0`; for example, an answer-only run can set
 `NIM_ANSWER_GPU_ID_0=0`. Compose lifecycle support
 means image pull, startup, readiness, persistent model or cache data, restart, logs, and
-teardown; NIM Operator reconciliation, NIMCache CRDs, and model-profile
-selection remain Kubernetes-only.
+teardown.
 
 Answer behavior is configurable through `ANSWER_LLM_ENABLED`,
 `ANSWER_LLM_MODEL`, `ANSWER_LLM_API_BASE_YAML`, `ANSWER_LLM_TEMPERATURE`,

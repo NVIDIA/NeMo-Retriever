@@ -381,8 +381,8 @@ class MCPConfig(RichModel):
 class GatewayConfig(RichModel):
     """Backend service URLs used when ``mode`` is ``gateway``.
 
-    Defaults use Kubernetes in-cluster DNS names that match the Helm chart
-    service names generated when ``topology.mode: split``.
+    Defaults use service DNS names for separate realtime and batch backends.
+    Override these URLs to match your deployment network.
     """
 
     model_config = ConfigDict(extra="forbid")

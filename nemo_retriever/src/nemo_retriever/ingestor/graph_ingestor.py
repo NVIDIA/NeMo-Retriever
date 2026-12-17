@@ -309,7 +309,7 @@ def _hint_for_stage(diag: _StageDiagnostic, statuses: set[int | None]) -> str:
     if bucket == "auth":
         return (
             f"{name}{url_clause} returned an auth error \u2014 verify "
-            "NGC_API_KEY / NVIDIA_API_KEY is set on the service pod and "
+            "NGC_API_KEY / NVIDIA_API_KEY is set on the service container and "
             "that the NIM accepts the same credentials."
         )
     if bucket == "client":
@@ -321,13 +321,13 @@ def _hint_for_stage(diag: _StageDiagnostic, statuses: set[int | None]) -> str:
     if bucket == "server":
         return (
             f"{name}{url_clause} returned a 5xx server error \u2014 "
-            "inspect the NIM pod logs, GPU memory, and readiness "
+            "inspect the NIM container logs, GPU memory, and readiness "
             "probes; the upstream model may be saturated or crashed."
         )
     return (
         f"{name}{url_clause} reported a row-level error \u2014 verify "
-        "the NIM is reachable from the retriever service pod "
-        f"(e.g. `kubectl exec ... -- curl -sS {diag.invoke_url or '<invoke_url>'}` "
+        "the NIM is reachable from the retriever service container "
+        f"(e.g. `docker exec <container> curl -sS {diag.invoke_url or '<invoke_url>'}` "
         "should return a non-empty response) and that its readiness "
         "endpoint is healthy."
     )

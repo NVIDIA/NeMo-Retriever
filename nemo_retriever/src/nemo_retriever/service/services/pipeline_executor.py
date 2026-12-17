@@ -496,7 +496,7 @@ def _request_needs_asr_params(extraction_mode: str | None, filename: str) -> boo
     """True iff the request is audio/video and should carry ``_asr_params``.
 
     The worker holds a single ``ASRParams`` derived from
-    ``serviceConfig.nimEndpoints.audioGrpcEndpoint``. Attaching that to
+    ``nim_endpoints.audio_grpc_endpoint``. Attaching that to
     every per-request ingestor is what caused the
     ``RuntimeError: MediaChunkActor requires media dependencies; missing:
     ffmpeg, ffprobe`` for PDF uploads — the audio-only graph branch then

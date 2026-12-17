@@ -81,10 +81,10 @@ By default, upload reads vectors from `embedding`; when `.embed()` uses a custom
 
 Dense and hybrid retrieval require query and stored vectors from the same embedding model. New LanceDB tables record the canonical model in `nemo_retriever.embedding_model_name`. In the Python API, `.embed().vdb_upload()` resolves the concrete local checkpoint and immutable revision after selecting the embedding backend. The embedding actor and LanceDB writer share that identity, including when you omit the model override. Explicit `embedding_model_name` settings in `vdb_kwargs` remain authoritative. Remote and CPU embedding defaults remain unchanged. A local `Retriever` uses the recorded model and revision automatically and rejects an explicit query model that differs from it. Dense and hybrid queries also reject legacy or third-party tables that do not contain this metadata because compatibility cannot be verified. Local sparse retrieval is exempt because it does not create a dense query vector.
 
-The local, remote, and Helm embedding defaults on this development branch are Nemotron 3.5 Embed 1B. Nemotron 3 Embed 1B is no longer a registered model, so rebuild and re-ingest a table that records it. A default change does not migrate an existing table. Before you change the model used by a persistent table:
+The local and remote embedding defaults on this development branch are Nemotron 3.5 Embed 1B. Nemotron 3 Embed 1B is no longer a registered model, so rebuild and re-ingest a table that records it. A default change does not migrate an existing table. Before you change the model used by a persistent table:
 
 1. Back up the LanceDB directory or persistent volume and retain the original corpus and ingest configuration.
-2. To keep the existing embedding space, query a tagged table with its recorded model. For a service deployment, explicitly set `serviceConfig.vectordb.embedModel` to the model used to create the table before startup.
+2. To keep the existing embedding space, query a tagged table with its recorded model. For a service deployment, explicitly set `vectordb.embed_model` in `retriever-service.yaml` to the model used to create the table before startup.
 3. To adopt the new default, rebuild the table and re-ingest the complete corpus. For a CLI-managed table, run `retriever ingest` with the same URI and table name and pass `--overwrite` explicitly. Do not append new-model embeddings to the old table.
 
 New local Nemotron 3.5 indexes record the resolved precision-specific checkpoint and its pinned revision. Query uses that recorded identity rather than choosing a different precision from the current GPU. BF16 and NVFP4 checkpoint IDs remain distinct for index compatibility checks.
@@ -289,7 +289,7 @@ Refer to the [metadata filtering notebook](https://github.com/NVIDIA/NeMo-Retrie
 |---------------------|----------------------------------------------|
 | Runtime model       | Embedded (in-process)                        |
 | External services   | None for the vector store itself             |
-| Helm / extra stack  | Not required for LanceDB (default path)      |
+| Additional stack  | Not required for LanceDB (default path)      |
 | Index type          | IVF_HNSW_SQ (default)                        |
 | Persistence         | Lance files on disk under your configured URI |
 
@@ -407,11 +407,11 @@ select streaming ingest and retain their existing VDB dispatch.
 
 ### RAG Blueprint and partner vector stores { #rag-blueprint-and-partner-vector-stores }
 
-Some deployments use a different vector store than the default LanceDB path on this page—for example the [NVIDIA RAG Blueprint](https://docs.nvidia.com/rag/latest/index.html) (Docker Compose or Helm) or a partner package that subclasses the same [`VDB`](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/src/nemo_retriever/common/vdb/adt_vdb.py) interface. Use the following public references when you wire those stacks to ingestion and retrieval:
+Some deployments use a different vector store than the default LanceDB path on this page—for example the [NVIDIA RAG Blueprint](https://docs.nvidia.com/rag/latest/index.html) (Docker Compose) or a partner package that subclasses the same [`VDB`](https://github.com/NVIDIA/NeMo-Retriever/blob/26.08.1/nemo_retriever/src/nemo_retriever/common/vdb/adt_vdb.py) interface. Use the following public references when you wire those stacks to ingestion and retrieval:
 
 | Vector store | Where to configure or implement |
 |--------------|--------------------------------|
-| **[Elasticsearch](https://www.elastic.co/elasticsearch)** | [Configure Elasticsearch as Your Vector Database for NVIDIA RAG Blueprint](https://docs.nvidia.com/rag/latest/change-vectordb.html) — compose profiles, environment variables, and Helm notes for the RAG Blueprint. |
+| **[Elasticsearch](https://www.elastic.co/elasticsearch)** | [Configure Elasticsearch as Your Vector Database for NVIDIA RAG Blueprint](https://docs.nvidia.com/rag/latest/change-vectordb.html) — compose profiles, environment variables notes for the RAG Blueprint. |
 | **[Pinecone](https://www.pinecone.io/)** | [Pinecone Configuration for Pinecone Enterprise RAG Blueprint](https://github.com/pinecone-io/nvidia-rag/blob/main/docs/pinecone-configuration.md) in the [`pinecone-io/nvidia-rag`](https://github.com/pinecone-io/nvidia-rag) repository. |
 | **[Teradata](https://www.teradata.com/)** | [TeradataVDB (NVIDIA NIM Ingest integration)](https://docs.teradata.com/r/VMware/Teradata-Package-for-Generative-AI-Function-Reference/Vector-Store/NVIDIA-NIM-Ingest-Integration/TeradataVDB) — `teradatagenai.vector_store.teradataVDB.TeradataVDB` implements the NeMo Retriever ingestion `VDB` abstract class for Teradata Vector Store. |
 

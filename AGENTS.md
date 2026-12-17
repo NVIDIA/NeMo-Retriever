@@ -4,7 +4,7 @@ These standards apply to AI coding agents working in this repository (Cursor, Cl
 
 ## Project Overview
 
-NVIDIA NeMo Retriever Library (NRL) is the multimodal extraction and retrieval library formerly known in docs as NV-Ingest. Published customer documentation lives primarily under `docs/docs/extraction/` and builds with MkDocs (`docs/mkdocs.yml`). Library and Helm sources live under `nemo_retriever/`.
+NVIDIA NeMo Retriever Library (NRL) is the multimodal extraction and retrieval library formerly known in docs as NV-Ingest. Published customer documentation lives primarily under `docs/docs/extraction/` and builds with MkDocs (`docs/mkdocs.yml`). Library sources live under `nemo_retriever/`.
 
 ## Repository Map
 
@@ -12,7 +12,7 @@ NVIDIA NeMo Retriever Library (NRL) is the multimodal extraction and retrieval l
 |------|---------|
 | `docs/docs/extraction/` | Published NRL extraction documentation (MkDocs) |
 | `docs/mkdocs.yml` | Nav, redirects, and MkDocs config |
-| `nemo_retriever/` | Library source, CLI, Helm chart, and in-repo README examples |
+| `nemo_retriever/` | Library source, CLI, and in-repo README examples |
 | `nemo_retriever/tests/` | Library tests |
 | `.github/workflows/` | CI, including NRL docs publish workflows |
 
@@ -27,13 +27,13 @@ NVIDIA NeMo Retriever Library (NRL) is the multimodal extraction and retrieval l
 ## Documentation
 
 - Treat `docs/docs/extraction/` and related MkDocs pages as the source of truth for user-facing NRL documentation. Follow [`docs/AGENTS.md`](docs/AGENTS.md).
-- Before completing a code change, determine whether it changes a **user-visible** surface. This includes a public API, CLI, configuration, Helm values or defaults, workflow, error message or error contract, supported file type, or other supported product behavior.
+- Before completing a code change, determine whether it changes a **user-visible** surface. This includes a public API, CLI, configuration, defaults, workflow, error message or error contract, supported file type, or other supported product behavior.
 - When it does and the host supports subagents, start a documentation authoring subagent while the primary agent continues the implementation. Direct it to read `docs/AGENTS.md`, update the affected docs, and run validation. Give it the changed sources and user-visible impact.
 - Reconcile the authoring subagent's documentation changes and validation evidence before completing the implementation. Include the required documentation in the same change when the repository workflow allows a combined PR. If policy requires a **docs-only** follow-up PR, open that PR in the same task and link it from the code PR.
 - If the host cannot run subagents, read `docs/AGENTS.md` in the primary task, complete the documentation work, and run its documented validation. Do not omit required documentation because parallel execution is unavailable.
 - Do not document defaults or behavior that `main` does not have yet.
-- Documentation PRs that change published NRL prose must stay docs-scoped. Do not change `nemo_retriever/src/**`, tests, Helm chart behavior, lockfiles, or runtime CI env on a docs PR unless the user explicitly requests eng work.
-- Verified product surfaces that often need docs updates: Python `create_ingestor` / `GraphIngestor` APIs, `retriever` CLI, Helm chart README and values, support matrix and NIM defaults, authentication and environment variables, error and troubleshoot guidance, and release notes.
+- Documentation PRs that change published NRL prose must stay docs-scoped. Do not change `nemo_retriever/src/**`, tests, lockfiles, or runtime CI env on a docs PR unless the user explicitly requests eng work.
+- Verified product surfaces that often need docs updates: Python `create_ingestor` / `GraphIngestor` APIs, `retriever` CLI, support matrix and NIM defaults, authentication and environment variables, error and troubleshoot guidance, and release notes.
 
 ### NVIDIA DORI Routing
 
@@ -66,7 +66,7 @@ DORI unavailability must not block documentation work.
 ## Engineering Guardrails
 
 - Prefer small, focused diffs that match existing style.
-- Do not invent APIs, CLI flags, Helm keys, or defaults. Verify against checked-in source or tests.
+- Do not invent APIs, CLI flags or defaults. Verify against checked-in source or tests.
 - Never commit secrets, API keys, or credentials.
 - Do not add lint, hooks, or CI from agent guidance alone. Those require a separately reviewed repository change.
 - Do not create or modify `CLAUDE.md` as part of documentation-agent setup.

@@ -31,40 +31,24 @@ Hosted embedding defaults to Nemotron 3.5 Embed 1B, with logical model ID `nvidi
 
 When graph execution selects the CPU embedding actor without an explicit endpoint, it calls `https://integrate.api.nvidia.com/v1/embeddings`. This hosted fallback uses the same default and records that model on the index. Set `NVIDIA_API_KEY` or `NGC_API_KEY` before ingest.
 
-## Self-hosted Helm and development Compose defaults
+## Development Compose defaults
 
-The current development Helm chart and Compose `nims-core` profile use
-`nvcr.io/nim/nvidia/nemotron-embed:latest`. This Helm change is unreleased.
-Helm uses `pullPolicy: Always` for the floating image tag.
-
-> **Compatible service image required.** Helm still defaults to the published
-> `nrl-service:26.8.2` image, which lacks the Nemotron 3.5 alias and revision pin.
-> Its embedding input policy rejects `nvidia/nemotron-3.5-embed-1b` before
-> passage or query inference. Build a service image from current source and set
-> `service.image.repository` and `service.image.tag`. For in-pod local models,
-> also use a compatible `service-gpu` build through `service.gpuImage`.
-> Refer to the [service image build instructions](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#1-service-image).
-> Validate ingestion and query embedding with that image. A compatible published
-> service release has not yet been validated for this development default.
+The development Compose `nims-core` profile uses
+`nvcr.io/nim/nvidia/nemotron-embed:latest`.
 
 The native runtime automatically
 selects NVFP4 on supported GPUs and the BF16 checkpoint with FP16 execution
-on other supported GPUs. Helm `serviceConfig.vectordb.embedModel` and the
-Compose `nims-core.env` preset use `nvidia/nemotron-3.5-embed-1b` for ingestion
+on other supported GPUs. The Compose `nims-core.env` preset uses `nvidia/nemotron-3.5-embed-1b` for ingestion
 and query embedding.
 This served alias does not select the checkpoint or precision.
 For client-side input validation and splitting, the library resolves the alias
 to the revision-pinned `nvidia/Nemotron-3.5-Embed-1B-BF16` tokenizer and input
 policy. HTTP embedding requests retain the served alias, including when the
 NIM selects NVFP4.
-The default modality remains `text`. Both deployments enable throughput mode,
+The default modality remains `text`. The profile enables throughput mode,
 one GPU, and one engine stream per GPU, while retaining image batch and sequence
 limits.
 
-Helm requires NIM Operator 3.1.2 or newer. The operator owns the model path and
-mounts one PVC writable at `/model` and `/opt/cache`. Compose keeps separate
-persistent volumes at those paths. For Helm migration and runtime details, refer
-to [Native embedding NIM](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/helm/README.md#native-embedding-nim).
 For development startup commands and cache configuration, refer to the
 [development Compose README](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/dev/compose/README.md#self-hosted-nim-profiles).
 

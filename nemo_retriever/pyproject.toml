@@ -131,7 +131,7 @@ dependencies = [
 service = [
   # HTTP retry decorator used by NIM model interfaces
   "backoff",
-  # Remote answer generation client used by serviceConfig.llm and /v1/answer
+  # Remote answer generation client used by llm service configuration and /v1/answer
   "litellm>=1.102.0rc2,<2",
   # Lightweight utilities used by pipeline operators
   "easydict",
