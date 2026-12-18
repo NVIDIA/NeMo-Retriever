@@ -58,7 +58,9 @@ class Access(BaseModel):
     """Who may call the server, and how much work it admits at once."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    tokens: dict[str, Name] = Field(description="Bearer token to owner. An owner's stores live under root/owner.")
+    tokens: dict[Annotated[str, StringConstraints(min_length=1)], Name] = Field(
+        description="Bearer token to owner. An owner's stores live under root/owner."
+    )
     open_owner: Name | None = Field(None, description="Owner for requests with no Authorization header.")
     max_request_bytes: PositiveInt = Field(256 << 20, description="Largest body: a 190 MB PDF after base64.")
 
@@ -266,7 +268,7 @@ def main(  # noqa: PLR0913, PLR0917  # one parameter per CLI option
     embed_model: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8080,
-    max_requests: int = 256,
+    max_requests: Annotated[int, typer.Option(min=1)] = 256,
     max_request_bytes: int = 256 << 20,
     open_owner: str | None = None,
 ) -> None:
@@ -291,7 +293,7 @@ def main(  # noqa: PLR0913, PLR0917  # one parameter per CLI option
 async def upload(url: str, store: str, files: list[Path], token: str | None, concurrency: int) -> list[str]:
     """Add each PDF with its own ``add_pdf`` call, ``concurrency`` at a time; returns the row keys."""
     if concurrency < 1 or len({path.name for path in files}) < len(files):
-        msg = "concurrency must be positive, and the files' names unique: a store keys pages by filename."
+        msg = "concurrency must be positive, and the files' names unique: a store keys rows by filename."
         raise ValueError(msg)
     limit = asyncio.Semaphore(concurrency)
     headers = {"authorization": f"Bearer {token}"} if token else {}

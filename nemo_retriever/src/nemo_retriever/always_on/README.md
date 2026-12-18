@@ -30,13 +30,13 @@ retriever always-on serve ./stores tokens.json --port 8080
 
 Each store is its own MCP server at `/v1/stores/{store}/mcp` (streamable HTTP, stateless, JSON replies), behind a
 bearer token. `save` and `search` take the same arguments and return the same shapes as `retriever memory serve`, so
-an agent switches by changing only the URL.
+an agent switches by changing only the URL. This server also caps argument lengths, as listed below.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `save` | `text`, optional `key` | `{"key"}`. The same key replaces the fact. Without a key, the text's hash is the key. |
-| `search` | `query`, `top_k` (default 10, at most 20) | Hits (`key`, `text`, `saved_at`, `seq`, `distance`), nearest first. Among hits that disagree, the larger `seq` is newer. |
-| `add_pdf` | `filename`, `data_b64` | Row keys `filename#0`, `filename#1`, ..., one per extracted element (page text, table, chart), searchable when it returns. |
+| `save` | `text` (at most 32,768 characters), optional `key` (at most 256) | `{"key"}`. The same key replaces the fact. Without a key, the text's hash is the key. |
+| `search` | `query` (at most 8,192 characters), `top_k` (default 10, clamped to 1–20) | Hits (`key`, `text`, `saved_at`, `seq`, `distance`), nearest first. Among hits that disagree, the larger `seq` is newer. |
+| `add_pdf` | `filename` (at most 256 characters), `data_b64` | Row keys `filename#0`, `filename#1`, ..., one per extracted element (page text, table, chart), searchable when it returns. |
 
 Uploading a PDF again with the same filename replaces all of its `filename#N` rows in one write, so a search sees
 either the old version or the new one. A PDF that is unreadable, or from which no page could be extracted, is
@@ -58,6 +58,8 @@ retriever always-on add reports ./pdfs/*.pdf --concurrency 8
 - `--max-request-bytes` (default 256 MiB, enough for a PDF of about 190 MiB after base64) limits each request,
   including the MCP fields. Check that any proxy accepts the same size.
 - `--max-requests` (default 256) caps connections and requests in flight; past it the server answers 503.
+- Buffered bodies can reach `--max-requests` × `--max-request-bytes` (about 64 GiB with the defaults); lower either
+  flag to fit the host.
 - `GET /health` returns 200 while the server is up.
 
 | Code | When |

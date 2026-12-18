@@ -119,7 +119,7 @@ def test_save_and_search_keep_memory_serves_contract_per_owner_and_store(serve, 
     assert "input limit" in call(client, "s1", A, "search", query="x" * 1001)
 
 
-def test_a_pdf_upload_replaces_every_page_of_that_filename(serve):
+def test_a_pdf_upload_replaces_every_row_of_that_filename(serve):
     client = serve()
     call(client, "s1", A, "save", text="page notes", key="a.pdf#notes")
     call(client, "s1", A, "save", text="page notes", key="a.pdf")
@@ -162,6 +162,8 @@ def test_requests_are_checked_before_the_body_is_read(serve):
         serve(max_request_bytes=0)
     with pytest.raises(ValueError, match="should match pattern"):
         serve(open_owner="../escape")
+    with pytest.raises(ValueError, match="at least 1 character"):
+        Access(tokens={"": "alice"})
 
 
 def test_an_open_server_maps_requests_without_a_token_to_one_owner(serve):
