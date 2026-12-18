@@ -784,6 +784,19 @@ A fact longer than the embedding model's input limit, or a query longer than `Em
 
 To use memory from Python, call `nemo_retriever.memory.open_memory(uri, EmbedParams())`. It returns a `Memory` with the same `save(text, key=None)` and `search(query, top_k=10)` methods. Use it in a `with` block, or call `close()`, to unload the local embedding model. On a GPU, call it under `if __name__ == "__main__":`, because the local model starts a worker process.
 
+## Always-on server (experimental) { #always-on-server }
+
+The always-on server is an experimental, single-GPU server. It keeps the default PDF extraction graph and the embedding model loaded, and many agent sessions share it over MCP. Use it when sessions also add PDFs. For text-only memory, use [agent memory](#agent-memory). To start it, run the following command.
+
+```bash
+echo '{"<token>": "<owner>"}' > tokens.json
+retriever always-on serve ./stores tokens.json --port 8080
+```
+
+Each store is its own MCP server at `http://HOST:PORT/v1/stores/STORE/mcp`, and each request needs a bearer token from `tokens.json`. The `save` and `search` tools take the same arguments and return the same results as `retriever memory serve`. The `add_pdf` tool takes `filename` and base64 `data_b64`, extracts the PDF, and saves each extracted element (page text, table or chart) as `filename#N`. To add a folder of PDFs to a store, run `retriever always-on add STORE ./pdfs/*.pdf`.
+
+The server listens on `127.0.0.1` by default. For limits, status codes, and known gaps, refer to the [always-on server README](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/src/nemo_retriever/always_on/README.md).
+
 ## Persisted graphs are trusted configuration { #persisted-graphs-are-trusted-configuration }
 
 Graph loading imports operator classes and invokes their constructors. Load graph JSON only from trusted sources; do not expose graph payloads, callable references, or class names as model- or user-controlled agent tools.
