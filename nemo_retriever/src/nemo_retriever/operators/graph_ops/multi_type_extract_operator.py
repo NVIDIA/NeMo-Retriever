@@ -548,6 +548,10 @@ class _MultiTypeExtractBase(AbstractOperator):
         """
         cfg = self._split_config.get(key)
         if isinstance(cfg, TextChunkParams):
+            if key == "html" and self.html_params.extractor is not None and getattr(cfg, "extractor", None) is None:
+                # Keep the configured HTML extractor when split_config only overrides chunk sizes.
+                fields = {**cfg.model_dump(), "extractor": self.html_params.extractor}
+                return HtmlChunkParams(**fields)
             return cfg
         if key == "text":
             return self.text_params
