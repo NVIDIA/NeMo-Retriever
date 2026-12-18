@@ -35,12 +35,13 @@ an agent switches by changing only the URL. This server also caps argument lengt
 | Tool | Arguments | Returns |
 |---|---|---|
 | `save` | `text` (at most 32,768 characters), optional `key` (at most 256) | `{"key"}`. The same key replaces the fact. Without a key, the text's hash is the key. |
-| `search` | `query` (at most 8,192 characters), `top_k` (default 10, clamped to 1–20) | Hits (`key`, `text`, `saved_at`, `seq`, `distance`), nearest first. Among hits that disagree, the larger `seq` is newer. |
-| `add_pdf` | `filename` (at most 256 characters), `data_b64` | Row keys `filename#0`, `filename#1`, ..., one per extracted element (page text, table, chart), searchable when it returns. |
+| `search` | `query` (at most 8,192 characters), `top_k` (default 10, clamped to 1–20) | Hits (`key`, `text`, `saved_at`, `seq`, `distance`), nearest first. Among hits that disagree, the one with the later `saved_at`, then the higher `seq`, is newer. |
+| `add_pdf` | `filename` (at most 256 characters), `data_b64` | Row keys `filename#N`, numbered by extracted element (page text, table, chart), searchable when it returns. An element with no embedding is skipped, so the numbers can have gaps. |
 
 Uploading a PDF again with the same filename replaces all of its `filename#N` rows in one write, so a search sees
 either the old version or the new one. A PDF that is unreadable, or from which no page could be extracted, is
-rejected and leaves the store unchanged.
+rejected and leaves the store unchanged. Don't `save` keys of the form `<filename>#<number>`: a later `add_pdf` of that
+filename deletes them.
 
 To extract a folder of PDFs into a store, one `add_pdf` call per file:
 
@@ -60,7 +61,7 @@ retriever always-on add reports ./pdfs/*.pdf --concurrency 8
 - `--max-requests` (default 256) caps connections and requests in flight; past it the server answers 503.
 - Buffered bodies can reach `--max-requests` × `--max-request-bytes` (about 64 GiB with the defaults); lower either
   flag to fit the host.
-- `GET /health` returns 200 while the server is up.
+- `GET /health` returns 200 while the server is up and below `--max-requests`, and 503 when it is saturated.
 
 | Code | When |
 |---|---|

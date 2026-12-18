@@ -62,7 +62,7 @@ class Access(BaseModel):
         description="Bearer token to owner. An owner's stores live under root/owner."
     )
     open_owner: Name | None = Field(None, description="Owner for requests with no Authorization header.")
-    max_request_bytes: PositiveInt = Field(256 << 20, description="Largest body: a 190 MB PDF after base64.")
+    max_request_bytes: PositiveInt = Field(256 << 20, description="Largest body: a 190 MiB PDF after base64.")
 
 
 class Hit(BaseModel):
@@ -201,7 +201,7 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
     async def search(query: Query, top_k: int = 10) -> list[Hit]:
         """Search the saved facts for ones relevant to the query, best first. Lower distance is closer.
 
-        top_k is at most 20. When hits disagree, the one with the later saved_at, then the higher seq, is newer.
+        top_k is clamped to 1-20. When hits disagree, the one with the later saved_at, then the higher seq, is newer.
         """
         (vector,) = await graph.embed([query], "queries")
         return await stores.search(*where(), _whole(vector, "query"), max(1, min(top_k, 20)))
