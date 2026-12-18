@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import pickle
+import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -163,39 +165,36 @@ class IngestVdbOperator(AbstractOperator):
         return bool(getattr(self._vdb, "supports_stream_ingest", False))
 
     @nvtx.annotate("nrl.batch::pipeline.terminal_stream", color="blue")
-    def _stream_ingest(self, batches: Iterable[pd.DataFrame]) -> int:
+    def _stream_ingest(self, batches: Iterable[pd.DataFrame], *, prepare: bool = False) -> int:
         """Write one backend stream and return the number of canonical records submitted."""
 
         if not self._supports_stream_ingest():
             raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not implement stream_ingest()")
 
-        records: Iterable[dict[str, Any]] = _iter_client_vdb_records(
-            _iter_batch_rows(batches),
-            embedding_column=self._embedding_column,
-        )
-        if self._sidecar_spec is not None and self._sidecar_lookup is not None:
-            undecorated_records = records
+        records = _iter_client_vdb_records(_iter_batch_rows(batches), embedding_column=self._embedding_column)
+        if not prepare:
+            return self._write_stream(records)
 
-            def with_sidecar() -> Iterator[dict[str, Any]]:
-                for record in undecorated_records:
-                    yield _apply_sidecar_metadata_to_client_record(
-                        record,
-                        lookup=self._sidecar_lookup,
-                        meta_fields=self._sidecar_spec["meta_fields"],
-                        join_key=self._sidecar_spec["meta_join_key"],
-                    )
+        # Local LanceDB locks the table before consuming the stream. Finish the graph
+        # outside that lock. Only replay canonical records we wrote to this private file.
+        with tempfile.SpooledTemporaryFile(max_size=8 << 20) as spool:
+            count = 0
+            for record in records:
+                pickle.dump(record, spool, protocol=pickle.HIGHEST_PROTOCOL)
+                count += 1
+            spool.seek(0)
+            return self._write_stream(pickle.load(spool) for _ in range(count))
 
-            records = with_sidecar()
-
-        record_stream = records
+    def _write_stream(self, records: Iterable[dict[str, Any]]) -> int:
+        decorate = self._sidecar_decorator()
         exhausted = False
         submitted_records = 0
 
         def required_records() -> Iterator[dict[str, Any]]:
             nonlocal exhausted, submitted_records
-            for record in record_stream:
+            for record in records:
                 submitted_records += 1
-                yield record
+                yield decorate(record) if decorate else record
             exhausted = True
 
         self._vdb.stream_ingest(required_records())

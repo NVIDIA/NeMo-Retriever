@@ -67,11 +67,16 @@ def inspect_existing_lancedb_mode(uri: str, table_name: str) -> ResolvedIngestIn
     """Return the mode of an existing table, or ``None`` when absent."""
     import lancedb  # type: ignore
 
-    db = lancedb.connect(uri)
-    if table_name not in db.list_tables().tables:
-        return None
+    from nemo_retriever.common.vdb.lancedb import _is_missing_lancedb_table_error
 
-    table = db.open_table(table_name)
+    db = lancedb.connect(uri)
+    try:
+        table = db.open_table(table_name)
+    except ValueError as exc:
+        # A concurrent append can list a table before its first version is committed.
+        if _is_missing_lancedb_table_error(exc):
+            return None
+        raise
     capabilities = inspect_lancedb_table_object(table)
     if capabilities.retrieval_mode == "unknown":
         raise ValueError(
