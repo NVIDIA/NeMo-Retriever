@@ -109,12 +109,14 @@ class Stores:
             table.optimize(cleanup_older_than=timedelta(minutes=1))  # readers keep a minute-old version
 
     async def write(self, owner: str, store: str, rows: list[Row], document: str | None = None) -> list[str]:
-        """Upsert rows by key and return their keys; a ``document`` also loses its pages that are not in rows."""
+        """Upsert rows by key and return their keys; a ``document`` also loses its rows that are not in ``rows``."""
         async with self._locks[owner, store]:
             await asyncio.to_thread(self._write, owner, store, rows, document)
         return [key for key, _, _ in rows]
 
     def _search(self, owner: str, store: str, vector: np.ndarray, top_k: int) -> list[dict[str, object]]:
+        if (owner, store) not in self._tables and not (self._root / owner / f"{store}.lance").exists():
+            return []  # a search must not create the store
         query = self._table(owner, store).search(vector).select(["key", "text", "saved_at", "seq", "_distance"])
         return query.limit(top_k).to_list()
 
@@ -179,9 +181,10 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
 
     @mcp.tool
     async def add_pdf(filename: Key, data_b64: str) -> list[str]:
-        """Extract a base64 PDF and save each page as filename#0, filename#1, ...; returns the page keys.
+        """Extract a base64 PDF and save each extracted element (page text, table, chart, ...) as filename#0,
+        filename#1, ...; returns those row keys.
 
-        Uploading the same filename again replaces every page of the earlier upload.
+        Uploading the same filename again replaces every row of the earlier upload.
         """
         data = await asyncio.to_thread(_decode, filename, data_b64)
         frame = await graph.run(pd.DataFrame({"bytes": [data], "path": [filename]}))
@@ -193,13 +196,13 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
         return await stores.write(*where(), rows, filename)
 
     @mcp.tool(annotations={"readOnlyHint": True})
-    async def search(query: Query, top_k: Annotated[int, Field(ge=1)] = 10) -> list[Hit]:
+    async def search(query: Query, top_k: int = 10) -> list[Hit]:
         """Search the saved facts for ones relevant to the query, best first. Lower distance is closer.
 
         top_k is at most 20. When hits disagree, the one with the later saved_at, then the higher seq, is newer.
         """
         (vector,) = await graph.embed([query], "queries")
-        return await stores.search(*where(), _whole(vector, "query"), min(top_k, 20))
+        return await stores.search(*where(), _whole(vector, "query"), max(1, min(top_k, 20)))
 
     return mcp
 
@@ -249,7 +252,7 @@ def create_app(graph: Live, root: Path, access: Access) -> Starlette:
 
 def _bearer(tokens: dict[str, str], header: str) -> str | None:
     scheme, _, token = header.partition(" ")
-    owners = [name for known, name in tokens.items() if hmac.compare_digest(token, known)]
+    owners = [name for known, name in tokens.items() if hmac.compare_digest(token.encode(), known.encode())]
     return owners[0] if scheme.lower() == "bearer" and owners else None
 
 
@@ -286,7 +289,7 @@ def main(  # noqa: PLR0913, PLR0917  # one parameter per CLI option
 
 
 async def upload(url: str, store: str, files: list[Path], token: str | None, concurrency: int) -> list[str]:
-    """Add each PDF with its own ``add_pdf`` call, ``concurrency`` at a time; returns the page keys."""
+    """Add each PDF with its own ``add_pdf`` call, ``concurrency`` at a time; returns the row keys."""
     if concurrency < 1 or len({path.name for path in files}) < len(files):
         msg = "concurrency must be positive, and the files' names unique: a store keys pages by filename."
         raise ValueError(msg)
@@ -313,7 +316,7 @@ def add_cli(
     token: Annotated[str | None, typer.Option(envvar="NRL_ALWAYS_ON_TOKEN", help="None for --open-owner.")] = None,
     concurrency: Annotated[int, typer.Option(min=1, help="PDFs in flight at once.")] = 8,
 ) -> None:
-    """Extract and save PDFs into STORE on a running server; prints the saved page keys."""
+    """Extract and save PDFs into STORE on a running server; prints the saved row keys."""
     for key in asyncio.run(upload(url, store, files, token, concurrency)):
         typer.echo(key)
 

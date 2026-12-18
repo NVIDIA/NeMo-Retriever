@@ -99,7 +99,7 @@ def keys(client, store="s1", headers=A, query="page"):
     return [h["key"] for h in call(client, store, headers, "search", query=query, top_k=20)["result"]]
 
 
-def test_save_and_search_keep_memory_serves_contract_per_owner_and_store(serve):
+def test_save_and_search_keep_memory_serves_contract_per_owner_and_store(serve, tmp_path):
     client = serve()
     assert call(client, "s1", A, "save", text="the cat sat on the mat") == call(
         client, "s1", A, "save", text="the cat sat on the mat"
@@ -112,6 +112,9 @@ def test_save_and_search_keep_memory_serves_contract_per_owner_and_store(serve):
     assert [h["text"] for h in hits] == ["ticket owner is bob", "the cat sat on the mat"]
     assert {"key", "text", "saved_at", "seq", "distance"} <= hits[0].keys() and hits[0]["seq"] > hits[1]["seq"]
     assert keys(client, headers=B) == ["b"]
+    assert len(call(client, "s1", A, "search", query="ticket owner", top_k=0)["result"]) == 1
+    assert call(client, "unsaved", A, "search", query="ticket owner")["result"] == []
+    assert not (tmp_path / "alice" / "unsaved.lance").exists()
     assert "input limit" in call(client, "s1", A, "save", text="x" * 1001)
     assert "input limit" in call(client, "s1", A, "search", query="x" * 1001)
 
@@ -148,6 +151,9 @@ def test_requests_are_checked_before_the_body_is_read(serve):
     body = b"x" * 9000
     assert client.post("/v1/stores/s1/mcp", content=body).status_code == 401
     assert client.post("/v1/stores/s1/mcp", headers={"authorization": "Bearer nope"}, content=body).status_code == 401
+    assert (
+        client.post("/v1/stores/s1/mcp", headers={"authorization": "Bearer \xe9".encode("latin-1")}).status_code == 401
+    )
     assert client.post("/v1/stores/bad.name/mcp", headers=A, json=INIT).status_code == 422
     assert client.post("/v1/stores/s1/mcp", headers=A, content=body).status_code == 413
     assert client.post("/v1/stores/s1/mcp", headers=A, content=iter([body[:10]])).status_code == 413

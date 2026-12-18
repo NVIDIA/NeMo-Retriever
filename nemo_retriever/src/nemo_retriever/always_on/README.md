@@ -15,7 +15,7 @@ keeps the extraction models resident.
   batch mode uses (`plan_pdf_stages`). Each actor constructs NRL's operator once.
 - **Continuous batching at every stage.** A free actor slot takes rows waiting at that stage, round-robin across
   requests, up to the stage's batch size, so rows from many sessions share one call and a large document cannot
-  hold a small one behind all of its pages. A failed call is retried one request at a time, so a bad document
+  hold a small one behind all of its pages. A failed call is retried one item at a time, so a bad document
   fails only its own request.
 - **Text skips extraction** and goes straight to the embed stage's actors.
 - **Storage** (`server.py`): one LanceDB table per (owner, store), upserted by key and compacted every 100 writes.
@@ -36,7 +36,7 @@ an agent switches by changing only the URL.
 |---|---|---|
 | `save` | `text`, optional `key` | `{"key"}`. The same key replaces the fact. Without a key, the text's hash is the key. |
 | `search` | `query`, `top_k` (default 10, at most 20) | Hits (`key`, `text`, `saved_at`, `seq`, `distance`), nearest first. Among hits that disagree, the larger `seq` is newer. |
-| `add_pdf` | `filename`, `data_b64` | Page keys `filename#0`, `filename#1`, ..., searchable when it returns. |
+| `add_pdf` | `filename`, `data_b64` | Row keys `filename#0`, `filename#1`, ..., one per extracted element (page text, table, chart), searchable when it returns. |
 
 Uploading a PDF again with the same filename replaces all of its `filename#N` rows in one write, so a search sees
 either the old version or the new one. A PDF that is unreadable, or from which no page could be extracted, is
@@ -67,7 +67,7 @@ retriever always-on add reports ./pdfs/*.pdf --concurrency 8
 | `422` | A store name that does not match `^[A-Za-z0-9_-]{1,64}$`. |
 | `503` | Over `--max-requests`. |
 
-A data root keeps the embedding model it was built with; the server refuses to start on it with another model.
+A data root keeps the embedding model it was built with; the server loads its models, then exits instead of serving it with another model.
 
 A `save` text or `search` query longer than the embedding model's input limit returns a tool error instead of being
 truncated, as in `retriever memory serve`.
@@ -78,4 +78,4 @@ truncated, as in `retriever memory serve`.
 - A document that crashes an actor process makes Ray restart it and reload that stage's model, so repeated
   crashing uploads slow every session down.
 - Pages that fail extraction are dropped from the document's rows without being reported.
-- A small PDF arriving during a very large upload can wait about 4.5–5 seconds.
+- A small PDF arriving during a very large upload can wait several seconds to become searchable.

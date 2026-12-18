@@ -793,7 +793,7 @@ echo '{"<token>": "<owner>"}' > tokens.json
 retriever always-on serve ./stores tokens.json --port 8080
 ```
 
-Each store is its own MCP server at `http://HOST:PORT/v1/stores/STORE/mcp`, and each request needs a bearer token from `tokens.json`. The `save` and `search` tools take the same arguments and return the same results as `retriever memory serve`. The `add_pdf` tool takes `filename` and base64 `data_b64`, extracts the PDF, and saves each page as `filename#N`. To add a folder of PDFs to a store, run `retriever always-on add STORE ./pdfs/*.pdf`.
+Each store is its own MCP server at `http://HOST:PORT/v1/stores/STORE/mcp`, and each request needs a bearer token from `tokens.json`. The `save` and `search` tools take the same arguments and return the same results as `retriever memory serve`. The `add_pdf` tool takes `filename` and base64 `data_b64`, extracts the PDF, and saves each extracted element (page text, table or chart) as `filename#N`. To add a folder of PDFs to a store, run `retriever always-on add STORE ./pdfs/*.pdf`.
 
 The server listens on `127.0.0.1` by default. For limits, status codes, and known gaps, refer to the [always-on server README](https://github.com/NVIDIA/NeMo-Retriever/blob/main/nemo_retriever/src/nemo_retriever/always_on/README.md).
 
