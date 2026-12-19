@@ -66,8 +66,9 @@ def _pdf(pages):
 def serve(tmp_path: Path):
     running = []
 
-    def start(graph=None, **limits):
-        app = create_app(graph or FakeGraph(), tmp_path, Access(tokens={"tokA": "alice", "tokB": "bob"}, **limits))
+    def start(graph=None, pdfs=True, **limits):
+        access = Access(tokens={"tokA": "alice", "tokB": "bob"}, **limits)
+        app = create_app(graph or FakeGraph(), tmp_path, access, pdfs=pdfs)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -117,6 +118,16 @@ def test_save_and_search_keep_memory_serves_contract_per_owner_and_store(serve, 
     assert not (tmp_path / "alice" / "unsaved.lance").exists()
     assert "input limit" in call(client, "s1", A, "save", text="x" * 1001)
     assert "input limit" in call(client, "s1", A, "search", query="x" * 1001)
+
+
+def test_a_text_only_server_offers_memory_serves_tools(serve):
+    async def tools(client):
+        url = f"{str(client.base_url).rstrip('/')}/v1/stores/s1/mcp"
+        async with Client(StreamableHttpTransport(url, headers=A)) as session:
+            return sorted(tool.name for tool in await session.list_tools())
+
+    assert asyncio.run(tools(serve(pdfs=False))) == ["save", "search"]
+    assert asyncio.run(tools(serve())) == ["add_pdf", "save", "search"]
 
 
 def test_a_pdf_upload_replaces_every_row_of_that_filename(serve):

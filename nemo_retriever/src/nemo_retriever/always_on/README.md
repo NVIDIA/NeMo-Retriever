@@ -32,6 +32,9 @@ Each store is its own MCP server at `/v1/stores/{store}/mcp` (streamable HTTP, s
 bearer token. `save` and `search` take the same arguments and return the same shapes as `retriever memory serve`, so
 an agent switches by changing only the URL. This server also caps argument lengths, as listed below.
 
+With `--text-only`, the server loads only the embedder and offers only `save` and `search`. It still batches
+every session's text on the embed stage's resident actors.
+
 | Tool | Arguments | Returns |
 |---|---|---|
 | `save` | `text` (at most 32,768 characters), optional `key` (at most 256) | `{"key"}`. The same key replaces the fact. Without a key, the text's hash is the key. |

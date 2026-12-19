@@ -160,7 +160,7 @@ def _check_model(root: Path, model: str) -> None:
         record.write_text(json.dumps({"model": model}))
 
 
-def _mcp(graph: Live, stores: Stores) -> FastMCP:
+def _mcp(graph: Live, stores: Stores, pdfs: bool) -> FastMCP:
     """``save`` and ``search`` keep ``retriever memory serve``'s contract, so an agent can switch by URL alone."""
     mcp = FastMCP("nemo-retriever-always-on")
 
@@ -181,7 +181,6 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
         await stores.write(*where(), [(key, text, _whole(vector, "text"))])
         return {"key": key}
 
-    @mcp.tool
     async def add_pdf(filename: Key, data_b64: str) -> list[str]:
         """Extract a base64 PDF and save each extracted element (page text, table, chart, ...) as filename#0,
         filename#1, ...; returns those row keys.
@@ -197,6 +196,9 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
             raise ValueError(msg)
         return await stores.write(*where(), rows, filename)
 
+    if pdfs:
+        mcp.tool(add_pdf)
+
     @mcp.tool(annotations={"readOnlyHint": True})
     async def search(query: Query, top_k: int = 10) -> list[Hit]:
         """Search the saved facts for ones relevant to the query, best first. Lower distance is closer.
@@ -209,13 +211,15 @@ def _mcp(graph: Live, stores: Stores) -> FastMCP:
     return mcp
 
 
-def create_app(graph: Live, root: Path, access: Access) -> Starlette:
+def create_app(graph: Live, root: Path, access: Access, pdfs: bool = True) -> Starlette:
     """An MCP server per store at ``/v1/stores/{store}/mcp``, with each owner's stores under ``root / owner``.
+
+    Without ``pdfs``, the server offers only ``save`` and ``search``.
 
     Raises ValueError for a ``root`` whose vectors came from another embedding model.
     """
     _check_model(root, graph.model)
-    mcp = _mcp(graph, Stores(root, graph.dim)).http_app(path="/mcp", stateless_http=True, json_response=True)
+    mcp = _mcp(graph, Stores(root, graph.dim), pdfs).http_app(path="/mcp", stateless_http=True, json_response=True)
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
@@ -271,20 +275,23 @@ def main(  # noqa: PLR0913, PLR0917  # one parameter per CLI option
     max_requests: Annotated[int, typer.Option(min=1)] = 256,
     max_request_bytes: int = 256 << 20,
     open_owner: str | None = None,
+    text_only: bool = False,
 ) -> None:
     """Serve stores under ROOT to the bearer tokens in TOKENS, a JSON file of {"<token>": "<owner>"}.
 
     Past --max-requests connections and requests in flight, new ones get 503. --embed-model is a Hugging Face id;
     NRL's default if omitted. With --open-owner, requests without an Authorization header act as that owner: only
-    for a server that just one private network can reach.
+    for a server that just one private network can reach. --text-only loads only the embedder and serves save and
+    search, without add_pdf.
     """
     ensure_local_ray_runtime()
     owners = json.loads(tokens.read_text())
     access = Access(tokens=owners, open_owner=open_owner, max_request_bytes=max_request_bytes)
-    graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model)))
+    plans = plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model))
+    graph = Live(plans[-1:] if text_only else plans)  # the last stage is the embedder
     try:
         # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
-        app_ = create_app(graph, root, access)
+        app_ = create_app(graph, root, access, pdfs=not text_only)
         uvicorn.run(app_, host=host, port=port, timeout_keep_alive=75, limit_concurrency=max_requests)
     finally:
         graph.close()
