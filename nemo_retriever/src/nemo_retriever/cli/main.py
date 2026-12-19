@@ -29,6 +29,7 @@ app.add_typer(query_app, name="query")
 # not standalone workflows.
 _LAZY_SUBAPPS: list[tuple[str, str, str, bool]] = [
     ("memory", "nemo_retriever.memory", "app", False),
+    ("always-on", "nemo_retriever.always_on.server", "app", False),
     ("eval", "nemo_retriever.tools.evaluation.cli", "app", True),
     ("benchmark", "nemo_retriever.tools.benchmark", "app", True),
     ("skill-eval", "nemo_retriever.tools.skill_eval", "app", True),
