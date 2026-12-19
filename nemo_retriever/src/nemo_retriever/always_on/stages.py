@@ -255,8 +255,10 @@ def _start(plan: StagePlan) -> list[ActorHandle[_Actor]]:
     ]
 
 
-def plan_pdf_stages(extract_params: ExtractParams, embed_params: EmbedParams) -> list[StagePlan]:
-    """The default PDF graph, sized by batch mode's planner."""
+def plan_pdf_stages(
+    extract_params: ExtractParams, embed_params: EmbedParams, embed_only: bool = False
+) -> list[StagePlan]:
+    """The default PDF graph, sized by batch mode's planner; with ``embed_only``, just its last stage, the embedder."""
     extract_params = (
         resolve_effective_extract_params(extract_params, caption_params=None, dedup_params=None, store_params=None)
         or extract_params
@@ -271,6 +273,7 @@ def plan_pdf_stages(extract_params: ExtractParams, embed_params: EmbedParams) ->
         auto_concurrency_nodes=default_concurrency_node_names(extract_params, embed_params, None, None),
     )
     nodes = RayDataExecutor._linearize(resolve_graph(graph, cluster))
+    nodes = nodes[-1:] if embed_only else nodes  # checked alone, so a host too small for extraction still serves text
     gpus = cluster.total_gpu_count()
     executor._preflight_resources(nodes, cluster.total_cpu_count(), gpus)
     overrides = {node.name: executor._node_overrides.get(node.name, {}) for node in nodes}

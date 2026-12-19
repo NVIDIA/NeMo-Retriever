@@ -287,8 +287,7 @@ def main(  # noqa: PLR0913, PLR0917  # one parameter per CLI option
     ensure_local_ray_runtime()
     owners = json.loads(tokens.read_text())
     access = Access(tokens=owners, open_owner=open_owner, max_request_bytes=max_request_bytes)
-    plans = plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model))
-    graph = Live(plans[-1:] if text_only else plans)  # the last stage is the embedder
+    graph = Live(plan_pdf_stages(ExtractParams(), EmbedParams(model_name=embed_model), embed_only=text_only))
     try:
         # uvicorn's 5 s keep-alive drops idle connections whose next request a busy loop has not read yet.
         app_ = create_app(graph, root, access, pdfs=not text_only)
