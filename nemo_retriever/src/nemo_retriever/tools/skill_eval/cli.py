@@ -18,8 +18,7 @@ from typing import Any, Optional
 import typer
 import yaml
 
-from nemo_retriever.harness.artifacts import create_session_dir, last_commit
-from nemo_retriever.harness.config import REPO_ROOT
+from nemo_retriever.tools.skill_eval.artifacts import create_session_dir, last_commit
 from nemo_retriever.tools.skill_eval.dataset import DatasetEntry, load_config, load_eval_manifest
 from nemo_retriever.tools.skill_eval.report import overall_recall, write_summary
 from nemo_retriever.tools.skill_eval.runner import (
@@ -41,6 +40,8 @@ from nemo_retriever.tools.skill_eval.runner import (
 DEFAULT_ORDER = ("c1_base", "c2_retriever", "c3_retriever_skill")
 
 app = typer.Typer(help="Benchmark coding agents with vs. without the /nemo-retriever skill on a folder of PDFs.")
+REPO_ROOT = Path(__file__).resolve().parents[5]
+
 logger = logging.getLogger(__name__)
 
 
@@ -117,7 +118,7 @@ def _build_judge(cfg: dict) -> Optional[Any]:
     if api_base:
         _preflight_judge_endpoint(str(api_base))
     judge_kwargs: dict[str, Any] = {
-        "model": str(judge_cfg.get("model", "nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1.5")),
+        "model": str(judge_cfg.get("model", "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b")),
         "api_base": api_base,
         "api_key": api_key,
     }

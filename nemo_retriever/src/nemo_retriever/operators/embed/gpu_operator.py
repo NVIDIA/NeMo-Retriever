@@ -6,8 +6,13 @@
 
 from __future__ import annotations
 
+import threading
+from contextlib import nullcontext
 from typing import Any
 
+import nvtx
+
+from nemo_retriever.common import nvtx_layers
 from nemo_retriever.common.params import EmbedParams
 from nemo_retriever.models.inference.embedding_input import ensure_embedding_input_policy_for_batch
 from nemo_retriever.models.inference.runtime import embed_text_main_text_embed
@@ -20,8 +25,13 @@ from nemo_retriever.operators.gpu_operator import GPUOperator
 class _BatchEmbedActor(AbstractOperator, GPUOperator):
     """Graph embedding actor that loads a local embedder or calls a remote endpoint."""
 
+    # Ray UDF threads per actor, so batches prepare on the CPU while others wait on the engine.
+    UDF_THREADS = 4
+
+    @nvtx.annotate("nrl.batch::embedding.startup", color="blue")
     def __init__(self, params: EmbedParams) -> None:
         super().__init__()
+        nvtx_layers.install()
         import warnings
 
         warnings.filterwarnings(
@@ -31,6 +41,7 @@ class _BatchEmbedActor(AbstractOperator, GPUOperator):
         )
 
         self._params = params
+        self._serial = threading.Lock()
         self._kwargs = build_embed_kwargs(params)
 
         endpoint = (self._kwargs.get("embedding_endpoint") or self._kwargs.get("embed_invoke_url") or "").strip()
@@ -55,13 +66,19 @@ class _BatchEmbedActor(AbstractOperator, GPUOperator):
             return
 
         self._model = local_spec.create()
+        self._model._ensure_loaded()
 
     def preprocess(self, data: Any, **kwargs: Any) -> Any:
         return data
 
+    @nvtx.annotate("nrl.batch::embedding.batch", color="blue")
     def process(self, data: Any, **kwargs: Any) -> Any:
-        ensure_embedding_input_policy_for_batch(self._kwargs, data)
-        return embed_text_main_text_embed(data, model=self._model, **self._kwargs)
+        concurrent = getattr(self._model, "supports_concurrent_calls", False)
+        with nullcontext() if concurrent else self._serial:
+            with nvtx_layers.span("NRL", "admission_policy"):
+                ensure_embedding_input_policy_for_batch(self._kwargs, data)
+            with nvtx_layers.span("NRL", "actor_call"):
+                return embed_text_main_text_embed(data, model=self._model, **self._kwargs)
 
     def postprocess(self, data: Any, **kwargs: Any) -> Any:
         return data

@@ -263,6 +263,20 @@ class TestVllmStartupDefaults:
 
         assert os.environ["VLLM_DEEP_GEMM_WARMUP"] == "full"
 
+    def test_flashinfer_sampler_defaults_off(self, monkeypatch):
+        monkeypatch.delenv("VLLM_USE_FLASHINFER_SAMPLER", raising=False)
+
+        apply_vllm_startup_defaults()
+
+        assert os.environ["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
+
+    def test_flashinfer_sampler_respects_user_override(self, monkeypatch):
+        monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "1")
+
+        apply_vllm_startup_defaults()
+
+        assert os.environ["VLLM_USE_FLASHINFER_SAMPLER"] == "1"
+
     def test_single_gpu_keeps_nvlink_collectives_untouched(self, monkeypatch):
         monkeypatch.delenv("NCCL_NVLS_ENABLE", raising=False)
         monkeypatch.delenv("TORCH_SYMM_MEM_DISABLE_MULTICAST", raising=False)
@@ -699,3 +713,283 @@ class TestVLLMEmbedderTextImage:
             result = self.embedder.embed_text_image(["text"], [b64])
         assert mock_mm.call_args.kwargs["normalize"] is False
         assert result.tolist() == [[3.0, 4.0]]
+
+
+def test_async_embed_engine_submits_each_prompt_and_keeps_prompt_order(monkeypatch):
+    pytest.importorskip("vllm", reason="vLLM not installed")
+    import asyncio
+    import threading
+
+    from vllm import PoolingParams
+    from vllm.outputs import EmbeddingRequestOutput
+    from vllm.renderers.inputs import preprocess
+
+    from nemo_retriever.models.inference.vllm import AsyncEmbedEngine
+
+    submitted = []
+
+    class _Renderer:
+        default_cmpl_tok_params = SimpleNamespace(with_kwargs=lambda **kwargs: kwargs)
+
+        def render_cmpl(self, prompts, tok_params):
+            assert tok_params == {"truncation": False}
+            return prompts
+
+    class _Engine:
+        renderer = _Renderer()
+        model_config = object()
+
+        async def encode(self, engine_input, params, request_id):
+            submitted.append((engine_input, params.task, request_id))
+            # Later prompts finish first; outputs must still follow prompt order.
+            await asyncio.sleep(0.01 * (3 - engine_input))
+            yield f"out-{engine_input}"
+
+    monkeypatch.setattr(preprocess, "parse_model_prompt", lambda _config, prompt: prompt)
+    monkeypatch.setattr(EmbeddingRequestOutput, "from_base", staticmethod(lambda output: output))
+    engine = AsyncEmbedEngine.__new__(AsyncEmbedEngine)
+    engine._loop = asyncio.new_event_loop()
+    threading.Thread(target=engine._loop.run_forever, daemon=True).start()
+    engine.engine = _Engine()
+    engine._ids = iter(range(10))
+    try:
+        outputs = engine.embed([0, 1, 2], pooling_params=PoolingParams(), tokenization_kwargs={"truncation": False})
+    finally:
+        engine._loop.call_soon_threadsafe(engine._loop.stop)
+
+    assert outputs == ["out-0", "out-1", "out-2"]
+    assert sorted(item[0] for item in submitted) == [0, 1, 2]
+    assert {item[1] for item in submitted} == {"embed"}
+    assert len({item[2] for item in submitted}) == 3
+
+
+def test_async_embed_engine_cancels_other_prompts_when_one_fails(monkeypatch) -> None:
+    import asyncio
+    import itertools
+    import threading
+
+    pytest.importorskip("vllm")
+    import vllm.renderers.inputs.preprocess as preprocess
+
+    monkeypatch.setattr(preprocess, "parse_model_prompt", lambda _config, prompt: prompt)
+    cancelled = []
+
+    async def encode(prompt, _params, _request_id):
+        if prompt == "bad":
+            await asyncio.sleep(0.01)
+            raise ValueError("bad prompt")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(prompt)
+            raise
+        yield None
+
+    renderer = SimpleNamespace(
+        default_cmpl_tok_params=SimpleNamespace(with_kwargs=lambda **_: None),
+        render_cmpl=lambda prompts, _params: prompts,
+    )
+    engine = vllm_inference.AsyncEmbedEngine.__new__(vllm_inference.AsyncEmbedEngine)
+    engine.engine = SimpleNamespace(renderer=renderer, model_config=None, encode=encode)
+    engine._ids = itertools.count()
+    engine._loop = asyncio.new_event_loop()
+    threading.Thread(target=engine._loop.run_forever, daemon=True).start()
+    try:
+        with pytest.raises(ValueError, match="bad prompt"):
+            engine.embed(["a", "bad", "b"])
+    finally:
+        engine._loop.call_soon_threadsafe(engine._loop.stop)
+    assert sorted(cancelled) == ["a", "b"]
+
+
+@pytest.mark.parametrize("explicit_shutdown", [True, False])
+def test_async_embed_engine_closes_its_event_loop(monkeypatch, explicit_shutdown) -> None:
+    import gc
+    import threading
+
+    pytest.importorskip("vllm")
+    import vllm.engine.arg_utils as arg_utils
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    monkeypatch.setattr(arg_utils, "AsyncEngineArgs", lambda **kwargs: kwargs)
+    monkeypatch.setattr(AsyncLLM, "from_engine_args", lambda *args, **kwargs: MagicMock())
+    before = set(threading.enumerate())
+    engine = vllm_inference.AsyncEmbedEngine(model="model")
+    (thread,) = set(threading.enumerate()) - before
+    loop = engine._loop
+
+    if explicit_shutdown:
+        engine.shutdown()
+    else:
+        del engine
+        gc.collect()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert loop.is_closed()
+
+
+def test_async_embed_engine_retries_cache_miss_with_image_and_keeps_successful_peer(monkeypatch):
+    """A cache miss rerenders only that original prompt with media attached."""
+    import asyncio
+    import itertools
+    import threading
+
+    pytest.importorskip("vllm")
+    from vllm.outputs import EmbeddingRequestOutput
+    from vllm.renderers.inputs import preprocess
+
+    monkeypatch.setattr(preprocess, "parse_model_prompt", lambda _config, prompt: prompt)
+    monkeypatch.setattr(EmbeddingRequestOutput, "from_base", staticmethod(lambda output: output))
+    prompts = [
+        {"prompt": "good", "multi_modal_data": {"image": object()}},
+        {"prompt": "recover", "multi_modal_data": {"image": object()}},
+    ]
+    rendered = []
+    submitted = []
+
+    class Renderer:
+        default_cmpl_tok_params = SimpleNamespace(with_kwargs=lambda **kwargs: kwargs)
+
+        def render_cmpl(self, values, tok_params, *, skip_mm_cache=False):
+            assert tok_params == {"truncation": False}
+            rendered.append((values[0], skip_mm_cache))
+            return [(values[0], skip_mm_cache)]
+
+    async def encode(engine_input, params, request_id):
+        prompt, bypass = engine_input
+        submitted.append((prompt["prompt"], request_id, params.task))
+        if prompt["prompt"] == "recover" and not bypass:
+            yield SimpleNamespace(
+                error=SimpleNamespace(
+                    code="multimodal_cache_miss",
+                    message="cache miss",
+                    retryable=True,
+                )
+            )
+        else:
+            # Recovery finishes before the successful peer; ordering must survive.
+            await asyncio.sleep(0.01 if prompt["prompt"] == "good" else 0)
+            yield SimpleNamespace(error=None, value=prompt["prompt"])
+
+    engine = vllm_inference.AsyncEmbedEngine.__new__(vllm_inference.AsyncEmbedEngine)
+    engine.engine = SimpleNamespace(renderer=Renderer(), model_config=None, encode=encode)
+    engine._ids = itertools.count()
+    engine._loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=engine._loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        outputs = engine.embed(prompts, tokenization_kwargs={"truncation": False})
+    finally:
+        engine._loop.call_soon_threadsafe(engine._loop.stop)
+        thread.join(timeout=5)
+        engine._loop.close()
+    assert [output.value for output in outputs] == ["good", "recover"]
+    assert [(name, task) for name, _, task in submitted].count(("good", "embed")) == 1
+    assert [(name, task) for name, _, task in submitted].count(("recover", "embed")) == 2
+    assert len({request_id for _, request_id, _ in submitted}) == 3
+    assert [(prompt["prompt"], bypass) for prompt, bypass in rendered] == [
+        ("good", False),
+        ("recover", False),
+        ("recover", True),
+    ]
+    assert all(prompt is prompts[1] for prompt, _ in rendered if prompt["prompt"] == "recover")
+
+
+@pytest.mark.parametrize(
+    "code,retryable,expected_attempts",
+    [("multimodal_cache_miss", True, 2), ("multimodal_cache_miss", False, 1), ("invalid_input", True, 1)],
+)
+def test_async_embed_engine_limits_retries_and_surfaces_structured_errors(
+    monkeypatch, code, retryable, expected_attempts
+):
+    import asyncio
+    import itertools
+    import threading
+
+    pytest.importorskip("vllm")
+    from vllm.outputs import EmbeddingRequestOutput
+    from vllm.renderers.inputs import preprocess
+
+    monkeypatch.setattr(preprocess, "parse_model_prompt", lambda _config, prompt: prompt)
+    # An errored response must never be converted into an empty embedding.
+    monkeypatch.setattr(
+        EmbeddingRequestOutput, "from_base", staticmethod(lambda _: pytest.fail("converted error output"))
+    )
+    submissions = []
+    renderer = SimpleNamespace(
+        default_cmpl_tok_params=SimpleNamespace(with_kwargs=lambda **_: None),
+        render_cmpl=lambda prompts, _params, **kwargs: prompts,
+    )
+
+    async def encode(prompt, _params, request_id):
+        submissions.append(request_id)
+        yield SimpleNamespace(error=SimpleNamespace(code=code, message="request rejected", retryable=retryable))
+
+    engine = vllm_inference.AsyncEmbedEngine.__new__(vllm_inference.AsyncEmbedEngine)
+    engine.engine = SimpleNamespace(renderer=renderer, model_config=None, encode=encode)
+    engine._ids = itertools.count()
+    engine._loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=engine._loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(RuntimeError, match=code) as exc_info:
+            engine.embed(["bad"])
+    finally:
+        engine._loop.call_soon_threadsafe(engine._loop.stop)
+        thread.join(timeout=5)
+        engine._loop.close()
+    assert len(submissions) == len(set(submissions)) == expected_attempts
+    message = str(exc_info.value)
+    assert "Check the vLLM engine logs" in message
+    assert "report the failure with those logs" in message
+    assert ("after cache-recovery retry" in message) == (expected_attempts == 2)
+
+
+@pytest.mark.parametrize("after_cache_miss", [False, True])
+def test_async_embed_engine_rejects_no_output_before_conversion(monkeypatch, after_cache_miss):
+    """An empty stream fails clearly, including when it follows a cache miss."""
+    import asyncio
+    import itertools
+    import threading
+
+    pytest.importorskip("vllm")
+    from vllm.outputs import EmbeddingRequestOutput
+    from vllm.renderers.inputs import preprocess
+
+    monkeypatch.setattr(preprocess, "parse_model_prompt", lambda _config, prompt: prompt)
+    monkeypatch.setattr(
+        EmbeddingRequestOutput, "from_base", staticmethod(lambda _: pytest.fail("converted missing output"))
+    )
+    submissions = []
+    renderer = SimpleNamespace(
+        default_cmpl_tok_params=SimpleNamespace(with_kwargs=lambda **_: None),
+        render_cmpl=lambda prompts, _params, **kwargs: prompts,
+    )
+
+    async def encode(prompt, _params, request_id):
+        submissions.append(request_id)
+        if after_cache_miss and len(submissions) == 1:
+            yield SimpleNamespace(
+                error=SimpleNamespace(code="multimodal_cache_miss", message="cache miss", retryable=True)
+            )
+        # Otherwise, finish the async stream without yielding a response.
+
+    engine = vllm_inference.AsyncEmbedEngine.__new__(vllm_inference.AsyncEmbedEngine)
+    engine.engine = SimpleNamespace(renderer=renderer, model_config=None, encode=encode)
+    engine._ids = itertools.count()
+    engine._loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=engine._loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(RuntimeError, match="returned no output") as exc_info:
+            engine.embed(["empty"])
+    finally:
+        engine._loop.call_soon_threadsafe(engine._loop.stop)
+        thread.join(timeout=5)
+        engine._loop.close()
+    assert len(submissions) == len(set(submissions)) == 1 + int(after_cache_miss)
+    message = str(exc_info.value)
+    assert "Check the vLLM engine logs" in message
+    assert "report the failure with those logs" in message
+    assert ("after cache-recovery retry" in message) == after_cache_miss

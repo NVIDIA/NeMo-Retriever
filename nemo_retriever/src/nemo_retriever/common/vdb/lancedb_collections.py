@@ -62,6 +62,10 @@ _COLLECTIONS_TABLE = "_nrl_collections"
 _DOCUMENTS_TABLE = "_nrl_documents"
 _CATALOG_SCHEMA_VERSION = 2
 _CATALOG_SCAN_LIMIT = 100_000
+_OPTIMIZE_WRITE_THRESHOLD = 20
+_COMPACTED_FRAGMENT_ROWS = 4096
+# Every write adds table versions; a merge drops the old ones. The margin is for readers outside this store.
+_VERSION_RETENTION = timedelta(minutes=1)
 _NATIVE_SCORE_FIELDS = frozenset({"_distance", "_score"})
 _EMBEDDING_MODEL_METADATA_KEY = b"nemo_retriever.embedding_model_name"
 
@@ -344,6 +348,7 @@ class LanceDBCollectionStore:
         self._active_table_users: dict[str, int] = {}
         self._db = lancedb.connect(uri=self._uri)
         self._opened_tables: dict[str, Any] = {}
+        self._writes_since_optimize: dict[str, int] = {}
         self._ensure_catalogs()
 
     def _ensure_catalogs(self) -> None:
@@ -427,6 +432,30 @@ class LanceDBCollectionStore:
         if columns:
             query = query.select(columns)
         return query.limit(_CATALOG_SCAN_LIMIT).to_list()
+
+    def _optimize_if_due(self, table_name: str, table: Any, *, chunks: bool = False) -> None:
+        """Merge the files that single writes leave behind, once every ``_OPTIMIZE_WRITE_THRESHOLD`` writes."""
+        writes = self._writes_since_optimize.get(table_name, 0) + 1
+        if writes >= _OPTIMIZE_WRITE_THRESHOLD:
+            try:
+                table.checkout_latest()
+                if chunks:
+                    # A full file is left alone, so the work per merge does not grow with the table.
+                    dataset = table.to_lance()
+                    dataset.optimize.compact_files(target_rows_per_fragment=_COMPACTED_FRAGMENT_ROWS)
+                    with self._write_lock:
+                        # A query that holds this table may still be reading an old version.
+                        if self._active_table_users.get(table_name) == 1:
+                            dataset.cleanup_old_versions(older_than=_VERSION_RETENTION)
+                    table.checkout_latest()
+                else:
+                    table.optimize(cleanup_older_than=_VERSION_RETENTION)
+            except Exception:
+                # Keep the count so the next write retries.
+                logger.exception("LanceDB optimization failed for table %r", table_name)
+            else:
+                writes = 0
+        self._writes_since_optimize[table_name] = writes
 
     def _has_table(self, table_name: str) -> bool:
         return table_name in self._db.list_tables().tables
@@ -661,6 +690,7 @@ class LanceDBCollectionStore:
                 self._wait_for_table_users_locked(row["physical_table"])
                 self._db.drop_table(row["physical_table"], ignore_missing=True)
                 self._opened_tables.pop(row["physical_table"], None)
+                self._writes_since_optimize.pop(row["physical_table"], None)
                 row["deletion_phase"] = phase = "delete_catalog"
                 row["updated_at"] = _now()
                 self._persist_collection_row(row)
@@ -936,6 +966,8 @@ class LanceDBCollectionStore:
             elif table_exists:
                 table = table or self._db.open_table(table_name)
 
+            if rows:
+                self._optimize_if_due(table_name, table, chunks=True)
             total_rows = int(table.count_rows()) if table is not None else 0
             with self._write_lock:
                 if table is not None:
@@ -949,6 +981,8 @@ class LanceDBCollectionStore:
                     )
                     completed_row["recovery_state"] = ""
                     self._persist_document_row(completed_row)
+                    for catalog in (_DOCUMENTS_TABLE, _COLLECTIONS_TABLE):
+                        self._optimize_if_due(catalog, self._open_table(catalog))
             return CollectionWriteResult(written=len(rows), total_rows=total_rows)
         finally:
             self._release_table_user(table_name)
@@ -988,7 +1022,8 @@ class LanceDBCollectionStore:
                 str(row["document_id"])
                 for row in self._rows(
                     _DOCUMENTS_TABLE,
-                    f"scope = {_quoted(scope)} AND collection_name = {_quoted(collection_name)}",
+                    f"scope = {_quoted(scope)} AND collection_name = {_quoted(collection_name)}"
+                    " AND recovery_state = 'appending'",
                 )
                 if _is_uncommitted_initial_append(row)
             )

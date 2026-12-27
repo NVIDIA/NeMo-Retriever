@@ -21,7 +21,6 @@ import pandas as pd
 
 from nemo_retriever.common.params import build_embed_option_kwargs
 from nemo_retriever.operators.abstract_operator import AbstractOperator
-from nemo_retriever.models import VL_RERANK_MODEL
 from nemo_retriever.query.agentic_options import (
     AGENTIC_DEFAULT_CLIENT,
     agentic_llm_client_error,
@@ -186,6 +185,8 @@ class AgenticRetrievalConfig:
     reranker_endpoint: Optional[str] = None
     reranker_api_key: str = ""
     local_reranker_backend: str = "vllm"
+    rerank: bool = False
+    """Enable the default resolved reranker without specifying a model ID."""
     embed_modality: str = "text"
     llm_backend: Optional[str] = None
     llm_model: str = ""
@@ -422,9 +423,9 @@ class AgenticRetriever:
             },
             embed_kwargs=embed_kwargs,
             top_k=AGENTIC_RETRIEVER_TOP_K,
-            rerank=bool(cfg.reranker),
+            rerank=bool(cfg.rerank or cfg.reranker),
             rerank_kwargs={
-                "model_name": cfg.reranker or VL_RERANK_MODEL,
+                "model_name": cfg.reranker,
                 # NemotronRerankActor selects its remote CPU variant on
                 # ``rerank_invoke_url``; any other key silently loads a local model.
                 "rerank_invoke_url": (cfg.reranker_endpoint or "").strip() or None,
@@ -486,9 +487,9 @@ class AgenticRetriever:
         """Release the in-process agent LLM owned by this retriever.
 
         OpenAI-compatible endpoint mode is a no-op. Local vLLM mode shuts down
-        this instance's EngineCore so CLI/harness jobs can exit cleanly. Embed
+        this instance's EngineCore so CLI jobs can exit cleanly. Embed
         and rerank models stay on ``self._retriever`` and are released with the
-        process, matching dense harness BEIR behavior.
+        process.
         """
 
         with self._lock:
@@ -1061,7 +1062,7 @@ def agentic_beir_retrieve(
     Doc-id matching follows ``doc_id_field`` (BEIR semantics, applied inside the
     agent's retrieve hop), so the ranked ids align with the qrels keys produced by
     ``load_beir_dataset(..., doc_id_field=...)``. Splitting this out lets callers
-    that already hold a loaded dataset (e.g. the harness) reuse the agent's
+    that already hold a loaded dataset (e.g. batch evaluation) reuse the agent's
     retrieve+rank step without re-loading or re-implementing it.
     """
     retriever = AgenticRetriever(cfg, match_mode="pdf_page", doc_id_field=doc_id_field)

@@ -60,6 +60,33 @@ ingestor = (
 chunks = ingestor.ingest()  # pandas.DataFrame (batch and inprocess)
 ```
 
+You can fetch supported content directly from HTTP and HTTPS URLs. URL requests
+run lazily when you call `.ingest()`. Results retain the submitted URL in
+source identity fields, including after redirects.
+
+```python
+from nemo_retriever import create_ingestor
+
+urls = [
+  "https://ontheline.trincoll.edu/images/bookdown/sample-local-pdf.pdf",
+]
+
+results, failures = (
+  create_ingestor(run_mode="batch")
+  .urls(urls)
+  .extract()
+  .embed()
+  .vdb_upload()
+  .ingest(return_failures=True)
+)
+```
+
+Pass `UrlFetchParams` to `.urls()` to configure shared request headers, the
+request timeout, redirect handling, response-size limits, and concurrency.
+HTML responses use the same MarkItDown conversion as local `.html` files. Refer
+to the [Python API guide](docs/docs/extraction/nemo-retriever-api-reference.md#fetch-content-from-urls)
+for defaults and failure behavior.
+
 You can see the extracted text that represents the content of the ingested test document.
 
 ```python
@@ -162,9 +189,9 @@ https://pypi.org/project/pdfservices-sdk/
 - **Default embedding tokenizer**:
   - **Description**: Published NeMo Retriever service images pre-cache the
     revision-pinned tokenizer for the default embedding model, currently
-    [`nvidia/Nemotron-3-Embed-1B-BF16`](https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16),
+    [`nvidia/Nemotron-3.5-Embed-1B-BF16`](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16),
     so TXT and HTML splitting does not need network access at runtime. The model
-    is governed by the [OpenMDW License Agreement, version 1.1](https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16/blob/main/LICENSE)
+    is governed by the [OpenMDW License Agreement, version 1.1](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16/blob/main/LICENSE)
     and identifies the Apache License, Version 2.0, as additional information.
 
     Source builds opt in to the same pinned tokenizer cache with

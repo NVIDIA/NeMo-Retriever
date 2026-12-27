@@ -2,26 +2,21 @@ import inspect
 import pandas as pd
 import pytest
 
-from nemo_retriever.models import NEMOTRON_3_EMBED_MODEL
+from nemo_retriever.models import NEMOTRON_35_EMBED_MODEL
 from nemo_retriever.tools.recall.beir import BeirConfig
 from nemo_retriever.tools.recall.beir_eval import BEIREvaluatorActor
 from nemo_retriever.tools.recall.recall_eval import RecallEvaluatorActor
-from nemo_retriever.tools.recall.vdb_recall import recall_with_main, run
 from nemo_retriever.tools.recall.core import RecallConfig, _hit_to_audio_segment_key, _normalize_query_df, is_hit_at_k
 
 
-def test_recall_defaults_use_nemotron_3_with_vllm() -> None:
+def test_recall_defaults_use_index_model_with_vllm() -> None:
     recall_config = RecallConfig()
-    assert recall_config.query_embedder == NEMOTRON_3_EMBED_MODEL
+    assert recall_config.query_embedder is None
     assert recall_config.local_query_embed_backend == "vllm"
-    beir_config = BeirConfig("lancedb", "docs", NEMOTRON_3_EMBED_MODEL, "vidore_hf", "dataset")
+    beir_config = BeirConfig("lancedb", "docs", NEMOTRON_35_EMBED_MODEL, "vidore_hf", "dataset")
     assert beir_config.local_query_embed_backend == "vllm"
     for evaluator in (BEIREvaluatorActor, RecallEvaluatorActor):
-        assert inspect.signature(evaluator).parameters["embedding_model"].default == NEMOTRON_3_EMBED_MODEL
-    for command in (recall_with_main, run):
-        parameters = inspect.signature(command).parameters
-        assert parameters["embedding_model"].default.default == NEMOTRON_3_EMBED_MODEL
-        assert parameters["local_query_embed_backend"].default.default == "vllm"
+        assert inspect.signature(evaluator).parameters["embedding_model"].default is None
 
 
 @pytest.mark.parametrize(

@@ -184,18 +184,22 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         """Authenticate the request and attach its authorized logical scope."""
 
         path = request.url.path
-        if any(path == p or path.startswith(p.rstrip("/") + "/") for p in self._bypass):
-            request.state.authorized_scope = self._authorizer.default_scope
-            request.state.caller_fingerprint = None
-            return await call_next(request)
-
-        if path.startswith("/v1/internal/") and self._internal_api_token:
+        if path.startswith("/v1/internal/"):
             supplied = request.headers.get(_INTERNAL_TOKEN_HEADER, "").strip()
-            if not supplied or not hmac.compare_digest(supplied, self._internal_api_token):
+            if (
+                not self._internal_api_token
+                or not supplied
+                or not hmac.compare_digest(supplied, self._internal_api_token)
+            ):
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Missing or invalid internal credential."},
                 )
+            request.state.authorized_scope = self._authorizer.default_scope
+            request.state.caller_fingerprint = None
+            return await call_next(request)
+
+        if any(path == p or path.startswith(p.rstrip("/") + "/") for p in self._bypass):
             request.state.authorized_scope = self._authorizer.default_scope
             request.state.caller_fingerprint = None
             return await call_next(request)

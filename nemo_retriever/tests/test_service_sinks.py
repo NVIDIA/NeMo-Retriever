@@ -86,7 +86,7 @@ def test_vdb_upload_remote_uri_populates_spec() -> None:
     payload = ing._pipeline_payload()
     assert payload is not None
     assert payload["vdb_upload_params"]["vdb_op"] == "lancedb"
-    assert payload["vdb_upload_params"]["vdb_kwargs"] == {"lancedb_uri": "s3://corpus/lancedb"}
+    assert payload["vdb_upload_params"]["vdb_kwargs"] == {"uri": "s3://corpus/lancedb"}
     # vdb_upload doesn't enter stage_order (matches GraphIngestor behaviour).
     assert "vdb_upload" not in payload["stage_order"]
 
@@ -161,6 +161,75 @@ def test_vdb_upload_missing_uri_rejects() -> None:
     allowlist = SinkUrlAllowlist(vdb_uri_schemes=["s3://"])
     with pytest.raises(PolicyError, match="lancedb_uri"):
         allowlist.check_vdb_upload({"vdb_kwargs": {}})
+
+
+@pytest.mark.parametrize("schemes", [["s3://"], ["*"]])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"lancedb_uri": "s3://approved/db", "uri": "./protected"},
+        {"uri": "s3://approved/db", "lancedb_uri": "./protected"},
+        {"uri": "s3://approved/db", "lancedb_uri": "s3://other/db"},
+        {},
+        *[{key: value} for key in ("uri", "lancedb_uri") for value in (None, "", "  ", 42, [], {})],
+        {"lancedb_uri": "s3://approved/db", "uri": ""},
+        {"uri": "s3://approved/db", "lancedb_uri": None},
+    ],
+)
+def test_validate_rejects_ambiguous_or_missing_vdb_destination(kwargs, schemes) -> None:
+    cfg = PipelineOverridesConfig(sinks=SinksConfig(vdb_uri_schemes=schemes))
+    spec = PipelineSpec(vdb_upload_params={"vdb_op": "lancedb", "vdb_kwargs": kwargs})
+    with pytest.raises(PolicyError) as exc:
+        validate_pipeline_spec(spec, cfg.to_policy())
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize("key", ["uri", "lancedb_uri"])
+def test_validate_rejects_local_vdb_destination(key) -> None:
+    cfg = PipelineOverridesConfig(sinks=SinksConfig(vdb_uri_schemes=["s3://"]))
+    spec = PipelineSpec(vdb_upload_params={"vdb_op": "lancedb", "vdb_kwargs": {key: "./protected"}})
+    with pytest.raises(PolicyError) as exc:
+        validate_pipeline_spec(spec, cfg.to_policy())
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"uri": "s3://approved/db"},
+        {"lancedb_uri": "s3://approved/db"},
+        {"uri": "s3://approved/db", "lancedb_uri": "s3://approved/db"},
+    ],
+)
+def test_validated_vdb_destination_reaches_lancedb(kwargs) -> None:
+    from nemo_retriever.operators.vdb import IngestVdbOperator
+
+    cfg = PipelineOverridesConfig(sinks=SinksConfig(vdb_uri_schemes=["s3://"]))
+    spec = PipelineSpec(vdb_upload_params={"vdb_op": "lancedb", "vdb_kwargs": {**kwargs, "table_name": "docs"}})
+    out = validate_pipeline_spec(spec, cfg.to_policy())
+    # Validate twice to exercise canonical specs reused by service code.
+    out = validate_pipeline_spec(out, cfg.to_policy())
+    ingestor, _, has_vdb = _build_graph_ingestor_from_spec(
+        "doc.pdf", b"%PDF", base_extract={}, base_embed=None, spec=out.model_dump(exclude_none=True)
+    )
+    assert has_vdb
+    params = ingestor._vdb_upload_params
+    operator = IngestVdbOperator(vdb_op=params.vdb_op, vdb_kwargs=params.vdb_kwargs)
+    assert operator._vdb.uri == "s3://approved/db"
+    assert operator._vdb.table_name == "docs"
+
+
+def test_wildcard_vdb_policy_forwards_explicit_local_destination() -> None:
+    params = {"vdb_kwargs": {"lancedb_uri": "./explicit-db"}}
+    SinkUrlAllowlist(vdb_uri_schemes=["*"]).check_vdb_upload(params)
+    assert params["vdb_kwargs"] == {"uri": "./explicit-db"}
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"uri": ""}, {"uri": "./local", "lancedb_uri": "s3://approved/db"}])
+def test_client_rejects_invalid_vdb_destination(kwargs) -> None:
+    ing = ServiceIngestor(base_url="http://example:7670")
+    with pytest.raises(ValueError):
+        ing.vdb_upload(VdbUploadParams(vdb_op="lancedb", vdb_kwargs=kwargs))
 
 
 # ----------------------------------------------------------------------
@@ -437,6 +506,55 @@ def test_router_rejects_webhook_with_disallowed_prefix(app_with_sinks: TestClien
     )
     assert resp.status_code == 403, resp.text
     assert "prefix" in resp.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status"),
+    [
+        ({"uri": "./protected"}, 403),
+        ({"uri": "./protected", "lancedb_uri": "s3://approved/db"}, 400),
+        ({}, 400),
+        ({"uri": ""}, 400),
+        ({"uri": 42}, 400),
+    ],
+)
+def test_router_rejects_invalid_vdb_destination(app_with_sinks, captured_items, kwargs, status) -> None:
+    from .conftest import create_test_job
+
+    job_id = create_test_job(app_with_sinks)
+    resp = app_with_sinks.post(
+        f"/v1/ingest/job/{job_id}/document",
+        files={"file": ("doc.pdf", b"%PDF", "application/pdf")},
+        data={"metadata": json.dumps({"pipeline": {"vdb_upload_params": {"vdb_kwargs": kwargs}}})},
+    )
+    assert resp.status_code == status, resp.text
+    assert captured_items == []
+
+
+def test_router_forwards_canonical_vdb_destination(app_with_sinks, captured_items) -> None:
+    from .conftest import create_test_job
+
+    job_id = create_test_job(app_with_sinks)
+    resp = app_with_sinks.post(
+        f"/v1/ingest/job/{job_id}/document",
+        files={"file": ("doc.pdf", b"%PDF", "application/pdf")},
+        data={
+            "metadata": json.dumps(
+                {
+                    "pipeline": {
+                        "vdb_upload_params": {
+                            "vdb_op": "lancedb",
+                            "vdb_kwargs": {"lancedb_uri": "s3://approved/db"},
+                        }
+                    }
+                }
+            )
+        },
+    )
+    assert resp.status_code == 202, resp.text
+    _wait_for_captures(captured_items)
+    assert len(captured_items) == 1
+    assert captured_items[0].pipeline_spec["vdb_upload_params"]["vdb_kwargs"] == {"uri": "s3://approved/db"}
 
 
 def test_pipeline_config_reports_sinks(app_with_sinks: TestClient) -> None:

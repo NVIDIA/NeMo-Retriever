@@ -133,7 +133,7 @@ def test_manifest_branch_specs_resolve_default_params(monkeypatch, tmp_path) -> 
     video = tmp_path / "scene.mp4"
     audio.write_bytes(b"audio")
     video.write_bytes(b"video")
-    monkeypatch.setattr("nemo_retriever.ingestor.manifest._default_asr_params", lambda: ASRParams(segment_audio=False))
+    monkeypatch.setattr("nemo_retriever.ingestor.manifest.default_asr_params", lambda: ASRParams(segment_audio=False))
 
     branches = plan_extraction_branches(build_input_manifest([str(video), str(audio)]))
     by_family = {branch.family: branch for branch in branches}
@@ -201,11 +201,11 @@ def test_ingest_plan_auto_profile_preserves_manifest_defaults(tmp_path) -> None:
     assert [branch.family for branch in plan.branches] == ["pdf"]
     assert plan.extract_params.method == "pdfium_hybrid"
     assert plan.extract_params.dpi == 200
-    assert plan.extract_params.extract_images is True
+    assert plan.extract_params.extract_images is None
     assert plan.extract_params.extract_nested_images is False
     assert plan.extract_params.extract_tables is True
     assert plan.extract_params.extract_charts is True
-    assert plan.extract_params.extract_infographics is False
+    assert plan.extract_params.extract_infographics is True
     assert plan.extract_params.extract_page_as_image is True
     assert plan.extract_params.use_page_elements is True
     assert plan.create_kwargs == {"run_mode": "inprocess"}
@@ -238,35 +238,6 @@ def test_ingest_plan_explicit_pdf_method_with_ocr_selector(tmp_path, method) -> 
     )
 
     assert plan.extract_params.method == method
-
-
-def test_ingest_plan_fast_text_profile_is_pdf_text_only(tmp_path) -> None:
-    pdf = tmp_path / "manual.pdf"
-    pdf.write_bytes(b"pdf")
-
-    plan = _resolve_plan([str(pdf)], profile="fast-text")
-
-    assert plan.extract_params.method == "pdfium"
-    assert plan.extract_params.extract_text is True
-    assert plan.extract_params.extract_images is False
-    assert plan.extract_params.extract_tables is False
-    assert plan.extract_params.extract_charts is False
-    assert plan.extract_params.extract_infographics is False
-    assert plan.extract_params.extract_page_as_image is False
-    assert plan.extract_params.use_page_elements is False
-
-
-def test_ingest_plan_fast_text_allows_extract_images_override(tmp_path) -> None:
-    pdf = tmp_path / "manual.pdf"
-    pdf.write_bytes(b"pdf")
-
-    plan = _resolve_plan([str(pdf)], profile="fast-text", extract=IngestExtractOptions(extract_images=True))
-
-    assert plan.extract_params.extract_images is True
-    assert plan.extract_params.extract_tables is False
-    assert plan.extract_params.extract_charts is False
-    assert plan.extract_params.extract_infographics is False
-    assert plan.extract_params.use_page_elements is False
 
 
 def test_ingest_plan_caption_auto_enables_default_dedup_for_pdf(tmp_path) -> None:
@@ -402,20 +373,12 @@ def test_ingest_plan_auto_allows_mixed_supported_branches(monkeypatch, tmp_path)
     assert plan.video_frame_params is not None
 
 
-def test_ingest_plan_fast_text_validates_input_family(tmp_path) -> None:
-    path = tmp_path / "scan.png"
-    path.write_bytes(b"data")
-
-    with pytest.raises(ValueError, match="--profile fast-text only supports PDF/document inputs"):
-        _resolve_plan([str(path)], profile="fast-text")
-
-
-@pytest.mark.parametrize("profile", ["ocr", "audio", "video", "multimodal"])
+@pytest.mark.parametrize("profile", ["fast-text", "ocr", "audio", "video", "multimodal"])
 def test_ingest_plan_rejects_removed_profiles(profile: str, tmp_path) -> None:
     path = tmp_path / "manual.pdf"
     path.write_bytes(b"data")
 
-    with pytest.raises(ValueError, match="profile must be one of auto, fast-text"):
+    with pytest.raises(ValueError, match="profile must be one of auto,"):
         _resolve_plan([str(path)], profile=profile)
 
 
@@ -544,6 +507,26 @@ class _FakeDataset:
         return self
 
 
+class _FakeRayData:
+    def __init__(self) -> None:
+        self.item_rows: list[dict[str, Any]] = []
+
+    def read_binary_files(self, paths: list[str], *, include_paths: bool) -> _FakeDataset:
+        assert paths
+        assert include_paths is True
+        return _FakeDataset(["bytes", "path"])
+
+    def from_items(self, rows: list[dict[str, Any]]) -> _FakeDataset:
+        assert rows
+        self.item_rows.extend(rows)
+        return _FakeDataset(list(rows[0]))
+
+
+class _FakeRay:
+    def __init__(self) -> None:
+        self.data = _FakeRayData()
+
+
 class _LazySchemaDataset:
     def __init__(self) -> None:
         self.map_batches_called = False
@@ -602,7 +585,23 @@ def test_ray_schema_normalization_compacts_sliced_nested_arrow_batches() -> None
     assert result["path"].tolist() == ["document-2.pdf", "document-3.pdf"]
 
 
-def test_batch_branch_execution_uses_dataset_union(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "return_results,error_policy,return_failures,retain",
+    [
+        (True, "raise", False, True),
+        (False, "raise", False, False),
+        (None, "raise", False, False),
+        (None, "collect", False, True),
+        (None, "raise", True, True),
+    ],
+)
+def test_batch_branch_execution_uses_dataset_union(
+    monkeypatch, tmp_path, return_results, error_policy, return_failures, retain
+) -> None:
+    from types import SimpleNamespace
+
+    from nemo_retriever.operators.vdb import IngestVdbOperator
+
     pdf = tmp_path / "manual.pdf"
     image = tmp_path / "scan.png"
     pdf.write_bytes(b"pdf")
@@ -629,22 +628,44 @@ def test_batch_branch_execution_uses_dataset_union(monkeypatch, tmp_path) -> Non
             return datasets.pop(0)
 
         def ingest(self, data: Any, **kwargs: Any) -> Any:
-            executor_calls.append({"method": "ingest", "data": data})
+            executor_calls.append({"method": "ingest", "data": data, "kwargs": kwargs})
             return pd.DataFrame({"done": [True]})
 
-    monkeypatch.setattr(GraphIngestor, "_ensure_batch_runtime", lambda self: (None, FakeCluster()))
+        def _ingest(self, data: Any, **kwargs: Any) -> Any:
+            executor_calls.append({"method": "_ingest", "data": data, "kwargs": kwargs})
+            return pd.DataFrame({"done": [True]})
+
+    monkeypatch.setattr(GraphIngestor, "_ensure_batch_runtime", lambda self: (_FakeRay(), FakeCluster()))
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.RayDataExecutor", FakeExecutor)
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.build_graph", lambda **_kwargs: Graph())
-    monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.build_post_extract_graph", lambda **_kwargs: Graph())
+    post_graph = Graph() >> IngestVdbOperator(vdb=SimpleNamespace(supports_stream_ingest=True))
+    monkeypatch.setattr(
+        "nemo_retriever.ingestor.branch_extraction.build_post_extract_graph", lambda **_kwargs: post_graph
+    )
 
-    result = GraphIngestor(run_mode="batch").files([str(pdf), str(image)]).extract().ingest()
+    ingestor = (
+        GraphIngestor(run_mode="batch", error_policy=error_policy).files([str(pdf), str(image)]).extract().vdb_upload()
+    )
+    result = ingestor.ingest(return_results=return_results, return_failures=return_failures)
+    if return_failures:
+        result, failures = result
+        assert failures == []
 
-    assert [call["method"] for call in executor_calls] == ["build_dataset", "build_dataset", "ingest"]
+    assert [call["method"] for call in executor_calls] == [
+        "build_dataset",
+        "build_dataset",
+        "ingest" if retain else "_ingest",
+    ]
     combined = executor_calls[2]["data"]
     assert isinstance(combined, _FakeDataset)
     assert len(combined.unioned) == 1
     assert combined.normalized_columns == ("path", "pdf_value", "image_value")
     assert result["done"].tolist() == [True]
+    assert executor_calls[2]["kwargs"] == (
+        {"return_results": True}
+        if retain
+        else {"return_results": False, "validate_batch": ingestor._raise_for_stage_errors}
+    )
 
 
 def test_batch_branch_preflight_precedes_dataset_construction(monkeypatch, tmp_path) -> None:
@@ -687,7 +708,7 @@ def test_batch_branch_preflight_precedes_dataset_construction(monkeypatch, tmp_p
         assert reserved_cpus == 1
         calls.append("preflight")
 
-    monkeypatch.setattr(GraphIngestor, "_ensure_batch_runtime", lambda self: (None, FakeCluster()))
+    monkeypatch.setattr(GraphIngestor, "_ensure_batch_runtime", lambda self: (_FakeRay(), FakeCluster()))
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.RayDataExecutor", FakeExecutor)
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.preflight_executors", fake_preflight)
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.build_graph", lambda **_kwargs: Graph())
@@ -735,10 +756,11 @@ def test_batch_branch_preflight_counts_file_and_inline_datasets(monkeypatch, tmp
         assert reserved_cpus == 1
         calls.append("preflight")
 
+    ray_module = _FakeRay()
     monkeypatch.setattr(
         GraphIngestor,
         "_ensure_batch_runtime",
-        lambda self: (SimpleNamespace(data=SimpleNamespace(from_items=lambda rows: {"rows": rows})), FakeCluster()),
+        lambda self: (ray_module, FakeCluster()),
     )
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.RayDataExecutor", FakeExecutor)
     monkeypatch.setattr("nemo_retriever.ingestor.branch_extraction.preflight_executors", fake_preflight)
@@ -748,3 +770,4 @@ def test_batch_branch_preflight_counts_file_and_inline_datasets(monkeypatch, tmp
     GraphIngestor(run_mode="batch").files([str(document)]).texts(["from inline"]).extract().ingest()
 
     assert calls == ["construct:1", "construct:0", "construct:0", "preflight", "build", "build", "ingest"]
+    assert ray_module.data.item_rows == [{"text": "from inline", "path": "inline://00000000"}]

@@ -22,8 +22,8 @@ The chart ships two deployable layers behind feature flags:
   are present in the cluster.
 
 > **NIM Operator prerequisite.** The NIM templates are gated on the
-> `apps.nvidia.com/v1alpha1` API group. Install the NIM Operator before
-> running `helm install`:
+> `apps.nvidia.com/v1alpha1` API group. The native embedding NIM requires
+> NIM Operator 3.1.2 or newer. Install the operator before running `helm install`:
 > https://docs.nvidia.com/nim-operator/
 >
 > Without the operator the chart still installs cleanly — every NIMCache /
@@ -36,12 +36,14 @@ The chart ships two deployable layers behind feature flags:
 > loses every accepted job, queued item, active lease, status record, and SSE
 > catch-up event owned by that process. Drain accepted work before any rollout.
 
-> For behavioral consistency between local HuggingFace deployments and Helm service deployments: 
-> `results = ingestor.ingest(...return_results=True)
-> return_results defaults to True. This incurs a significant performance and system memory usage cost. 
-> Unless you know explicitly you need to fetch extraction results to the client, you should use:
-> return_results=False
-> If you must return results, you may need to increase pod memory specs to support the increased pod memory usage.
+> **Python service client results.** `ServiceIngestor.ingest()` and
+> `.ingest_async()` skip result downloads by default and return completion
+> metadata and failures with `.dataframe=None`. Pass `return_results=True`
+> when you need extraction rows on the client. Fetching full results increases
+> memory use and transfer costs; size client and pod memory for that workload.
+> `.save_to_disk(...)` still fetches the payloads needed to write files.
+> Refer to [ingest result defaults](../../docs/docs/extraction/nemo-retriever-api-reference.md#return-ingest-results)
+> for the distinct defaults of local and batch graph ingestion.
 
 ---
 
@@ -55,7 +57,7 @@ nemo_retriever/helm/
 ├── openshift.md         <-- OpenShift restricted-v2 install guide
 ├── .helmignore
 ├── examples/
-│   └── values-b200-4gpu-bo767.yaml       # measured four-B200 BO767 profile
+│   └── values-b200-4gpu-bo767.yaml       # four-B200 BO767 example values
 └── templates/
     ├── _helpers.tpl
     ├── NOTES.txt
@@ -190,9 +192,8 @@ Choose one of the following before you install:
 
 - Provide four allocatable `nvidia.com/gpu` slots across eligible
   nodes for the default core topology. Each optional NIM adds its
-  per-NIM GPU request. Most optional keys use `nimServiceGpuLimit`
-  (one GPU). The default `answer_llm` Super-49B resources request
-  two physical GPUs.
+  per-NIM GPU request. Optional keys, including the default
+  `answer_llm` Nemotron 3.5 Lightning NIM, use `nimServiceGpuLimit` (one GPU).
 - Configure GPU sharing so the cluster advertises at least four
   `nvidia.com/gpu` slots. Time-slicing is the documented sharing
   path. It works on GPUs that do not support Multi-Instance GPU
@@ -262,14 +263,11 @@ pinned to that node. Confirm that node's `Allocatable`
 `nvidia.com/gpu` is `4` or greater, and pin the four core
 NIMServices as shown below.
 
-The default `answer_llm` Super-49B NIMService is outside that
-one-physical-GPU recipe. It requests two GPUs (`nvidia.com/gpu: 2`
-and `NIM_TENSOR_PARALLEL_SIZE=2`). A time-sliced request for more
-than one GPU does not provide two physical GPUs or proportional
-compute, so extra time-slice replicas cannot satisfy that
-tensor-parallel requirement. Keep Super-49B on two physical GPUs
-unless you override the slot with a separately validated model and
-profile. Refer to [Answer generation](#answer-generation-llm).
+The default `answer_llm` Nemotron 3.5 Lightning NIMService is outside the
+four-core-NIM sharing recipe and adds one GPU request. If you override
+the slot with a multi-GPU profile, provide the required physical GPUs;
+time-slice replicas do not satisfy tensor-parallel requirements. Refer
+to [Answer generation](#answer-generation-llm).
 
 On a multi-GPU or multi-node cluster, pin the four core
 NIMServices to a single-GPU node. Set
@@ -327,184 +325,6 @@ if you manage ResourceClaims outside the chart.
 If `helm install` already succeeded and NIM pods stay `Pending` on
 `nvidia.com/gpu`, refer to
 [Core NIM pods stay Pending for GPU](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/troubleshoot.md#helm-pending-gpus).
-
-### Measured four-B200 BO767 profile { #measured-four-b200-bo767-profile }
-
-Use [`examples/values-b200-4gpu-bo767.yaml`](./examples/values-b200-4gpu-bo767.yaml)
-to reproduce the best four-physical-GPU BO767 configuration measured with the
-26.08.1 chart. The profile pins the tested service and NIM images. It deploys
-three embed replicas, three OCR replicas, one page-elements replica, and one
-table-structure replica. OCR and object-detection NIMs use a maximum pipeline
-batch size of `8`. The embed NIM uses FP16 precision.
-
-On four NVIDIA B200 GPUs, this configuration processed 54,730 BO767 pages at
-92.790 pages per second. Recall@5 was 0.860747, Recall@10 was 0.907164, and
-nDCG@10 was 0.755657. These measurements describe the tested workload and
-hardware. They are not general performance guarantees.
-
-The target node must advertise two time-sliced `nvidia.com/gpu` resources per
-physical GPU and use the NVIDIA device plugin's `packed` allocation policy.
-Set `TARGET_NODE` to that node's `kubernetes.io/hostname` label. The commands
-below pass the target as a node selector for all four NIMs, which prevents
-Kubernetes from scheduling any replica on another eligible GPU node.
-The final placement must contain the following physical GPU pairs:
-
-| Physical GPU | NIM workloads |
-| --- | --- |
-| 1 | Embed and OCR |
-| 2 | Embed and OCR |
-| 3 | Embed and OCR |
-| 4 | Page elements and table structure |
-
-The final values file cannot select a physical GPU UUID. A single Helm install
-can therefore produce a slower `embed+embed`, `embed+OCR`, and `OCR+OCR`
-placement. Stage the replicas to fill one packed GPU at a time.
-
-Start with one embed and one OCR replica while page elements and table
-structure are disabled:
-
-```bash
-REL=retriever
-NS=nemo-retriever
-PROFILE=./nemo_retriever/helm/examples/values-b200-4gpu-bo767.yaml
-TARGET_NODE=b200-node-name
-NODE_SELECTOR_ARGS=(
-  "--set-string=nimOperator.page_elements.nodeSelector.kubernetes\\.io/hostname=${TARGET_NODE}"
-  "--set-string=nimOperator.table_structure.nodeSelector.kubernetes\\.io/hostname=${TARGET_NODE}"
-  "--set-string=nimOperator.ocr.nodeSelector.kubernetes\\.io/hostname=${TARGET_NODE}"
-  "--set-string=nimOperator.vlm_embed.nodeSelector.kubernetes\\.io/hostname=${TARGET_NODE}"
-)
-
-kubectl get node "${TARGET_NODE}" \
-  -o custom-columns=NAME:.metadata.name,GPU:.status.allocatable.nvidia\\.com/gpu
-
-helm upgrade --install "${REL}" ./nemo_retriever/helm \
-  -n "${NS}" --create-namespace \
-  -f "${PROFILE}" \
-  "${NODE_SELECTOR_ARGS[@]}" \
-  --set nimOperator.page_elements.enabled=false \
-  --set nimOperator.table_structure.enabled=false \
-  --set nimOperator.ocr.replicas=1 \
-  --set nimOperator.vlm_embed.replicas=1
-
-kubectl wait -n "${NS}" --for=jsonpath='{.status.state}'=Ready \
-  nimservice/llama-nemotron-embed-vl-1b-v2 nimservice/nemotron-ocr-v2 \
-  --timeout=30m
-```
-
-Add each subsequent embed replica before its matching OCR replica. Wait for
-each Deployment so the packed allocator fills the next physical GPU pair:
-
-```bash
-set -euo pipefail
-
-wait_for_deployment_replicas() {
-  local deployment="$1"
-  local replicas="$2"
-  local generation
-
-  kubectl wait deployment/"${deployment}" -n "${NS}" \
-    --for=jsonpath='{.spec.replicas}'="${replicas}" --timeout=10m || return 1
-  generation="$(kubectl get deployment/"${deployment}" -n "${NS}" \
-    -o jsonpath='{.metadata.generation}')" || return 1
-  kubectl wait deployment/"${deployment}" -n "${NS}" \
-    --for=jsonpath='{.status.observedGeneration}'="${generation}" --timeout=10m || return 1
-  kubectl wait deployment/"${deployment}" -n "${NS}" \
-    --for=jsonpath='{.status.updatedReplicas}'="${replicas}" --timeout=10m || return 1
-  kubectl wait deployment/"${deployment}" -n "${NS}" \
-    --for=jsonpath='{.status.readyReplicas}'="${replicas}" --timeout=10m
-}
-
-for REPLICAS in 2 3; do
-  kubectl patch nimservice llama-nemotron-embed-vl-1b-v2 -n "${NS}" \
-    --type merge -p "{\"spec\":{\"replicas\":${REPLICAS}}}"
-  wait_for_deployment_replicas llama-nemotron-embed-vl-1b-v2 "${REPLICAS}" \
-    || exit 1
-
-  kubectl patch nimservice nemotron-ocr-v2 -n "${NS}" \
-    --type merge -p "{\"spec\":{\"replicas\":${REPLICAS}}}"
-  wait_for_deployment_replicas nemotron-ocr-v2 "${REPLICAS}" \
-    || exit 1
-done
-```
-
-Apply the final profile to enable page elements and table structure. Wait for
-the four NIMServices and the retriever service before sending traffic:
-
-```bash
-helm upgrade "${REL}" ./nemo_retriever/helm -n "${NS}" -f "${PROFILE}" \
-  "${NODE_SELECTOR_ARGS[@]}"
-
-kubectl wait -n "${NS}" --for=jsonpath='{.status.state}'=Ready \
-  nimservice/llama-nemotron-embed-vl-1b-v2 \
-  nimservice/nemotron-ocr-v2 \
-  nimservice/nemotron-page-elements-v3 \
-  nimservice/nemotron-table-structure-v1 \
-  --timeout=30m
-kubectl rollout status deployment/"${REL}"-nemo-retriever \
-  -n "${NS}" --timeout=10m
-```
-
-Verify placement by grouping the visible UUID reported by each runtime NIM
-pod. Continue only when each physical UUID has the expected pair:
-
-```bash
-for POD in $(kubectl get pods -n "${NS}" -o name | grep -E \
-  'llama-nemotron-embed-vl|nemotron-ocr-v2-|nemotron-page-elements-v3-|nemotron-table-structure-v1-' \
-  | grep -v -- '-job-'); do
-  printf '%s ' "${POD}"
-  kubectl exec -n "${NS}" "${POD}" -- \
-    nvidia-smi --query-gpu=uuid --format=csv,noheader
-done | sort -k2,2 -k1,1
-```
-
-#### Reproduce the measured BO767 run
-
-The measured run used
-[`harness/runfiles/bo767_vl_text_hybrid_beir_service.json`](../harness/runfiles/bo767_vl_text_hybrid_beir_service.json).
-The runfile selects text embedding at element granularity and automatic
-retrieval. The resolved benchmark disables captioning, deduplication,
-chunking, page deduplication, and reranking. It queries the top 10 results and
-sets `overwrite=true`, which replaces the target table before ingestion.
-
-Create a dataset-paths file that points to the SSD copy of the corpus. The
-measured machine used the following file:
-
-```yaml
-schema_version: 1
-datasets:
-  bo767:
-    path: /raid/jperez/data/bo767
-    query_file: /raid/jperez/nemo_retriever/data/bo767_query_gt.csv
-```
-
-In one terminal, forward the deployed service port:
-
-```bash
-kubectl port-forward -n "${NS}" \
-  service/"${REL}"-nemo-retriever 17671:7670
-```
-
-From the repository root in another terminal, run the same harness command
-used for the measurement:
-
-```bash
-uv run --project nemo_retriever retriever-harness run-files \
-  --output-dir /raid/jperez/nemo_retriever_runs/bo767_scale_260801_embed3_ocr3_4gpu_balanced_batch8/results \
-  --session-name bo767_scale_260801_embed3_ocr3_4gpu_balanced_batch8 \
-  --mode service \
-  --service-endpoint http://localhost:17671 \
-  --dataset-paths /raid/jperez/nemo_retriever_runs/bo767_scale_260801_embed3_ocr3_4gpu_balanced_batch8/dataset_paths.yaml \
-  nemo_retriever/harness/runfiles/bo767_vl_text_hybrid_beir_service.json
-```
-
-The timed run started after the service and all four NIMServices were ready.
-The NIM containers and model caches were warm, but the corpus did not receive
-an untimed ingestion warmup pass. Use a new output directory and update the
-machine-local paths when you reproduce the run elsewhere.
-
-This profile targets BO767 PDF ingestion. `service.installFfmpeg` remains
-`false`. Enable FFmpeg separately for audio or video workflows.
 
 ### 1. Service image { #1-service-image }
 
@@ -664,7 +484,7 @@ helm install "${REL}" ./nemo_retriever/helm -n "${NS}" --create-namespace \
   --set service.image.tag=26.8.2
 ```
 
-> The VL reranker (`rerankqa`), Nemotron Parse, the Nemotron 3 Nano Omni 30B caption NIM, the generic answer-generation LLM (`answer_llm`, Super-49B defaults), and the Parakeet `audio` ASR NIM are **all off by default** — they only reconcile when you explicitly opt in. Opt-in flags:
+> The VL reranker (`rerankqa`), Nemotron Parse, the Nemotron 3 Nano Omni 30B caption NIM, the generic answer-generation LLM (`answer_llm`, Nemotron 3.5 Lightning defaults), and the Parakeet `audio` ASR NIM are **all off by default** — they only reconcile when you explicitly opt in. Opt-in flags:
 >
 > * VL reranker — `--set nimOperator.rerankqa.enabled=true` (auto-wires `nim_endpoints.rerank_invoke_url` / `rerank_model_name` — refer to [Query-time reranking](#query-time-reranking))
 > * Nemotron Parse — `--set nimOperator.nemotron_parse.enabled=true` (enabling this NIM also sets the default PDF extract method to `nemotron_parse`)
@@ -683,6 +503,49 @@ The chart auto-wires the operator-managed in-cluster URLs of the three
 | `nimOperator.table_structure` | `nemotron-table-structure-v1` | `/v1/table-structure` |
 | `nimOperator.ocr` | `nemotron-ocr-v2` | `/v1/ocr` |
 | `nimOperator.vlm_embed`       | `nemotron-3-embed-1b` | `/v1/embeddings` |
+
+### Nemotron 3.5 Parse (optional) { #nemotron-35-parse-optional }
+
+Set `nimOperator.nemotron_parse.enabled=true` to deploy
+`nvcr.io/nim/nvidia/nemotron-parse:latest`. Parse remains disabled by default.
+When the NIM Operator CRDs are present and `nims.enabled=true`, enabling
+Parse sets the default PDF extraction method to `nemotron_parse` and
+connects the service to `http://nemotron-parse:8000/v1/parse`.
+
+The native endpoint accepts a multipart `document` image upload. It does
+not expose `/v1/chat/completions`. Leave
+`serviceConfig.nimEndpoints.nemotronParseModel` empty; the native API
+selects its model without a model field. Set
+`serviceConfig.nimEndpoints.nemotronParseInvokeUrl` to override the endpoint.
+Refer to [Parse endpoint contracts](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/prerequisites-support-matrix.md#nemotron-parse-hosted-vs-self-hosted).
+
+The chart sets `NIM_ENGINE_MODEL_PATH=/model-store/parse` for downloaded Parse
+weights. Ensure this path is writable by the container user when you
+customize storage or run the image outside the chart. An override of
+`nimOperator.nemotron_parse.env` replaces the complete list; preserve this
+setting or provide another writable model path.
+
+For an existing Parse v1.2 deployment, explicitly override the image and
+legacy endpoint together. The following values retain that contract.
+
+```yaml
+nimOperator:
+  nemotron_parse:
+    enabled: true
+    image:
+      repository: nvcr.io/nim/nvidia/nemotron-parse-v1.2
+      tag: "1.7.0-variant"
+
+serviceConfig:
+  nimEndpoints:
+    nemotronParseInvokeUrl: http://nemotron-parse:8000/v1/chat/completions
+    nemotronParseModel: nvidia/nemotron-parse-v1.2
+```
+
+When upgrading an existing Parse deployment to the new image, follow
+[Changing a NIM image repository or tag](#changing-nim-image-repository-or-tag)
+to recreate its cache. Remove legacy endpoint and model overrides to use
+the native defaults.
 
 ### Query reranking (optional)
 
@@ -960,9 +823,9 @@ client entrypoint. Refer to [Health probes](#health-probes).
 | `serviceConfig.llm.model`                           | `""` | Optional explicit LiteLLM model id. Leave empty to inherit `nimOperator.answer_llm.model` when using the operator-managed answer LLM; set it for external endpoints. |
 | `serviceConfig.llm.ragSystemPromptPrefix`           | `""` | Optional explicit RAG prompt prefix. Leave empty unless an endpoint needs model-specific prompt directives. |
 | `serviceConfig.llm.reasoningEnabled`               | `true` | Request-level reasoning toggle for `/v1/answer`. Defaults to true for external OpenAI-compatible providers; set false for Nemotron endpoints that should receive portable no-reasoning controls. |
-| `serviceConfig.agentic.enabled`                    | `false` | Enables `POST /v1/query` with `agentic=true`. The `agentic_query` MCP tool also requires this flag, plus `serviceConfig.mcp.enabled=true`. Not auto-enabled by `nimOperator.answer_llm`. Refer to [Agentic retrieval (self-hosted Super-49B)](#agentic-retrieval-llm). |
-| `serviceConfig.agentic.llmModel`                   | `""` | Chat model used by the inner agentic retrieval loop. Required when `invokeUrl` is set. Use the NIM-advertised ID (for Super-49B, `nvidia/llama-3.3-nemotron-super-49b-v1.5`), not the LiteLLM `openai/` prefix. |
-| `serviceConfig.agentic.invokeUrl`                  | `""` | OpenAI-compatible chat completions endpoint used by agentic retrieval. Not auto-populated from `answer_llm`. For the in-cluster Super-49B NIM, set `http://answer-llm:8000/v1/chat/completions`. |
+| `serviceConfig.agentic.enabled`                    | `false` | Enables `POST /v1/query` with `agentic=true`. The `agentic_query` MCP tool also requires this flag, plus `serviceConfig.mcp.enabled=true`. Not auto-enabled by `nimOperator.answer_llm`. Refer to [Agentic retrieval (self-hosted Nemotron 3.5 Lightning)](#agentic-retrieval-llm). |
+| `serviceConfig.agentic.llmModel`                   | `""` | Chat model used by the inner agentic retrieval loop. Required when `invokeUrl` is set. Use the NIM-advertised ID (for Nemotron 3.5 Lightning, `nvidia/nemotron-3.5-lightning-30b-a3b`), not the LiteLLM `openai/` prefix. |
+| `serviceConfig.agentic.invokeUrl`                  | `""` | OpenAI-compatible chat completions endpoint used by agentic retrieval. Not auto-populated from `answer_llm`. For the in-cluster Nemotron 3.5 Lightning NIM, set `http://answer-llm:8000/v1/chat/completions`. |
 | `serviceConfig.agentic.requestTimeoutS`            | `1800` | Gateway and MCP timeout for the multi-step agentic retrieval call. |
 | `serviceConfig.mcp.enabled`                       | `false` | Mounts FastMCP at `serviceConfig.mcp.path`. The bundled non-Helm `retriever-service.yaml` defaults to `true`; the chart defaults to `false` and returns HTTP `404` at that path until you opt in. Refer to [MCP HTTP endpoint](#mcp-http-endpoint). |
 | `serviceConfig.mcp.path`                          | `/mcp` | HTTP mount path for the FastMCP app. Remote agents must connect to this path. |
@@ -971,7 +834,7 @@ client entrypoint. Refer to [Health probes](#health-probes).
 | `serviceConfig.vectordb.enabled`                  | `true`  | Deploy the LanceDB vectordb Pod. When `true` the chart **requires** a resolvable embed endpoint (refer to [VectorDB and the embed endpoint](#vectordb-and-the-embed-endpoint)); `helm install` / `helm upgrade` fails fast otherwise. |
 | `serviceConfig.vectordb.lancedbUri`               | `/data/vectordb` | LanceDB on the vectordb Pod's PVC. |
 | `serviceConfig.vectordb.indexMode`                | `auto` | `auto`, `dense`, or `hybrid`. Fresh `auto` storage creates FTS and uses hybrid retrieval; persistent dense storage remains dense until `hybrid` is requested explicitly. |
-| `serviceConfig.vectordb.embedModel`               | `nvidia/nemotron-3-embed-1b` | Passed to vectordb + worker `embed_model_name`. |
+| `serviceConfig.vectordb.embedModel`               | `nvidia/nemotron-3.5-embed-1b` | Passed to vectordb + worker `embed_model_name`. |
 | `serviceConfig.vectordb.embedModelProviderPrefix` | `""` | Optional LiteLLM provider prefix prepended to the remote embed model name. |
 | `serviceConfig.vectordb.writeTimeoutSeconds`      | `300` | Rendered as `vectordb.write_timeout_s`. How long a worker waits for the vectordb Pod to acknowledge a record write. A write that is not acknowledged fails the document, so raise this value on slow storage. Refer to [Timeouts and alleviating ingest failures](#timeouts-and-alleviating-ingest-failures). |
 
@@ -1046,7 +909,7 @@ sources](#3-install-with-the-nim-operator-in-cluster-nims)):
 
 Enable the generic `answer_llm` NIM slot to add service-mode answer
 generation on top of the VectorDB query path. The slot defaults to the
-Super-49B NIM, but the image, model id, service name, resources,
+Nemotron 3.5 Lightning NIM, but the image, model id, service name, resources,
 profile filter, and environment can be overridden for another
 OpenAI-compatible LLM NIM.
 
@@ -1062,7 +925,7 @@ NIMCache/NIMService by default and writes this block into
 ```yaml
 llm:
   enabled: true
-  model: "openai/nvidia/llama-3.3-nemotron-super-49b-v1.5"
+  model: "openai/nvidia/nemotron-3.5-lightning-30b-a3b"
   api_base: "http://answer-llm:8000/v1"
   rag_system_prompt_prefix: null
   reasoning_enabled: true
@@ -1074,22 +937,20 @@ the configured LLM endpoint. This path does not require tool calling.
 The `answer_llm` NIM is not wired into `serviceConfig.agentic` and is
 not tool-call ready by default. For agentic retrieval against that NIM,
 refer to
-[Agentic retrieval (self-hosted Super-49B)](#agentic-retrieval-llm).
-The `answer_llm` NIM deployment leaves
-reasoning defaults model-neutral; `/v1/answer` controls reasoning per
-request. By default, `serviceConfig.llm.reasoningEnabled=true`, so requests
+[Agentic retrieval (self-hosted Nemotron 3.5 Lightning)](#agentic-retrieval-llm).
+The `answer_llm` NIM starts with
+`NIM_PASSTHROUGH_ARGS=--reasoning-parser nemotron_v3`, which separates
+Lightning reasoning from the final answer content. `/v1/answer` controls
+reasoning per request. By default, `serviceConfig.llm.reasoningEnabled=true`, so requests
 leave reasoning behavior to the LLM endpoint defaults and avoid sending
 provider-specific `chat_template_kwargs` to external OpenAI-compatible
 endpoints. Set `serviceConfig.llm.reasoningEnabled=false` for Nemotron
 endpoints that should skip reasoning; the service then adds both `/no_think`
-and `chat_template_kwargs.enable_thinking=false`. The default Super-49B NIMService
-resources request two physical GPUs (`nvidia.com/gpu: 2`) to match the bundled
-tensor-parallel NIM profile. Do not satisfy that count with GPU Operator
-time-slice replicas. Those two GPUs are in addition to the four core NIMs.
-The chart NIMCache PVC is `250Gi`. A100 40GB, A10G, L40S, and RTX PRO 4500
-Blackwell are not supported for that default BF16 TP2 profile. Override
-`resources`, `modelProfile`, or `env` for deployments that use a different
-profile or hardware topology. Refer to
+and `chat_template_kwargs.enable_thinking=false`. The default Nemotron 3.5 Lightning
+NIMService requests one GPU through `nimOperator.nimServiceGpuLimit` and lets
+the NIM Operator select a compatible profile. The chart NIMCache PVC is
+`250Gi`. Override `resources`, `modelProfile`, or `env` for deployments that
+use a different profile or hardware topology. Refer to
 [Model hardware requirements](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/prerequisites-support-matrix.md#model-hardware-requirements)
 in the Support Matrix.
 
@@ -1191,7 +1052,7 @@ The following example is a representative HTTP `200` body when
 {
   "query": "What does the indexed document say?",
   "answer": "The indexed document describes the retrieval workflow.",
-  "model": "openai/nvidia/llama-3.3-nemotron-super-49b-v1.5",
+  "model": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
   "latency_s": 1.24,
   "chunk_count": 1,
   "chunks": [
@@ -1250,12 +1111,10 @@ registries can use the same override shape with `nvstaging` image names
 or tags. `nimOperator.answer_llm.model` is the LiteLLM model id used by
 the retriever service; for an OpenAI-compatible in-cluster NIM, keep the
 `openai/` prefix there and set `NIM_SERVED_MODEL_NAME` to the raw model
-name advertised by the NIM. Replace the default Super-49B `modelProfile`,
-`resources`, and `env` when the target model requires a different
-GPU/profile setup. Leaving `modelProfile` empty preserves NIM
-Operator auto-discovery, but for Nano it can cache every advertised
-profile on first reconciliation; pin a known-compatible profile when you
-know the target GPU topology.
+name advertised by the NIM. Leaving `modelProfile` empty preserves NIM
+Operator auto-discovery, but it can cache every advertised profile on first
+reconciliation; pin a known-compatible profile when you know the target GPU
+topology.
 
 `serviceConfig.llm.apiBase` and `serviceConfig.llm.model` can be set
 explicitly to point `/v1/answer` at an external OpenAI-compatible LLM
@@ -1280,7 +1139,7 @@ following:
   (one GPU on 80 GB or better, two GPUs on L40S). Leave `modelProfile`
   empty for NIM Operator auto-discovery, or pin a profile for your GPU.
 - If the Omni caption NIM is already in the cluster, reuse it for
-  `/v1/answer` without deploying Super-49B:
+  `/v1/answer` without deploying a separate answer LLM:
 
 ```bash
 helm upgrade --install retriever ./nemo_retriever/helm \
@@ -1290,26 +1149,26 @@ helm upgrade --install retriever ./nemo_retriever/helm \
   --set serviceConfig.llm.model=openai/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
 ```
 
-Enabling caption Omni and the default Super-49B `answer_llm` as separate
+Enabling caption Omni and the default Nemotron 3.5 Lightning `answer_llm` as separate
 NIMServices adds their GPU and disk requirements. Reusing the caption
 Omni endpoint for `/v1/answer` does not add a second Omni GPU or cache.
 
-#### Agentic retrieval (self-hosted Super-49B) { #agentic-retrieval-llm }
+#### Agentic retrieval (self-hosted Nemotron 3.5 Lightning) { #agentic-retrieval-llm }
 
-`nimOperator.answer_llm.enabled=true` deploys Super-49B and auto-wires
+`nimOperator.answer_llm.enabled=true` deploys Nemotron 3.5 Lightning and auto-wires
 it only to `serviceConfig.llm` for `POST /v1/answer`. That answer path
 sends a plain text-generation request and does not require tool
 calling. `serviceConfig.agentic` is a separate block. The chart does
 not populate it from `answer_llm`.
 
-The default Super-49B NIM starts with
-`NIM_PASSTHROUGH_ARGS=--disable-custom-all-reduce`. Agentic retrieval
+The default Nemotron 3.5 Lightning NIM starts with
+`NIM_PASSTHROUGH_ARGS=--reasoning-parser nemotron_v3`. Agentic retrieval
 sends OpenAI-style tool-call messages with `tool_choice=auto`. A
-self-hosted vLLM-backed Super-49B NIM rejects those requests with
+self-hosted vLLM-backed Nemotron 3.5 Lightning NIM rejects those requests with
 HTTP 400 unless you also pass `--enable-auto-tool-choice` and
-`--tool-call-parser llama3_json`.
+`--tool-call-parser qwen3_coder`.
 
-You can reuse the same Super-49B NIM for agentic retrieval after you
+You can reuse the same Nemotron 3.5 Lightning NIM for agentic retrieval after you
 add those arguments. `POST /v1/answer` continues to work. This gap
 does not apply to NVIDIA-hosted Build endpoints.
 
@@ -1323,24 +1182,24 @@ nimOperator:
     env:
       - name: NIM_HTTP_API_PORT
         value: "8000"
+      - name: NIM_MODEL_NAME
+        value: "nvidia/nemotron-3.5-lightning-30b-a3b"
+      - name: NIM_SERVED_MODEL_NAME
+        value: "nvidia/nemotron-3.5-lightning-30b-a3b"
       - name: NIM_TENSOR_PARALLEL_SIZE
-        value: "2"
+        value: "1"
       - name: NIM_PASSTHROUGH_ARGS
-        value: "--disable-custom-all-reduce --enable-auto-tool-choice --tool-call-parser llama3_json"
-      - name: NCCL_IB_DISABLE
-        value: "1"
-      - name: NCCL_P2P_DISABLE
-        value: "1"
+        value: "--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"
 
 serviceConfig:
   agentic:
     enabled: true
-    llmModel: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    llmModel: nvidia/nemotron-3.5-lightning-30b-a3b
     invokeUrl: http://answer-llm:8000/v1/chat/completions
 ```
 
 Equivalent `--set` form when you do not use a values file.
-Helm `--set` replaces the `env` list, so include every Super-49B
+Helm `--set` replaces the `env` list, so include every Nemotron 3.5 Lightning
 environment entry and change only the `NIM_PASSTHROUGH_ARGS` value:
 
 ```bash
@@ -1348,16 +1207,16 @@ helm upgrade --install retriever ./nemo_retriever/helm \
   --set nimOperator.answer_llm.enabled=true \
   --set nimOperator.answer_llm.env[0].name=NIM_HTTP_API_PORT \
   --set-string nimOperator.answer_llm.env[0].value=8000 \
-  --set nimOperator.answer_llm.env[1].name=NIM_TENSOR_PARALLEL_SIZE \
-  --set-string nimOperator.answer_llm.env[1].value=2 \
-  --set nimOperator.answer_llm.env[2].name=NIM_PASSTHROUGH_ARGS \
-  --set-string nimOperator.answer_llm.env[2].value="--disable-custom-all-reduce --enable-auto-tool-choice --tool-call-parser llama3_json" \
-  --set nimOperator.answer_llm.env[3].name=NCCL_IB_DISABLE \
+  --set nimOperator.answer_llm.env[1].name=NIM_MODEL_NAME \
+  --set-string nimOperator.answer_llm.env[1].value=nvidia/nemotron-3.5-lightning-30b-a3b \
+  --set nimOperator.answer_llm.env[2].name=NIM_SERVED_MODEL_NAME \
+  --set-string nimOperator.answer_llm.env[2].value=nvidia/nemotron-3.5-lightning-30b-a3b \
+  --set nimOperator.answer_llm.env[3].name=NIM_TENSOR_PARALLEL_SIZE \
   --set-string nimOperator.answer_llm.env[3].value=1 \
-  --set nimOperator.answer_llm.env[4].name=NCCL_P2P_DISABLE \
-  --set-string nimOperator.answer_llm.env[4].value=1 \
+  --set nimOperator.answer_llm.env[4].name=NIM_PASSTHROUGH_ARGS \
+  --set-string nimOperator.answer_llm.env[4].value="--reasoning-parser nemotron_v3 --enable-auto-tool-choice --tool-call-parser qwen3_coder" \
   --set serviceConfig.agentic.enabled=true \
-  --set serviceConfig.agentic.llmModel=nvidia/llama-3.3-nemotron-super-49b-v1.5 \
+  --set serviceConfig.agentic.llmModel=nvidia/nemotron-3.5-lightning-30b-a3b \
   --set serviceConfig.agentic.invokeUrl=http://answer-llm:8000/v1/chat/completions
 ```
 
@@ -1373,15 +1232,15 @@ kubectl exec -n <namespace> deploy/answer-llm -- printenv NIM_PASSTHROUGH_ARGS
 ```
 
 The value must include `--enable-auto-tool-choice` and
-`--tool-call-parser llama3_json`. For one-shot CLI use, port-forward
+`--tool-call-parser qwen3_coder`. For one-shot CLI use, port-forward
 `service/answer-llm` and point `--agentic-invoke-url` at
 `http://localhost:9000/v1/chat/completions`. For the CLI command,
 service request, and MCP notes, refer to
-[Self-hosted Helm Super-49B](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/workflow-agentic-retrieval.md#self-hosted-helm-super-49b).
+[Self-hosted Helm Nemotron 3.5 Lightning](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/workflow-agentic-retrieval.md#self-hosted-helm-lightning).
 
 For other self-hosted OpenAI-compatible NIMs, enable automatic tool
-choice and the parser that model requires. The `llama3_json` parser
-is the verified Super-49B setting.
+choice and the parser that model requires. Nemotron 3.5 Lightning uses `qwen3_coder` for tool calls and
+`nemotron_v3` for reasoning.
 
 The chart leaves the MCP HTTP mount disabled. Refer to
 [MCP HTTP endpoint](#mcp-http-endpoint).
@@ -1414,7 +1273,7 @@ helm upgrade --install retriever ./nemo_retriever/helm \
   --set serviceConfig.mcp.enabled=true \
   --set serviceConfig.mcp.queryMethods=all \
   --set serviceConfig.agentic.enabled=true \
-  --set serviceConfig.agentic.llmModel=nvidia/llama-3.3-nemotron-super-49b-v1.5 \
+  --set serviceConfig.agentic.llmModel=nvidia/nemotron-3.5-lightning-30b-a3b \
   --set serviceConfig.agentic.invokeUrl=http://answer-llm:8000/v1/chat/completions
 ```
 
@@ -1451,15 +1310,16 @@ gated on three conditions ALL holding:
 | `nimOperator.ocr.enabled`              | `true`  | OCR NIM. |
 | `nimOperator.ocr.image`              | `nvcr.io/nim/nvidia/nemotron-ocr-v2:2.0.1` | Default OCR NIM image. |
 | `nimOperator.vlm_embed.enabled`        | `true`  | Text embedding NIM (also used by the vectordb Pod). |
-| `nimOperator.vlm_embed.nimServiceName` | `nemotron-3-embed-1b` | NIMService / in-cluster DNS name. |
-| `nimOperator.vlm_embed.image`          | `nvcr.io/nim/nvidia/nemotron-3-embed-1b:2.2.2` | Default text embed NIM image. |
-| `nimOperator.vlm_embed.env` | `NIM_HTTP_API_PORT=8000`, `NIM_TRITON_LOG_VERBOSE=1`, `OMP_NUM_THREADS=1`, `NIM_ENGINE_COUNT=1` | Environment for the default text embed NIM. Overrides replace the complete list. `NIM_PERFORMANCE_MODE=1` is optional. |
+| `nimOperator.vlm_embed.nimServiceName` | `nemotron-3-embed-1b` | Retained NIMService / NIMCache name and in-cluster DNS name. The served model is Nemotron 3.5. |
+| `nimOperator.vlm_embed.image`          | `nvcr.io/nim/nvidia/nemotron-embed:latest` | Default text embed NIM image. |
+| `nimOperator.vlm_embed.image.pullPolicy` | `Always` | Resolve the floating embedding image tag when a Pod starts. |
+| `nimOperator.vlm_embed.env` | Native HTTP listener, NGC downloads, Nemotron 3.5 served alias, throughput mode, one GPU, and one engine stream. | Overrides replace the complete list. Refer to [Native embedding NIM](#native-embedding-nim). |
 | `nimOperator.rerankqa.enabled`         | `false` | VL reranker NIM (optional). Set `true` to opt in — refer to [Query-time reranking](#query-time-reranking). Default `false` so chart installs honor the "optional and disabled by default" contract in [deployment-options.md](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/deployment-options.md) and do not silently provision an extra ≈ 3.1 GiB GPU NIM. The image points at the **VL** SKU (`llama-nemotron-rerank-vl-1b-v2`) per [prerequisites-support-matrix.md](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/prerequisites-support-matrix.md#default-helm-nims) — the text-only `llama-nemotron-rerank-1b-v2` silently degrades multimodal reranking and is not the documented POR. |
 | `nimOperator.rerankqa.image`           | `nvcr.io/nim/nvidia/llama-nemotron-rerank-vl-1b-v2:2.3.0` | Default optional VL reranker NIM image. |
-| `nimOperator.nemotron_parse.enabled`   | `false` | Structured-parse NIM (optional). Set `true` to deploy Parse. Enabling this NIM also sets the default PDF extract method to `nemotron_parse`. Default `false` so chart installs honor the "optional and disabled by default" contract in [deployment-options.md](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/deployment-options.md). Image tags follow the [image tag conventions](#image-tag-conventions). |
+| `nimOperator.nemotron_parse.enabled`   | `false` | Nemotron 3.5 Parse NIM (optional). Set `true` to deploy Parse. Enabling this NIM also sets the default PDF extract method to `nemotron_parse`. Default `false` so chart installs honor the "optional and disabled by default" contract in [deployment-options.md](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/deployment-options.md). Image tags follow the [image tag conventions](#image-tag-conventions). |
 | `nimOperator.nemotron_3_nano_omni_30b_a3b_reasoning.enabled` | `false` | Omni 30B caption NIM (optional). Set `true` to enable image captioning — refer to [Image captioning (Omni 30B)](#image-captioning-omni-30b). This VLM is also a supported configurable `/v1/answer` backend. Enabling this key does not enable `/v1/answer`. Refer to [Answer generation (operator-managed LLM)](#answer-generation-llm). Default `false` so chart installs do not silently pull ≈ 62 GiB of BF16 weights or claim a second dedicated GPU. Image tag follows the [image tag conventions](#image-tag-conventions). |
-| `nimOperator.answer_llm.enabled`       | `false` | Generic answer-generation LLM NIM (optional; Super-49B defaults). Set `true` to enable `/v1/answer` — refer to [Answer generation (operator-managed LLM)](#answer-generation-llm). This opt-in does not enable agentic retrieval. Refer to [Agentic retrieval (self-hosted Super-49B)](#agentic-retrieval-llm). Default `false` so installs do not silently claim answer-generation GPUs. |
-| `nimOperator.answer_llm.model`         | `openai/nvidia/llama-3.3-nemotron-super-49b-v1.5` | LiteLLM/OpenAI model id inherited by `serviceConfig.llm.model` when the operator-managed answer LLM is enabled and no explicit service model is set. |
+| `nimOperator.answer_llm.enabled`       | `false` | Generic answer-generation LLM NIM (optional; Nemotron 3.5 Lightning defaults). Set `true` to enable `/v1/answer` — refer to [Answer generation (operator-managed LLM)](#answer-generation-llm). This opt-in does not enable agentic retrieval. Refer to [Agentic retrieval (self-hosted Nemotron 3.5 Lightning)](#agentic-retrieval-llm) for agentic endpoint configuration. Default `false` so installs do not silently claim an answer-generation GPU. |
+| `nimOperator.answer_llm.model`         | `openai/nvidia/nemotron-3.5-lightning-30b-a3b` | LiteLLM/OpenAI model id inherited by `serviceConfig.llm.model` when the operator-managed answer LLM is enabled and no explicit service model is set. |
 | `nimOperator.answer_llm.ragSystemPromptPrefix` | `""` | Optional prompt prefix inherited by `serviceConfig.llm.ragSystemPromptPrefix` only when explicitly set. Leave empty to keep the operator-managed LLM model-neutral and use `serviceConfig.llm.reasoningEnabled` for request-level reasoning control. |
 | `nimOperator.audio.enabled`            | `false` | Parakeet ASR NIM (optional). Set `true` for audio/video transcription; pair with `serviceConfig.nimEndpoints.audioGrpcEndpoint=audio:50051` so the retriever-service can reach it. |
 | `nimOperator.<key>.image.repository`   | `nvcr.io/nim/nvidia/...` | Per-NIM image. |
@@ -1473,34 +1333,86 @@ gated on three conditions ALL holding:
 | `nimOperator.modelProfile`             | `{}`    | Chart-wide NIMCache GPU/profile filter. Applied to every NIMCache that does not have its own override. Refer to [Filtering cached GPU profiles](#filtering-cached-gpu-profiles). |
 | `nimOperator.<key>.modelProfile`       | `{}`    | Per-NIM NIMCache GPU/profile filter. Non-empty values REPLACE the chart-wide default (no merge). Refer to [Filtering cached GPU profiles](#filtering-cached-gpu-profiles). |
 | `nimOperator.<key>.expose.service.port` | `8000` (9000 for audio) | HTTP port. |
-| `nimOperator.<key>.expose.service.grpcPort` | `8001` (50051 for audio) | gRPC port. |
+| `nimOperator.<key>.expose.service.grpcPort` | `8001` (50051 for audio; unset for embedding) | gRPC port. Embedding requires an explicit listener and Service port to opt in. |
 
-The embed NIM leaves performance mode disabled by default. To enable it on a
-supported deployment, copy the complete `nimOperator.vlm_embed.env` list from
-`values.yaml` into your values file. Then uncomment the optional setting:
+#### Native embedding NIM { #native-embedding-nim }
+
+> **Compatible service image required.** This Helm change is unreleased.
+> The chart still defaults to `nvcr.io/nvidia/nemo-microservices/nrl-service:26.8.2`.
+> That service image lacks the revision-pinned Nemotron 3.5 alias metadata and
+> rejects `nvidia/nemotron-3.5-embed-1b` before passage or query inference.
+> Build a service image from current source and override
+> `service.image.repository` and `service.image.tag`; follow [Service image](#1-service-image).
+> For in-pod local models, use a compatible `service-gpu` build through
+> `service.gpuImage.repository` and `service.gpuImage.tag`.
+> A compatible published service release still requires validation before this
+> becomes a ready-to-use default. Validate ingestion and query embedding with
+> the selected service image.
+
+The embedding image uses the native Nemotron 3.5 runtime. Its default environment
+matches development Compose for HTTP, NGC downloads, throughput mode, one GPU,
+and one engine stream per GPU:
 
 ```yaml
 nimOperator:
   vlm_embed:
     env:
-      - name: NIM_HTTP_API_PORT
-        value: "8000"
-      - name: NIM_TRITON_LOG_VERBOSE
-        value: "1"
+      - name: NIM_SERVER_BIND_ADDR
+        value: "0.0.0.0:8000"
+      - name: NIM_ENGINE_MODEL_DOWNLOAD_PROVIDER
+        value: ngc
+      - name: NIM_SERVER_SERVED_MODEL_NAME
+        value: "nvidia/nemotron-3.5-embed-1b"
       - name: OMP_NUM_THREADS
+        value: "1"
+      - name: NIM_PERFORMANCE_MODE
         value: "1"
       - name: NIM_ENGINE_COUNT
         value: "1"
-      # Optional: enable if your NIM build supports throughput mode for this SKU.
-      # - name: NIM_PERFORMANCE_MODE
-      #   value: "1"
+      - name: NIM_ENGINE_STREAM_COUNT
+        value: "1"
 ```
+
+Helm replaces this entire list when you override `nimOperator.vlm_embed.env`.
+Keep `NIM_SERVER_SERVED_MODEL_NAME` aligned with
+`serviceConfig.vectordb.embedModel` for ingestion and query embedding.
+The served alias does not select the checkpoint or precision. Leave
+`NIM_ENGINE_MODEL_NAME` and `NIM_ENGINE_PRECISION` unset for automatic GPU-specific
+selection. The chart leaves batch and sequence limits to the image defaults.
+Throughput mode supplies runtime fallbacks; explicit image limits can override them.
+The cache job also receives `NIM_ENGINE_MODEL_DOWNLOAD_PROVIDER` from this list.
+
+NIM Operator 3.1.2 or newer sets `NIM_ENGINE_MODEL_PATH` to
+`/model/<cache-name>`, which defaults to `/model/nemotron-3-embed-1b`.
+Do not set a conflicting model path in the chart environment. The operator mounts
+the same NIMCache PVC writable at `/model` and `/opt/cache` for model artifacts
+and the runtime cache. Development Compose uses separate persistent volumes at
+those mount paths and stores model artifacts under `/model/embed`.
+
+The chart retains the operator's native health probes, including
+`/v1/health/ready` and its default 20-minute startup budget. This differs from
+the shorter development Compose startup timing. HTTP is enabled on port `8000`.
+To opt in to gRPC, add `NIM_SERVER_GRPC_BIND_ADDR`, for example
+`0.0.0.0:8001`, to the complete environment list and set
+`nimOperator.vlm_embed.expose.service.grpcPort=8001`.
+The embedding NIM receives native OpenTelemetry settings; the chart does not
+inject Triton telemetry defaults for this service.
+
+This default changes the embedding model. Back up existing tables or collections,
+then rebuild and re-ingest them before using Nemotron 3.5. Matching vector
+dimensions do not make different models compatible. For an existing release,
+delete the existing embedding NIMCache and any remaining PVC before upgrading.
+Helm recreates the cache during the upgrade. Follow
+[Changing a NIM image repository or tag](#changing-nim-image-repository-or-tag).
+The chart does not delete these resources automatically. The retained
+`nemotron-3-embed-1b` resource name and DNS label do not change the served model.
 
 > The four "core" NIMs (page_elements, table_structure, ocr, vlm_embed)
 > are enabled and auto-wired by default. Optional NIMs stay off until
 > `nimOperator.<key>.enabled` is `true`. When you opt in, the chart
-> auto-wires Omni captioning and VL reranking into `nim_endpoints`
-> (refer to [Image captioning (Omni 30B)](#image-captioning-omni-30b) and
+> auto-wires Parse, Omni captioning, and VL reranking into `nim_endpoints`
+> (refer to [Nemotron 3.5 Parse](#nemotron-35-parse-optional),
+> [Image captioning (Omni 30B)](#image-captioning-omni-30b), and
 > [Query-time reranking](#query-time-reranking)); other optional NIMs
 > still need an explicit serviceConfig hook (for example
 > `audioGrpcEndpoint` for Parakeet ASR). For minimal installs, prefer the
@@ -1517,9 +1429,8 @@ cache job downloads. The chart exposes this through two values:
 | `nimOperator.modelProfile` | Chart-wide | Applied to every NIMCache that doesn't carry its own override. |
 | `nimOperator.<key>.modelProfile` | Per-NIM | When non-empty, **REPLACES** the chart-wide default (no merge). |
 
-The chart-wide value defaults to `{}`. The `answer_llm` override pins
-the default Super-49B BF16 TP2 profile; other per-NIM values default to
-`{}`. With both values empty, the chart emits no `model:`
+The chart-wide value and all per-NIM values, including `answer_llm`,
+default to `{}`. With both values empty, the chart emits no `model:`
 block and the NIM Operator falls back to its "cache every profile
 applicable to the detected GPUs" default — fine on a single-GPU
 laptop, but on heterogeneous clusters (or any cluster with ≥ 3 NIMs)
@@ -1528,8 +1439,7 @@ runtime.
 
 For `answer_llm`, a single explicit profile in the effective cache
 configuration also sets `NIMService.spec.storage.nimCache.profile`.
-The default Super-49B service therefore requests the same BF16 TP2
-profile as its cache. A non-empty per-NIM configuration replaces the
+The service then requests the same explicit profile as its cache. A non-empty per-NIM configuration replaces the
 chart-wide configuration for both cache and runtime profile selection.
 With no explicit profile, GPU filters alone, or multiple profiles, the
 chart leaves runtime profile selection automatic.
@@ -1538,7 +1448,7 @@ An explicit `NIM_MODEL_PROFILE` entry in `nimOperator.answer_llm.env`,
 including a `valueFrom` entry, takes precedence: the chart omits the
 generated storage profile. Keep that override consistent with the
 cache configuration to avoid downloading another profile at startup.
-To remove the bundled pin, set `nimOperator.answer_llm.modelProfile.profiles=[]`.
+To remove a configured pin, set `nimOperator.answer_llm.modelProfile.profiles=[]`.
 If you also clear the per-NIM configuration entirely, the chart-wide
 configuration applies.
 
@@ -1583,22 +1493,32 @@ Tips:
 
 - Run `ngc registry model list-profiles nvcr.io/nim/nvidia/<image>:<tag>` to enumerate the available profiles for any chart-pinned NIM image and pick the smallest profile that matches your GPU.
 - Filter mismatches surface as `NIMCache` events such as `NoCompatibleProfile`; check with `kubectl describe nimcache <name>`.
-- Empty effective cache configurations preserve operator profile discovery. The default `answer_llm` configuration explicitly pins its BF16 TP2 profile.
+- Empty effective cache configurations preserve operator profile discovery, including the default `answer_llm` configuration.
 
 #### Image tag conventions { #image-tag-conventions }
 
-Every NIM in this chart pins an exact NGC image tag in `values.yaml`
-— there is no `:latest` floating reference. Two tag families show up:
+Most NIMs in this chart pin an exact NGC image tag in `values.yaml`.
+Embedding and Nemotron 3.5 Parse use floating `latest` tags. The embedding
+image uses `pullPolicy: Always` to match development Compose. Validate each
+resolved image with your service release before production rollout. For
+repeatable deployments, mirror a validated image under a fixed tag and override
+the corresponding `nimOperator.<key>.image.repository` and `.image.tag` values.
+The following tag families appear in the chart.
 
 | Family | Example | Meaning |
 | ------ | ------- | ------- |
-| Plain semver | `nemotron-object-detection:2.0.1` | A standard NIM release, identical bytes on every pull. Used by the four core NIMs and the reranker / ASR NIMs. |
-| `<semver>-variant` | `nemotron-parse-v1.2:1.7.0-variant`, `nemotron-3-nano-omni-30b-a3b-reasoning:2.0.4-variant` | The Nemotron Parse and Nemotron 3 Nano Omni 30B builds that ship per-GPU TensorRT engine variants the NIM Operator selects from at reconciliation time (refer to the Omni and Parse rows in the [model hardware requirements](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/prerequisites-support-matrix.md#model-hardware-requirements) table). The `-variant` suffix is the NGC tag that ships alongside this chart and matches footnote ³ of the support matrix. |
+| Floating tag | `nemotron-embed:latest` | Native embedding runtime. Resolve and validate the image before creating a fixed mirror tag. |
+| Floating tag | `nemotron-parse:latest` | Native Nemotron 3.5 Parse runtime with the `/v1/parse` API. Resolve and validate the image before creating a fixed mirror tag. |
+| Plain semver | `nemotron-object-detection:2.0.1` | A standard NIM release, identical bytes on every pull. Used by object detection, OCR, and the reranker / ASR NIMs. |
+| `<semver>-variant` | `nemotron-3-nano-omni-30b-a3b-reasoning:2.0.4-variant`, `nemotron-3.5-lightning-30b-a3b:2.0.9-variant` | Versioned builds with GPU-specific profiles selected by the NIM Operator. Refer to the [model hardware requirements](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/prerequisites-support-matrix.md#model-hardware-requirements) table. |
 
-For air-gapped mirror pipelines: mirror the *exact* tag — both the
-plain semver and the `-variant` form — and do not substitute `:latest`.
-Substituting `:latest` would pin to a moving target that may not match
-the engine plans the NIM Operator profile expects for a given GPU.
+For air-gapped mirror pipelines, mirror each configured image and its model
+assets. Preserve the exact plain semver or `-variant` tag for pinned NIMs.
+For embedding and Parse, record the validated source digest and mirror that
+image under a fixed tag. Reusing `:latest` does not establish that retained
+model-cache contents match a newly resolved image. Validate image and
+model-profile compatibility on your target GPU. Follow the cache migration
+procedure when changing a repository or tag.
 
 If you want a different NIM build on a **new** install, override the tag
 explicitly:
@@ -2018,7 +1938,12 @@ nimOperator:
 serviceConfig:
   nimEndpoints:
     embedInvokeUrl: https://integrate.api.nvidia.com/v1/embeddings
+  vectordb:
+    embedModel: nvidia/nemotron-3.5-embed-1b
 ```
+
+Hosted embedding also defaults to Nemotron 3.5. Set the client model to match
+the endpoint when you replace the self-hosted Nemotron 3.5 NIM.
 
 The chart's resolution order is **explicit URL → operator-managed URL →
 empty**, so per-endpoint overrides Just Work.
@@ -2085,7 +2010,7 @@ ingest shows the same timeout pattern.
 
 Ensure `nim_endpoints.embed_model_name` in the mounted config matches the
 embed NIM SKU (`serviceConfig.vectordb.embedModel`, default
-`nvidia/nemotron-3-embed-1b`). A model mismatch produces
+`nvidia/nemotron-3.5-embed-1b`). A model mismatch produces
 HTTP 404 on `/v1/embeddings`, not a timeout, but is worth ruling out when
 debugging failed ingests.
 
@@ -2519,11 +2444,11 @@ your release tag). Defaults below match
 | Page Elements | `page_elements` | `nvcr.io/nim/nvidia/nemotron-object-detection:2.0.1` |
 | Table Structure | `table_structure` | `nvcr.io/nim/nvidia/nemotron-object-detection:2.0.1` |
 | OCR | `ocr` | `nvcr.io/nim/nvidia/nemotron-ocr-v2:2.0.1` |
-| Text embed | `vlm_embed` | `nvcr.io/nim/nvidia/nemotron-3-embed-1b:2.2.2` |
+| Text embed | `vlm_embed` | `nvcr.io/nim/nvidia/nemotron-embed:latest` |
 | VL reranker (optional) | `rerankqa` | `nvcr.io/nim/nvidia/llama-nemotron-rerank-vl-1b-v2:2.3.0` |
-| Nemotron Parse (optional) | `nemotron_parse` | `nvcr.io/nim/nvidia/nemotron-parse-v1.2:1.7.0-variant` |
+| Nemotron 3.5 Parse (optional) | `nemotron_parse` | `nvcr.io/nim/nvidia/nemotron-parse:latest` |
 | Omni caption or configurable answer VLM (optional) | `nemotron_3_nano_omni_30b_a3b_reasoning` | `nvcr.io/nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:2.0.4-variant` |
-| Answer LLM (optional, Super-49B default) | `answer_llm` | `nvcr.io/nim/nvidia/llama-3.3-nemotron-super-49b-v1.5:2.0.5` |
+| Answer LLM (optional, Nemotron 3.5 Lightning default) | `answer_llm` | `nvcr.io/nim/nvidia/nemotron-3.5-lightning-30b-a3b:2.0.9-variant` |
 | Parakeet ASR (optional) | `audio` | `nvcr.io/nim/nvidia/parakeet-1-1b-ctc-en-us:1.5.0` |
 
 GPU SKU support for `audio` is in [Model hardware requirements](https://github.com/NVIDIA/NeMo-Retriever/blob/main/docs/docs/extraction/prerequisites-support-matrix.md#model-hardware-requirements).

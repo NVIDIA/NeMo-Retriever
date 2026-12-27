@@ -52,6 +52,17 @@ class _FastTokenizer:
             for encoding in self._tokenizer.encode_batch(texts, add_special_tokens=add_special_tokens)
         ]
 
+    def source_offsets(self, text: str) -> list[tuple[int, int]]:
+        """Return original character spans for tokens encoded without special tokens.
+
+        Args:
+            text: Original source, before the tokenizer's normalization.
+
+        Returns:
+            One half-open source character range per token, in token order.
+        """
+        return list(self._tokenizer.encode(text, add_special_tokens=False).offsets)
+
 
 @lru_cache(maxsize=16)
 def load_chunk_tokenizer(
@@ -89,7 +100,11 @@ def load_chunk_tokenizer(
             )
         from tokenizers import Tokenizer
 
-        return _FastTokenizer(Tokenizer.from_file(tokenizer_path))
+        tokenizer = Tokenizer.from_file(tokenizer_path)
+        # Count and split the full input, independent of serialized inference settings.
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        return _FastTokenizer(tokenizer)
     except Exception as exc:
         raise TokenizerUnavailableError(
             "Unable to load the exact tokenizer required for text chunking: "

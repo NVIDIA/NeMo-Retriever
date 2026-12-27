@@ -17,7 +17,7 @@ Three execution surfaces are exposed:
    holding per-document completion events, plus ``job_id`` / ``failures``
    / ``document_ids`` / ``document_filenames`` / ``elapsed_s`` /
    ``job_status`` / ``trace_id`` / ``dataframe``
-   attributes). By default ``return_results=True`` fetches each
+   attributes). Explicit ``return_results=True`` fetches each
    completed document's rows from the status endpoint into
    ``result.dataframe``. Each
    call implicitly opens one server-side job aggregate sized to
@@ -87,15 +87,26 @@ import httpx
 from nemo_retriever.ingestor.results import ResultSchema, concat_ingest_results
 from nemo_retriever.ingestor import _merge_params, ingestor
 from nemo_retriever.common.inline_text import inline_text_source_id, is_blank_inline_corpus, normalize_inline_texts
+from nemo_retriever.ingestor.execute_flags import resolve_return_results_option
+from nemo_retriever.common.vdb.uri import normalize_vdb_upload_kwargs
 from nemo_retriever.common.params import (
     CaptionParams,
     IngestExecuteParams,
     PdfSplitParams,
     StoreParams,
+    UrlFetchParams,
     VdbUploadParams,
     WebhookParams,
 )
-from nemo_retriever.service.client import InMemoryUpload, RetrieverServiceClient, UploadInput
+from nemo_retriever.common.url_fetch import (
+    FetchedUrl,
+    UrlFetchFailure,
+    cleanup_fetched_urls,
+    fetch_urls,
+    normalize_urls,
+    restore_url_source_value,
+)
+from nemo_retriever.service.client import FileUpload, InMemoryUpload, RetrieverServiceClient, UploadInput
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +166,7 @@ class ServiceIngestResult(list):
         a trace id in the job creation event.
     dataframe
         When :meth:`ServiceIngestor.ingest` is called with
-        ``return_results=True`` (the default), a ``pandas.DataFrame``
+        ``return_results=True``, a ``pandas.DataFrame``
         of all successfully ingested rows fetched from the service via
         ``GET /v1/ingest/status/{document_id}``, concatenated in upload
         order. The current default ``result_schema="legacy"`` preserves
@@ -163,7 +174,7 @@ class ServiceIngestResult(list):
         ``inprocess`` / ``batch`` run modes. It preserves full text and strips
         bulky raw image and embedding values from cells before transport. Pass
         ``result_schema="compact"`` to opt into the future compact schema.
-        ``None`` when ``return_results=False``.
+        ``None`` by default, or when ``return_results=False``.
     """
 
     def __init__(self, items: list[dict[str, Any]] | None = None) -> None:
@@ -266,7 +277,13 @@ def _wire_client_stage_params(
 ) -> None:
     """Serialize client overrides for one pipeline stage onto ``spec``."""
     params_dict = _filter_policy_allowed(
-        _strip_server_owned(_params_to_dict(merged), method),
+        _strip_server_owned(
+            _params_to_dict(
+                merged,
+                preserve_none=("nemotron_parse_dflash_tokens",) if spec_key == "extract_params" else (),
+            ),
+            method,
+        ),
         allowed,
     )
     _set_stage_params(spec, spec_key, params_dict)
@@ -304,7 +321,7 @@ def _require_remote_uri(uri: str, method: str, field: str) -> None:
         )
 
 
-def _params_to_dict(value: Any) -> dict[str, Any]:
+def _params_to_dict(value: Any, *, preserve_none: tuple[str, ...] = ()) -> dict[str, Any]:
     """Normalise a fluent-method argument (model | dict | None) to a dict.
 
     Serialises only fields the caller explicitly set on a Pydantic params
@@ -312,14 +329,18 @@ def _params_to_dict(value: Any) -> dict[str, Any]:
     model defaults or validator-populated server fields (API keys, timeouts,
     ``batch_tuning``, etc.) that the worker policy allowlist would reject.
 
-    Drops ``None`` values so the server's defaults can fill them in.
+    Drops ``None`` values so the server's defaults can fill them in, except
+    explicit opt-outs named by ``preserve_none``.
     """
     if value is None:
         return {}
     if hasattr(value, "model_dump"):
         d = value.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+        for key in preserve_none:
+            if key in getattr(value, "model_fields_set", ()) and getattr(value, key) is None:
+                d[key] = None
     elif isinstance(value, dict):
-        d = {k: v for k, v in value.items() if v is not None}
+        d = {k: v for k, v in value.items() if v is not None or k in preserve_none}
     else:
         raise TypeError(f"Cannot serialise {type(value).__name__!r} to a params dict")
     return d
@@ -447,6 +468,9 @@ class ServiceIngestor(ingestor):
         self._base_url = base_url.rstrip("/")
         self._max_concurrency = max_concurrency
         self._request_timeout_s = request_timeout_s
+        self._url_failures: list[UrlFetchFailure] = []
+        self._fetched_urls: list[FetchedUrl] = []
+        self._url_source_map: dict[str, str] = {}
         self._api_token = (api_token or "").strip() or None
         self._inline_texts: list[str] | None = None
         self._document_ids: list[str] = []
@@ -617,6 +641,40 @@ class ServiceIngestor(ingestor):
             self._documents.append(documents)
         else:
             self._documents.extend(documents)
+        return self
+
+    def urls(
+        self,
+        urls: Union[str, Sequence[str]],
+        params: UrlFetchParams | None = None,
+        **kwargs: Any,
+    ) -> "ServiceIngestor":
+        """Add HTTP(S) sources for client-side fetch and service upload.
+
+        Parameters
+        ----------
+        urls
+            One absolute HTTP(S) URL or a sequence of URLs to append.
+        params
+            Shared fetch settings. Existing settings are retained when this
+            append call supplies neither params nor keyword overrides.
+        **kwargs
+            Field overrides for UrlFetchParams.
+
+        Returns
+        -------
+        ServiceIngestor
+            This ingestor for fluent chaining.
+
+        Raises
+        ------
+        ValueError
+            If a URL is empty, relative, or uses a non-HTTP(S) scheme.
+        """
+        self._urls.extend(normalize_urls(urls))
+        if params is not None or kwargs:
+            merged = _merge_params(params, kwargs)
+            self._url_fetch_params = merged if isinstance(merged, UrlFetchParams) else UrlFetchParams(**merged)
         return self
 
     def texts(self, texts: Union[str, Sequence[str]]) -> Self:
@@ -872,8 +930,9 @@ class ServiceIngestor(ingestor):
     def vdb_upload(self, params: Any = None, **kwargs: Any) -> "ServiceIngestor":
         """Record a vector-DB upload sink targeting a remote LanceDB URI.
 
-        ``vdb_kwargs.lancedb_uri`` must be a non-local URI matching the
-        server's ``sinks.vdb_uri_schemes`` allowlist.
+        ``vdb_kwargs.uri`` must be a non-local URI matching the server's
+        ``sinks.vdb_uri_schemes`` allowlist. ``lancedb_uri`` is accepted as
+        an alias; if both are supplied, their values must match.
 
         Sidecar metadata (``meta_dataframe`` + ``meta_source_field`` +
         ``meta_fields``) is uploaded eagerly via ``POST /v1/ingest/sidecar``
@@ -883,6 +942,9 @@ class ServiceIngestor(ingestor):
         """
         merged = _merge_params(params, kwargs) if (params or kwargs) else VdbUploadParams()
         params_dict = _params_to_dict(merged)
+        vdb_kwargs = normalize_vdb_upload_kwargs(params_dict.get("vdb_kwargs"))
+        _require_remote_uri(vdb_kwargs["uri"], "vdb_upload", "vdb_kwargs.uri")
+        params_dict["vdb_kwargs"] = vdb_kwargs
 
         # Resolve sidecar metadata: if the caller supplied a path or an
         # in-memory DataFrame, upload it now and substitute the returned id.
@@ -902,11 +964,6 @@ class ServiceIngestor(ingestor):
             params_dict["meta_fields"] = [str(x) for x in meta_fields]
             params_dict["meta_join_key"] = meta_join
 
-        vdb_kwargs = params_dict.get("vdb_kwargs") or {}
-        if vdb_kwargs:
-            uri = vdb_kwargs.get("lancedb_uri") or vdb_kwargs.get("uri")
-            if uri is not None:
-                _require_remote_uri(uri, "vdb_upload", "vdb_kwargs.lancedb_uri")
         self._pipeline_spec["vdb_upload_params"] = params_dict
         return self
 
@@ -1207,11 +1264,12 @@ class ServiceIngestor(ingestor):
             in service mode is driven by the pipeline spec, not by
             execute-time knobs).
         return_results
-            When ``True`` (default), fetch each completed document's
+            Defaults to ``False``. When ``True``, fetch each completed document's
             ``result_data`` from ``GET /v1/ingest/status/{id}`` and
             expose the combined rows on ``result.dataframe`` as a
             ``pandas.DataFrame``. Set to ``False`` to skip those HTTP
-            round-trips when only job metadata is needed.
+            round-trips when only job metadata is needed. Omitted values and
+            ``None`` skip result downloads. Disk output still fetches rows.
         result_schema
             ``"legacy"`` (default) preserves the existing service
             DataFrame column layout with bulky values stripped and emits
@@ -1245,7 +1303,7 @@ class ServiceIngestor(ingestor):
         )
         del params, kwargs
         self._validate_input_sources(self._inline_texts)
-        if not self._documents and not self._buffers and is_blank_inline_corpus(self._inline_texts):
+        if not self._documents and not self._buffers and not self._urls and is_blank_inline_corpus(self._inline_texts):
             self._document_ids.clear()
             self._last_run_elapsed_s = 0.0
             self._last_job_id = None
@@ -1422,11 +1480,8 @@ class ServiceIngestor(ingestor):
         return_traces = (
             bool(kwargs["return_traces"]) if "return_traces" in kwargs else _from_params("return_traces", default=False)
         )
-        return_results = (
-            bool(kwargs["return_results"])
-            if "return_results" in kwargs
-            else _from_params("return_results", default=True)
-        )
+        requested_results = resolve_return_results_option(params, kwargs)
+        return_results = False if requested_results is None else requested_results
         result_schema = cls._normalize_result_schema(
             kwargs["result_schema"]
             if "result_schema" in kwargs
@@ -1466,6 +1521,7 @@ class ServiceIngestor(ingestor):
         * ``{"event": "job_finalized"|"job_partial"|"job_failed", "job_id": ..., ...}``
         """
         result_schema = self._normalize_result_schema(result_schema)
+        self._validate_input_sources(self._inline_texts)
         return self._ingest_stream_with_retain(
             retain_results,
             result_schema=result_schema,
@@ -1487,23 +1543,33 @@ class ServiceIngestor(ingestor):
     ) -> AsyncIterator[dict[str, Any]]:
         """Async generator yielding events as documents are processed."""
         result_schema = self._normalize_result_schema(result_schema)
-        files = self._collect_inputs()
-        if not files:
-            return
+        self._reset_run_state()
+        collection_task = asyncio.create_task(asyncio.to_thread(self._collect_inputs))
+        try:
+            try:
+                files = await asyncio.shield(collection_task)
+            except asyncio.CancelledError:
+                await self._finish_cancelled_input_collection(collection_task)
+                raise
+            for event in self._url_failure_events():
+                yield event
+            if not files:
+                return
 
-        self._document_ids.clear()
-        async for evt in self._aingest_stream_impl(
-            files,
-            retain_results=retain_results,
-            result_schema=result_schema,
-            return_embeddings=return_embeddings,
-            return_images=return_images,
-        ):
-            if evt.get("event") == "upload_complete":
-                did = evt.get("document_id")
-                if did:
-                    self._document_ids.append(did)
-            yield evt
+            async for evt in self._aingest_stream_impl(
+                files,
+                retain_results=retain_results,
+                result_schema=result_schema,
+                return_embeddings=return_embeddings,
+                return_images=return_images,
+            ):
+                if evt.get("event") == "upload_complete":
+                    did = evt.get("document_id")
+                    if did:
+                        self._document_ids.append(did)
+                yield evt
+        finally:
+            self._cleanup_url_inputs()
 
     # ------------------------------------------------------------------
     # Async helper used by both sync and async streaming entry points
@@ -1518,11 +1584,15 @@ class ServiceIngestor(ingestor):
         return_images: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Like :meth:`ingest_stream` but passes server-side retention to the HTTP client."""
+        self._reset_run_state()
         files = self._collect_inputs()
+        failure_events = self._url_failure_events()
         if not files:
-            return iter(())
-
-        self._document_ids.clear()
+            try:
+                yield from failure_events
+            finally:
+                self._cleanup_url_inputs()
+            return
 
         def _record_doc_id(evt: dict[str, Any]) -> None:
             if evt.get("event") == "upload_complete":
@@ -1543,7 +1613,15 @@ class ServiceIngestor(ingestor):
             )
 
         bridge = _AsyncToSyncBridge(_factory)
-        return iter(bridge)
+
+        def _events() -> Iterator[dict[str, Any]]:
+            try:
+                yield from failure_events
+                yield from bridge
+            finally:
+                self._cleanup_url_inputs()
+
+        yield from _events()
 
     async def _aingest_stream_impl(
         self,
@@ -1569,7 +1647,7 @@ class ServiceIngestor(ingestor):
             pipeline_spec=pipeline_payload,
             retain_results=retain_results,
         ):
-            yield evt
+            yield self._restore_url_event(evt)
 
     @staticmethod
     async def _wrap_for_capture(
@@ -1590,7 +1668,7 @@ class ServiceIngestor(ingestor):
         *,
         return_failures: bool = False,
         return_traces: bool = False,
-        return_results: bool = True,
+        return_results: bool | None = False,
         result_schema: ResultSchema = "legacy",
         return_embeddings: bool = False,
         return_images: bool = False,
@@ -1658,17 +1736,71 @@ class ServiceIngestor(ingestor):
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+    @staticmethod
+    async def _finish_cancelled_input_collection(collection_task: asyncio.Task[list[UploadInput]]) -> None:
+        """Wait for a shielded preparation thread before its owner cleans up."""
+
+        while not collection_task.done():
+            try:
+                await asyncio.shield(collection_task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        try:
+            collection_task.result()
+        except Exception:
+            logger.exception("Service input collection failed while cancellation was being handled")
+
+    def _reset_run_state(self) -> None:
+        self._document_ids.clear()
+        self._last_job_id = None
+        self._last_run_elapsed_s = 0.0
+
+    def _cleanup_url_inputs(self) -> None:
+        cleanup_fetched_urls(self._fetched_urls)
+        self._fetched_urls = []
+        self._url_source_map = {}
+
+    def _restore_url_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        filename = event.get("filename")
+        restored = restore_url_source_value(filename, self._url_source_map)
+        if restored == filename:
+            return event
+        translated = dict(event)
+        translated["filename"] = restored
+        return translated
+
+    def _url_failure_events(self) -> list[dict[str, Any]]:
+        return [
+            {"event": "upload_failed", "filename": failure.url, "error": f"URL fetch failed: {failure.message}"}
+            for failure in self._url_failures
+        ]
 
     def _has_mixed_inline_sources(self) -> bool:
-        return bool(self._inline_texts) and bool(self._documents or self._buffers)
+        return bool(self._inline_texts) and bool(self._documents or self._buffers or self._urls)
 
     def _collect_inputs(self) -> list[UploadInput]:
         """Gather filesystem and in-memory inputs for the service client."""
         self._validate_input_sources(self._inline_texts)
-        if not self._documents and not self._buffers and is_blank_inline_corpus(self._inline_texts):
+        self._cleanup_url_inputs()
+        if not self._documents and not self._buffers and not self._urls and is_blank_inline_corpus(self._inline_texts):
             return []
 
         files: list[UploadInput] = [Path(p) for p in self._documents]
+
+        self._fetched_urls, self._url_failures = fetch_urls(self._urls, self._url_fetch_params)
+        self._url_source_map = {item.transport_path: item.url for item in self._fetched_urls}
+        for item in self._fetched_urls:
+            files.append(
+                FileUpload(
+                    path=item.local_path,
+                    filename=item.transport_path,
+                    content_type=item.content_type,
+                    classification_filename=item.classification_filename,
+                    metadata={"_nrl_source_url": item.url},
+                )
+            )
 
         if self._buffers:
             import tempfile
