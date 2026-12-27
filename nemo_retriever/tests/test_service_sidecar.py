@@ -377,7 +377,8 @@ def test_split_gateway_memory_sidecar_is_bound_to_claimed_work(tmp_path: Path) -
         pipeline_overrides=PipelineOverridesConfig(sinks=SinksConfig(vdb_uri_schemes=["s3://"])),
         work_queue=WorkQueueConfig(spool_directory=str(tmp_path / "spool")),
     )
-    with TestClient(create_app(config)) as client:
+    config.vectordb.internal_api_token = "internal-test-token"
+    with TestClient(create_app(config), headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         upload = client.post(
             "/v1/ingest/sidecar",
             files={"file": ("meta.csv", _csv_bytes(), "text/csv")},

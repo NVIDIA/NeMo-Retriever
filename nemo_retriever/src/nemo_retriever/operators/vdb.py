@@ -6,16 +6,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import nvtx
 import pandas as pd
+import pyarrow as pa
 
 from nemo_retriever.common.vdb.adt_vdb import CollectionWriteContext, UnsupportedVDBOperation, VDB
 from nemo_retriever.common.vdb.factory import get_vdb_op_cls
 from nemo_retriever.common.vdb.records import (
+    CanonicalRecordBatch,
+    ConversionTally,
     _iter_client_vdb_records,
+    embedding_arrow_column,
+    embedding_vector,
+    iter_canonical_record_batches,
     normalize_retrieval_results,
     to_client_vdb_records,
     validate_collection_retrieval_results,
@@ -51,63 +58,38 @@ def _iter_batch_rows(batches: Iterable[pd.DataFrame]) -> Iterator[dict[str, Any]
         yield from batch.to_dict(orient="records")
 
 
-def _coerce_embedding_vector(value: Any) -> list[float] | None:
-    if isinstance(value, dict):
-        value = value.get("embedding")
-    if not isinstance(value, list):
-        tolist = getattr(value, "tolist", None)
-        if callable(tolist):
-            value = tolist()
-    if isinstance(value, list) and value:
-        try:
-            return [float(x) for x in value]
-        except (TypeError, ValueError):
-            return None
-    return None
+def _iter_batch_rows_with_vectors(
+    batches: Iterable[pd.DataFrame], *, embedding_column: str
+) -> Iterator[tuple[list[dict[str, Any]], pa.Array]]:
+    """Yield each batch's graph rows without the embedding column, plus that column as Arrow."""
+
+    for batch in batches:
+        if embedding_column in batch.columns:
+            vectors = embedding_arrow_column(batch[embedding_column], length=len(batch))
+            rows = batch.drop(columns=[embedding_column]).to_dict(orient="records")
+        else:
+            vectors = pa.nulls(len(batch), pa.list_(pa.float32()))
+            rows = batch.to_dict(orient="records")
+        yield rows, vectors
 
 
-def _is_direct_embedding_column(column_name: object) -> bool:
-    name = str(column_name).strip().lower()
-    return "embedding" in name or name == "vector" or name.endswith("_vector")
-
-
-def _embedding_error(value: Any) -> str | None:
-    if not isinstance(value, dict):
-        return None
-    error = value.get("error")
-    if error is None:
-        return None
-    message = str(error).strip()
-    return message or None
-
-
-def query_vectors_from_embedded_dataframe(df: pd.DataFrame) -> list[list[float]]:
-    """Extract one query vector per row from batch-embed output (metadata or payload columns)."""
+def query_vectors_from_embedded_dataframe(
+    df: pd.DataFrame,
+    *,
+    embedding_column: str = "embedding",
+) -> list[list[float]]:
+    """Return one query vector per row from the embed stage's output column."""
+    if embedding_column not in df.columns:
+        raise ValueError(f"Expected query embeddings in the '{embedding_column}' column; columns={list(df.columns)}")
+    error_column = f"{embedding_column}_error"
+    errors = df[error_column].tolist() if error_column in df.columns else [None] * len(df)
     vectors: list[list[float]] = []
-    for _, row in df.iterrows():
-        vec: list[float] | None = None
-        embedding_error: str | None = None
-        md = row.get("metadata")
-        if isinstance(md, dict):
-            vec = _coerce_embedding_vector(md)
-            embedding_error = _embedding_error(md)
-        if vec is None:
-            for col in df.columns:
-                if col == "metadata":
-                    continue
-                val = row.get(col)
-                if isinstance(val, dict) or _is_direct_embedding_column(col):
-                    vec = _coerce_embedding_vector(val)
-                    embedding_error = embedding_error or _embedding_error(val)
-                if vec is not None:
-                    break
-        if vec is None:
-            error_suffix = f"; embedding error: {embedding_error}" if embedding_error else ""
-            raise ValueError(
-                "Expected query embeddings in each row's metadata['embedding'] or a payload column "
-                f"with key 'embedding'; columns={list(df.columns)}{error_suffix}"
-            )
-        vectors.append(vec)
+    for index, (value, error) in enumerate(zip(df[embedding_column].tolist(), errors)):
+        vector = embedding_vector(value)
+        if vector is None:
+            suffix = f"; embedding error: {error}" if isinstance(error, str) and error.strip() else ""
+            raise ValueError(f"Query row {index} has no vector in the '{embedding_column}' column{suffix}")
+        vectors.append(vector)
     return vectors
 
 
@@ -125,6 +107,7 @@ class IngestVdbOperator(AbstractOperator):
         vdb_op: str | None = None,
         vdb_kwargs: dict[str, Any] | None = None,
         _embedding_params: Any | None = None,
+        embedding_column: str = "embedding",
     ) -> None:
         merged = dict(vdb_kwargs or {})
         clean_kwargs, sidecar = split_sidecar_from_vdb_kwargs(merged)
@@ -134,7 +117,9 @@ class IngestVdbOperator(AbstractOperator):
             vdb_op=vdb_op,
             vdb_kwargs=merged,
             **deferred_metadata,
+            embedding_column=embedding_column,
         )
+        self._embedding_column = embedding_column
         self._vdb_kwargs = clean_kwargs
         self._sidecar_spec = sidecar
         self._sidecar_lookup: dict[str, dict[str, Any]] | None = None
@@ -153,7 +138,7 @@ class IngestVdbOperator(AbstractOperator):
     def process(self, data: Any, **kwargs: Any) -> Any:
         # Graph ingest emits flat embedded rows, while
         # nv-ingest-client VDB.run still expects nested Nemo Retriever Library (NRL) records.
-        records = to_client_vdb_records(data)
+        records = to_client_vdb_records(data, embedding_column=self._embedding_column)
         if self._sidecar_spec is not None and self._sidecar_lookup is not None:
             records = apply_sidecar_metadata_to_client_batches(
                 records,
@@ -184,7 +169,10 @@ class IngestVdbOperator(AbstractOperator):
         if not self._supports_stream_ingest():
             raise UnsupportedVDBOperation(f"{type(self._vdb).__name__} does not implement stream_ingest()")
 
-        records: Iterable[dict[str, Any]] = _iter_client_vdb_records(_iter_batch_rows(batches))
+        records: Iterable[dict[str, Any]] = _iter_client_vdb_records(
+            _iter_batch_rows(batches),
+            embedding_column=self._embedding_column,
+        )
         if self._sidecar_spec is not None and self._sidecar_lookup is not None:
             undecorated_records = records
 
@@ -217,6 +205,90 @@ class IngestVdbOperator(AbstractOperator):
             )
         return submitted_records
 
+    def _supports_worker_write(self) -> bool:
+        """Return whether ``ingest(return_results=False)`` writes this VDB from the Ray workers."""
+
+        return bool(getattr(self._vdb, "supports_worker_write", False))
+
+    @contextmanager
+    def _worker_write(self) -> Iterator["IngestVdbOperator"]:
+        """Yield the picklable copy of this sink that one worker-native write runs on.
+
+        Ray write tasks call its ``_write_partition`` and the driver its ``_commit_partitions``. It
+        carries the backend from ``worker_write()`` and the sidecar lookup built on the driver, so
+        write tasks do not re-read the sidecar file.
+        """
+
+        with self._vdb.worker_write() as vdb:
+            writer = type(self)(vdb=vdb, embedding_column=self._embedding_column)
+            if self._sidecar_spec is not None:
+                writer._sidecar_spec = {
+                    key: value for key, value in self._sidecar_spec.items() if key != "meta_dataframe"
+                }
+                writer._sidecar_lookup = self._sidecar_lookup
+            yield writer
+
+    def _write_partition(self, frame: pd.DataFrame) -> dict[str, Any]:
+        """Ray-worker side of the worker-native sink: write the canonical projection of one block."""
+
+        tally = ConversionTally(embedding_column=self._embedding_column)
+        if self._vdb.worker_write_batches:
+            receipt = self._vdb.write_partition(self._canonical_batches([frame], tally=tally))
+        else:
+            receipt = self._vdb.write_partition_records(self._canonical_records([frame], tally=tally))
+        # The fail-closed rules (no row converted, searchable rows without embeddings) are
+        # decided over the whole upload in ``_commit_partitions``, not per partition.
+        receipt["conversion"] = tally.snapshot()
+        return receipt
+
+    def _commit_partitions(self, receipts: list[dict[str, Any]]) -> int:
+        """Driver side of the worker-native sink: commit every receipt at once; return submitted records.
+
+        Applies the stream path's conversion rules once, over all partitions, before anything is committed.
+        """
+
+        tally = ConversionTally(embedding_column=self._embedding_column)
+        for receipt in receipts:
+            tally.absorb(receipt["conversion"])
+        tally.finish()
+        self._vdb.commit_partitions(receipts)
+        return tally.converted_count
+
+    def _canonical_records(
+        self, batches: Iterable[pd.DataFrame], *, tally: ConversionTally | None = None
+    ) -> Iterator[dict[str, Any]]:
+        records = _iter_client_vdb_records(
+            _iter_batch_rows(batches), embedding_column=self._embedding_column, tally=tally
+        )
+        sidecar = self._sidecar_decorator()
+        return records if sidecar is None else (sidecar(record) for record in records)
+
+    def _canonical_batches(
+        self, batches: Iterable[pd.DataFrame], *, tally: ConversionTally | None = None
+    ) -> Iterator[CanonicalRecordBatch]:
+        sidecar = self._sidecar_decorator()
+        for batch in iter_canonical_record_batches(
+            _iter_batch_rows_with_vectors(batches, embedding_column=self._embedding_column),
+            embedding_column=self._embedding_column,
+            tally=tally,
+        ):
+            if sidecar is not None:
+                for record in batch.records:
+                    sidecar(record)
+            yield batch
+
+    def _sidecar_decorator(self) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+        """Return the in-place sidecar merge for one canonical record, or None when unconfigured."""
+        spec, lookup = self._sidecar_spec, self._sidecar_lookup
+        if spec is None or lookup is None:
+            return None
+        return lambda record: _apply_sidecar_metadata_to_client_record(
+            record,
+            lookup=lookup,
+            meta_fields=spec["meta_fields"],
+            join_key=spec["meta_join_key"],
+        )
+
     def postprocess(self, data: Any, **kwargs: Any) -> Any:
         return data
 
@@ -231,6 +303,8 @@ class RetrieveVdbOperator(AbstractOperator):
         vdb_op: str | None = None,
         vdb_kwargs: dict[str, Any] | None = None,
         explode_for_rerank: bool = False,
+        _query_text_column: str | None = None,
+        embedding_column: str = "embedding",
     ) -> None:
         merged = dict(vdb_kwargs or {})
         clean_kwargs, _sidecar = split_sidecar_from_vdb_kwargs(merged)
@@ -240,11 +314,89 @@ class RetrieveVdbOperator(AbstractOperator):
             vdb_op=vdb_op,
             vdb_kwargs=clean_kwargs,
             explode_for_rerank=explode_for_rerank,
+            _query_text_column=_query_text_column,
+            embedding_column=embedding_column,
         )
         self._vdb_kwargs = clean_kwargs
         self._retrieval_vdb_kwargs = clean_kwargs
         self._vdb = _construct_vdb(vdb=vdb, vdb_op=vdb_op, vdb_kwargs=clean_kwargs)
         self._explode_for_rerank = bool(explode_for_rerank)
+        self._query_text_column = _query_text_column
+        self._embedding_column = embedding_column
+
+    def run(self, data: Any, **kwargs: Any) -> Any:
+        """Retrieve hits, regrouping expanded rows for the default query graph.
+
+        Without ``_query_text_column``, use the standard operator lifecycle:
+        extract vectors from an embedded DataFrame when needed, retrieve, and
+        optionally prepare the hits for reranking. Direct vector callers and
+        caller-supplied graphs retain this path's existing result contract.
+
+        The default query graph sets ``_query_text_column``. This path searches
+        each embedded row with its matching chunk text, then fuses split-row
+        rankings into one group per original query using reciprocal rank fusion
+        with ``k=60``. Unsplit rankings and scores remain unchanged.
+
+        Parameters
+        ----------
+        data : Any
+            Precomputed query vectors or an embedded pandas DataFrame for the
+            standard path. The expansion path requires an embedded DataFrame
+            with ``_nrl_query_index`` and the configured query text column.
+            Preserve both columns through embedding. Each integer index refers
+            to a position in the original ``query_texts`` sequence; repeated
+            query strings still have distinct indices. The text column contains
+            each row's admitted chunk text, not the original full query.
+        **kwargs : Any
+            Retrieval options passed to the VDB. For the expansion path,
+            ``query_texts`` must contain the original full input query strings
+            in input order. ``top_k`` limits the fused candidates per original
+            query and defaults to 10. When reranking is enabled, these original
+            strings pair with the fused hits. Collection retrieval requires
+            both ``scope`` and ``collection_name``.
+
+        Returns
+        -------
+        Any
+            Ranked hit lists in input query order. With ``explode_for_rerank``
+            and nonempty ``query_texts``, list results become a long DataFrame
+            containing the original queries and hit payloads for the downstream
+            reranker; this method does not rerank them itself. Collection
+            results retain their ``(hit_lists, metadata)`` tuple: the expansion
+            path regroups only the hit lists and preserves the metadata
+            unchanged. Tuple results are not expanded into a rerank DataFrame.
+
+        Raises
+        ------
+        ValueError
+            If expansion columns, embeddings, original query indices, or
+            per-row retrieval groups are missing or invalid. Preserve the index
+            and text columns through embedding, provide the original full
+            ``query_texts``, and require one VDB result group per embedded row.
+            Every original query must retain at least one embedded row. For a
+            collection configuration error, provide both ``scope`` and
+            ``collection_name``. Backend validation errors also propagate.
+        """
+        if self._query_text_column is None:
+            return super().run(data, **kwargs)
+        from nemo_retriever.query.expansion import QUERY_INDEX_COLUMN, regroup_query_hits
+
+        if not isinstance(data, pd.DataFrame) or not {QUERY_INDEX_COLUMN, self._query_text_column} <= set(data.columns):
+            raise ValueError(
+                f"Query embedding output must be a pandas DataFrame containing {QUERY_INDEX_COLUMN!r} "
+                f"and {self._query_text_column!r}; preserve these columns through embedding and pass "
+                "the original full input query strings as query_texts"
+            )
+        query_texts = list(kwargs.get("query_texts") or [])
+        vectors = self.preprocess(data, **kwargs)
+        aligned = {**kwargs, "query_texts": data[self._query_text_column].tolist()}
+        hits = self.process(vectors, **aligned)
+        chunks = hits[0] if isinstance(hits, tuple) else hits
+        grouped = regroup_query_hits(
+            chunks, data[QUERY_INDEX_COLUMN].tolist(), query_count=len(query_texts), top_k=int(kwargs.get("top_k", 10))
+        )
+        result = (grouped, hits[1]) if isinstance(hits, tuple) else grouped
+        return self.postprocess(result, **kwargs)
 
     def get_index_metadata(self, key: str, **kwargs: Any) -> str | None:
         """Read one index metadata value through the configured VDB."""
@@ -252,7 +404,7 @@ class RetrieveVdbOperator(AbstractOperator):
 
     def preprocess(self, data: Any, **kwargs: Any) -> Any:
         if isinstance(data, pd.DataFrame):
-            return query_vectors_from_embedded_dataframe(data)
+            return query_vectors_from_embedded_dataframe(data, embedding_column=self._embedding_column)
         return data
 
     def process(
@@ -301,4 +453,6 @@ class RetrieveVdbOperator(AbstractOperator):
 
         if not isinstance(data, list):
             return data
-        return hits_lists_to_rerank_dataframe(list(query_texts), data)
+        return hits_lists_to_rerank_dataframe(
+            list(query_texts), data, include_query_index=self._query_text_column is not None
+        )

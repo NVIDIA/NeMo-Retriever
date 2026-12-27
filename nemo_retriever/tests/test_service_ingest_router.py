@@ -865,7 +865,9 @@ async def test_gateway_admission_failure_restores_sidecar(
     from nemo_retriever.service.services import sidecar_store
 
     unregistered: list[str] = []
-    restored: list[str] = []
+    store = sidecar_store.SidecarStore(max_entries=1)
+    entry = store.put(filename="metadata.csv", content_type="text/csv", payload=b"x")
+    assert store.consume(entry.sidecar_id, reserve=True) is entry
 
     async def _spool_failure(*_args: Any, **_kwargs: Any) -> None:
         raise failure
@@ -884,7 +886,7 @@ async def test_gateway_admission_failure_restores_sidecar(
     monkeypatch.setattr(
         sidecar_store,
         "get_sidecar_store",
-        lambda: SimpleNamespace(restore=restored.append),
+        lambda: store,
     )
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(config=SimpleNamespace(mode="gateway"))))
 
@@ -895,13 +897,14 @@ async def test_gateway_admission_failure_restores_sidecar(
             WorkItem(
                 id="spooled",
                 job_id="job",
-                sidecar_attachment=("sidecar-key", SimpleNamespace()),
+                sidecar_attachment=(entry, SimpleNamespace()),
             ),
             manifest_entry_id=None,
         )
 
     assert unregistered == ["spooled"]
-    assert restored == ["sidecar-key"]
+    assert store.get(entry.sidecar_id) is entry
+    assert store.stats()["entries"] == 1
 
 
 @pytest.mark.anyio

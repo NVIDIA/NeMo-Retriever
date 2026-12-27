@@ -195,8 +195,9 @@ def app_with_stub_pool(monkeypatch: pytest.MonkeyPatch):
         pipeline=PipelinePoolConfig(realtime_workers=1, batch_workers=1),
         pipeline_overrides=PipelineOverridesConfig(),
     )
+    cfg.vectordb.internal_api_token = "internal-test-token"
     app = create_app(cfg)
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-NRL-Internal-Token": "internal-test-token"}) as client:
         yield client
 
 

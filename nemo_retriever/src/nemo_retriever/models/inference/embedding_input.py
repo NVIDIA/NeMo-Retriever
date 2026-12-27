@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,13 +29,31 @@ from nemo_retriever.common.schemas.embedding import (
     requires_text_admission,
     select_embedding_text,
 )
-from nemo_retriever.models import resolve_embed_model, resolve_local_embed_model
+from nemo_retriever.models import (
+    NEMOTRON_35_EMBED_BF16_MODEL,
+    NEMOTRON_35_EMBED_MODEL,
+    NEMOTRON_35_EMBED_NVFP4_MODEL,
+    resolve_embed_model,
+    resolve_local_embed_model,
+)
 from nemo_retriever.models.embed_model_spec import (
     EmbedModelSpec,
     resolve_embed_model_spec,
 )
 from nemo_retriever.models.hf_model_registry import HF_MODEL_REVISIONS
 from nemo_retriever.models.inference.retrieval_template import load_retrieval_template
+
+
+_NEMOTRON_35_NIM_MAX_INPUT_BYTES = 65536
+_NEMOTRON_35_EMBED_MODELS = frozenset(
+    {
+        NEMOTRON_35_EMBED_MODEL,
+        NEMOTRON_35_EMBED_BF16_MODEL,
+        NEMOTRON_35_EMBED_NVFP4_MODEL,
+        "nvidia/Nemotron-3.5-Embed-8B-BF16",
+        "nvidia/Nemotron-3.5-Embed-8B-NVFP4",
+    }
+)
 
 
 def _stable_json(value: Any) -> str:
@@ -137,7 +156,7 @@ class EmbeddingSplitPlan:
 
 @dataclass(frozen=True)
 class EmbeddingInputPolicy:
-    """Plan text inputs so every formatted prompt fits the model input limit."""
+    """Plan text inputs within formatted-token and optional UTF-8 byte limits."""
 
     tokenizer: ChunkTokenizer
     max_tokens: int
@@ -147,10 +166,20 @@ class EmbeddingInputPolicy:
     add_special_tokens: bool = True
     image: bool = False
     formatted_token_counter: Callable[[str], int] | None = None
+    max_input_bytes: int | None = None
+    strip_existing_prefix: bool = True
 
     def __post_init__(self) -> None:
         if self.max_tokens <= 0:
             raise ValueError("Embedding input max_tokens must be positive")
+        if self.max_input_bytes is not None and self.max_input_bytes <= 0:
+            raise ValueError("Embedding input max_input_bytes must be positive")
+
+    def _fits_input_bytes(self, text: str) -> bool:
+        return self.max_input_bytes is None or len(self._format(text).encode("utf-8")) <= self.max_input_bytes
+
+    def _fits(self, text: str) -> bool:
+        return self._fits_input_bytes(text) and self._formatted_token_count(text) <= self.max_tokens
 
     def _formatted_token_count(self, text: str) -> int:
         formatted = self._format(text)
@@ -164,7 +193,13 @@ class EmbeddingInputPolicy:
                 render_retrieval_input,
             )
 
-            return render_retrieval_input(self.retrieval_template, self.prefix, text, image=self.image)
+            return render_retrieval_input(
+                self.retrieval_template,
+                self.prefix,
+                text,
+                image=self.image,
+                strip_existing_prefix=self.strip_existing_prefix,
+            )
         return format_embedding_input(text, self.prefix, prefix_if_missing=self.prefix_if_missing)
 
     def _formatted_token_counts(self, texts: list[str]) -> list[int]:
@@ -186,19 +221,61 @@ class EmbeddingInputPolicy:
         while low <= high:
             candidate = (low + high) // 2
             text = self.tokenizer.decode(token_ids[start:candidate], skip_special_tokens=False)
-            if text and self._formatted_token_count(text) <= self.max_tokens:
+            if text and self._fits(text):
                 best = candidate
                 low = candidate + 1
             else:
                 high = candidate - 1
         if best == start:
             raise ValueError(
-                "Embedding input cannot fit one content token after applying the model prefix and special tokens"
+                "Embedding input cannot fit one content token within the input limits "
+                "after applying the model prefix and special tokens"
             )
         return best
 
+    def _split_source(self, text: str) -> tuple[EmbeddingSplitChild, ...]:
+        # Normalizers can remove or replace source characters. Never rebuild
+        # such inputs from decoded tokens: slice the original string instead.
+        source_offsets = getattr(self.tokenizer, "source_offsets", None)
+        if not callable(source_offsets):
+            raise ValueError(
+                "Embedding input cannot be split without changing its source text because the tokenizer "
+                "does not expose source offsets. "
+                "Use the pinned fast tokenizer artifact for this embedding model."
+            )
+        offsets = source_offsets(text)
+        token_starts = [start for start, _ in offsets]
+        token_ends = [end for _, end in offsets]
+        children: list[EmbeddingSplitChild] = []
+        start = 0
+        while start < len(text):
+            low, high, best = start + 1, len(text), start
+            while low <= high:
+                end = (low + high) // 2
+                if self._fits(text[start:end]):
+                    best = end
+                    low = end + 1
+                else:
+                    high = end - 1
+            if best == start:
+                raise ValueError(
+                    "Embedding input cannot fit a source character within the formatted input limits. "
+                    "Increase the token or byte budget if supported by the endpoint, or use a model with larger limits."
+                )
+            children.append(
+                EmbeddingSplitChild(
+                    content=text[start:best],
+                    start_token=bisect_right(token_ends, start),
+                    end_token=bisect_left(token_starts, best),
+                )
+            )
+            start = best
+        return tuple(children)
+
     def _split(self, text: str) -> tuple[EmbeddingSplitChild, ...]:
         token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+        if self.tokenizer.decode(token_ids, skip_special_tokens=False) != text:
+            return self._split_source(text)
         children: list[EmbeddingSplitChild] = []
         start = 0
         while start < len(token_ids):
@@ -207,10 +284,7 @@ class EmbeddingInputPolicy:
             # an exact, fitting boundary rather than rejecting splittable text.
             while end > start:
                 chunk = self.tokenizer.decode(token_ids[start:end], skip_special_tokens=False)
-                if (
-                    self.tokenizer.encode(chunk, add_special_tokens=False) == token_ids[start:end]
-                    and self._formatted_token_count(chunk) <= self.max_tokens
-                ):
+                if self.tokenizer.encode(chunk, add_special_tokens=False) == token_ids[start:end] and self._fits(chunk):
                     break
                 end -= 1
             else:
@@ -234,7 +308,9 @@ class EmbeddingInputPolicy:
         return tuple(
             EmbeddingSplitPlan(
                 formatted_tokens=token_count,
-                children=self._split(text) if token_count > self.max_tokens else (),
+                children=(
+                    self._split(text) if token_count > self.max_tokens or not self._fits_input_bytes(text) else ()
+                ),
             )
             for text, token_count in zip(inputs, counts)
         )
@@ -250,15 +326,21 @@ def _split_row_updates(
     parent_id = _parent_id(row.to_dict(), text)
     source_metadata = row.get("metadata")
     updates: list[dict[str, Any]] = []
+    token_ranges: set[tuple[int, int]] = set()
     for chunk_index, split_child in enumerate(plan.children):
         child: dict[str, Any] = {selected_column: split_child.content}
         if selected_column == "text" and "content" in row:
             child["content"] = split_child.content
         metadata = copy.deepcopy(source_metadata) if isinstance(source_metadata, dict) else {}
         child["metadata"] = metadata
-        chunk_id = hashlib.sha256(
-            f"{parent_id}\0{split_child.start_token}\0{split_child.end_token}".encode("utf-8")
-        ).hexdigest()
+        token_range = (split_child.start_token, split_child.end_token)
+        identity = f"{parent_id}\0{split_child.start_token}\0{split_child.end_token}"
+        if token_range in token_ranges:
+            # Several source slices can share a normalized token span, even
+            # an empty span when every character in the slice is normalized away.
+            identity += f"\0{chunk_index}"
+        token_ranges.add(token_range)
+        chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
         metadata.update(
             embedding_split_metadata(
                 content=split_child.content,
@@ -374,6 +456,8 @@ def resolve_embedding_input_policy(
     cache_dir: str | None = None,
     prefix_if_missing: bool = False,
     checkpoint: EmbedModelSpec | None = None,
+    max_input_bytes: int | None = None,
+    strip_existing_prefix: bool = True,
 ) -> EmbeddingInputPolicy:
     """Resolve a model-pinned input policy shared by local and remote adapters."""
     if configured_max_tokens <= 0:
@@ -387,7 +471,8 @@ def resolve_embedding_input_policy(
         if model_id not in HF_MODEL_REVISIONS and not Path(model_id).expanduser().is_dir() and revision is None:
             raise ValueError(
                 f"Embedding model {model_id!r} is not revision-pinned, so the embedding stage cannot enforce "
-                "its tokenizer, prefix, and input limit. Use a registered model or a local checkpoint."
+                "its tokenizer, prefix, and input limit. Set embed_model_revision to the checkpoint's immutable "
+                "commit SHA, or use a registered model or a local checkpoint."
             )
         spec = resolve_embed_model_spec(model_id, revision=revision, hf_cache_dir=cache_dir)
     if spec.max_input_tokens is None:
@@ -419,6 +504,8 @@ def resolve_embedding_input_policy(
             load_retrieval_template(spec.model_id, spec.revision, cache_dir) if spec.model_type == "mistral3" else None
         ),
         add_special_tokens=spec.model_type != "mistral3",
+        max_input_bytes=max_input_bytes,
+        strip_existing_prefix=strip_existing_prefix,
     )
 
 
@@ -431,9 +518,16 @@ def configure_embedding_input_policy(kwargs: dict[str, Any]) -> EmbeddingInputPo
         else int(kwargs.get("max_length", 8192))
     )
     model_name = kwargs.get("embed_model_name") or kwargs.get("model_name")
-    if kwargs.get("embedding_endpoint") or kwargs.get("embed_invoke_url"):
-        # Remote defaults must not load the private local N3.5 tokenizer.
+    max_input_bytes = None
+    strip_existing_prefix = True
+    if (kwargs.get("embedding_endpoint") or kwargs.get("embed_invoke_url") or "").strip():
         model_name = resolve_embed_model(model_name)
+        if model_name in _NEMOTRON_35_EMBED_MODELS:
+            # This NIM validates UTF-8 bytes, including the model prefix,
+            # independently of tokens. It always prepends the prefix, even
+            # when the source text already contains it.
+            max_input_bytes = _NEMOTRON_35_NIM_MAX_INPUT_BYTES
+            strip_existing_prefix = False
     policy = resolve_embedding_input_policy(
         model_name,
         configured_max_tokens=configured_max_tokens,
@@ -442,6 +536,8 @@ def configure_embedding_input_policy(kwargs: dict[str, Any]) -> EmbeddingInputPo
         cache_dir=kwargs.get("hf_cache_dir"),
         prefix_if_missing=bool(kwargs.get("_embedding_prefix_if_missing", False)),
         checkpoint=kwargs.get("_embedding_checkpoint"),
+        max_input_bytes=max_input_bytes,
+        strip_existing_prefix=strip_existing_prefix,
     )
     kwargs["embedding_input_policy"] = policy
     return policy

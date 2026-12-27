@@ -80,7 +80,7 @@ local_models:
     ocr_lang: null
   embed:
     enabled: true
-    model_name: nvidia/nemotron-3-embed-1b
+    model_name: nvidia/nemotron-3.5-embed-1b
     local_ingest_embed_backend: vllm
     gpu_memory_utilization: 0.45
   asr:
@@ -91,10 +91,11 @@ local_models:
   # when using a remote/NIM reranker configured under ``nim_endpoints``.
   rerank:
     enabled: false
-    model_name: nvidia/llama-nemotron-rerank-vl-1b-v2
+    model_name: nvidia/Nemotron-3.5-Rerank-8B-BF16
     backend: vllm
     gpu_memory_utilization: 0.5
-    max_length: 512
+    # Null selects the model-specific limit (10240 for N3.5, 512 for legacy).
+    max_length: null
     batch_size: 32
 
 # Remote LLM endpoint used by POST /v1/answer. Helm auto-wires these
@@ -165,7 +166,7 @@ vectordb:
   max_concurrent_queries: 4
   lancedb_uri: "/data/vectordb"
   table_name: "nemo_retriever"
-  embed_model: "nvidia/nemotron-3-embed-1b"
+  embed_model: "nvidia/nemotron-3.5-embed-1b"
   embed_model_provider_prefix: null
   # /v1/query auto-detects retrieval from the table's own indexes: a table with
   # both a vector column and an FTS/BM25 index runs hybrid, a vector-only table

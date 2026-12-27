@@ -359,7 +359,7 @@ def test_ray_pipeline_ingest_decorator(capture_ranges, monkeypatch: pytest.Monke
     module = importlib.import_module("nemo_retriever.graph.executor")
     module = importlib.reload(module)
     executor = object.__new__(module.RayDataExecutor)
-    executor.graph = object()
+    executor.graph = module.Graph()
     monkeypatch.setattr(executor, "_linearize", lambda graph: [])
     monkeypatch.setattr(executor, "_stream_ingest_index", lambda nodes, *, require_terminal=False: None)
     public_result = object()
@@ -372,9 +372,12 @@ def test_ray_pipeline_ingest_decorator(capture_ranges, monkeypatch: pytest.Monke
     ]
 
     capture_ranges.clear()
-    stream_node = SimpleNamespace(operator=SimpleNamespace(_stream_ingest=lambda batches: 3))
+    stream_node = SimpleNamespace(
+        operator=SimpleNamespace(_stream_ingest=lambda batches: 3, _supports_worker_write=lambda: False)
+    )
     monkeypatch.setattr(executor, "_linearize", lambda graph: [stream_node])
     monkeypatch.setattr(executor, "_stream_ingest_index", lambda nodes, *, require_terminal=False: 0)
+    executor._stream_sink_node = stream_node
     dataset = SimpleNamespace(iter_batches=lambda **kwargs: iter(()))
     monkeypatch.setattr(executor, "_build_dataset", lambda data, **kwargs: dataset)
     result = executor._ingest(None, return_results=False)

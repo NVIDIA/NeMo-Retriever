@@ -42,7 +42,32 @@ In your terminal, run the following commands from any location.
 
 **Local GPU (Linux)**
 
-Install with the `[local]` extra, which includes Nemotron model packages, transformers, and GPU tooling:
+> **Candidate source upgrade.** This branch targets vLLM 0.32.0, Torch 2.13.0,
+> and Torchvision 0.28.0. Its `[local]` extra requires
+> `nemotron-ocr>=2.0.3,<3`, including the published stable Torch 2.13 wheels.
+> The checked-in `uv.lock` resolves dependencies from public package indexes.
+> The PyPI commands below install published NeMo
+> Retriever Library releases; use this source tree and its lockfile to validate
+> the candidate upgrade.
+
+On Linux, the candidate lockfile also upgrades FastMCP to 4.1.6 and MCP to
+2.3.0 for vLLM 0.32 compatibility. This affects base and service installs
+from the lockfile, including installs without the `[local]` extra. Supported
+Windows and macOS installs retain FastMCP 3.4.0 and MCP 1.28.1.
+
+To validate this source checkout, run the following commands from the repository root:
+
+```bash
+uv sync --project nemo_retriever --locked --extra local --no-default-groups
+source nemo_retriever/.venv/bin/activate
+```
+
+The lockfile selects matching CUDA builds of Torch and Torchvision, plus the
+OCR native extension built for Torch 2.13. Upgrading Torch alone does not
+rebuild that extension.
+
+For a published release, install the `[local]` extra, which includes Nemotron
+model packages, Transformers, and GPU tooling:
 
 ```bash
 uv venv retriever --python 3.12
@@ -50,8 +75,9 @@ source retriever/bin/activate
 uv pip install "nemo-retriever[local]"
 ```
 
-The `[local]` extra resolves stable Nemotron extraction packages by default. To
-try prerelease or nightly Nemotron packages from PyPI within the same supported
+Published NeMo Retriever Library releases resolve stable Nemotron extraction
+packages with the `[local]` extra by default. To try prerelease or nightly
+Nemotron packages from PyPI within the same supported
 major-version windows, opt in with `--pre` and pin `nemo-retriever` to the
 version you are installing.
 
@@ -86,16 +112,44 @@ For local GPU inference with Nemotron Parse, combine the extras as `nemo-retriev
 
 > **Note:** `uv python install 3.12` installs a uv-managed Python that includes development headers (`Python.h`). These headers are required by vLLM, which compiles CUDA kernels at runtime using torch inductor. If you skip this step and use a system Python without headers, vLLM actor initialization will fail with `InductorError: fatal error: Python.h: No such file or directory`.
 
-2. Override Torch and Torchvision with CUDA 13 builds (local GPU only)
+2. Verify CUDA builds for Torch and Torchvision (local GPU only)
 
-The `[local]` extra pulls PyTorch from PyPI, which defaults to a CPU build on Linux. Reinstall from the CUDA 13.0 wheel index to match the CUDA runtime required by the Nemotron model packages:
+The candidate source upgrade requires Torch 2.13.0 and Torchvision 0.28.0.
+If you need to replace CPU wheels, reinstall matching CUDA 13.0 builds with
+the following commands. For a published release, use the versions required
+by that release instead.
 
 ```bash
 uv pip uninstall torch torchvision
-uv pip install torch==2.11.0 torchvision==0.26.0 -i https://download.pytorch.org/whl/cu130
+uv pip install torch==2.13.0 torchvision==0.28.0 -i https://download.pytorch.org/whl/cu130
 ```
 
 Skip this step if you are using remote NIM inference only.
+
+3. Install precompiled FlashInfer kernels (local GPU only)
+
+After installing `[local]` and matching CUDA-enabled Torch, run the following
+commands in the same Python environment. The pinned FlashInfer `0.7.0.post1`
+minimal installer requires `pip` for provider discovery, even in a `uv` environment.
+
+```bash
+uv pip install pip
+python -m flashinfer install-jit-cache-wheel --mode minimal
+```
+
+This installs matching precompiled kernel providers for the visible GPUs.
+The `[local]` extra does not install these packages automatically. Covered
+kernels avoid first-use compilation; other kernels and helpers can still
+compile. The source `service-gpu` image build installs all architecture
+providers automatically, with a larger image size.
+
+Local vLLM inference also requires a writable FlashInfer cache and HTTPS
+access to `edge.urm.nvidia.com` for missing GPU kernel artifacts. The default
+artifact cache is `~/.cache/flashinfer/cubins`. Before running offline, prefetch
+artifacts and exercise your intended model on matching GPU hardware. Refer to
+[Local GPU kernel cache](../docs/docs/extraction/prerequisites-support-matrix.md#local-gpu-kernel-cache)
+for headless installation, the prefetch command, and cache configuration.
+Model weights require separate caching.
 
 ## Run the pipeline
 
@@ -104,7 +158,10 @@ The [test PDF](../data/multimodal_test.pdf) contains text, tables, charts, and i
 > **Note:** `retriever ingest` defaults to local, in-process execution. Use `retriever ingest batch ...` for Ray Data scale-out on larger workloads.
 > File formats and internal extraction stages are not separate root commands; configure supported behavior through `retriever ingest`.
 
-The examples below use default local GPU inference (no `invoke_url` specified) and require the `[local]` extra and the CUDA 13 torch override from the setup steps above. For remote NIM inference without a local GPU, refer to [Run with remote inference](#run-with-remote-inference-no-local-gpu-required).
+The examples below use default local GPU inference (no `invoke_url` specified)
+and require the `[local]` extra with matching CUDA 13 builds from the setup
+steps above. For remote NIM inference without a local GPU, refer to
+[Run with remote inference](#run-with-remote-inference-no-local-gpu-required).
 
 ### Ingest a test pdf
 ```python
@@ -144,7 +201,7 @@ from nemo_retriever import create_ingestor
 
 texts = ["some text", "another longer text"]
 
-chunks = (
+summary = (
   create_ingestor(run_mode="batch")
   .texts(texts)
   .embed()
@@ -152,6 +209,10 @@ chunks = (
   .ingest()
 )
 ```
+
+This batch pipeline ends in the default streaming-capable LanceDB upload, so
+`.ingest()` returns a summary with `input_rows` and `submitted_records`.
+Pass `return_results=True` if you need the embedded rows.
 
 Each string is treated as a raw document and split with `TextChunkParams`
 defaults. To override chunking for every text source in the ingest, add
@@ -164,7 +225,7 @@ memory, so prefer file ingestion when the corpus may exceed the available memory
 
 ### Optional extras
 
-- **`multimedia`** — Audio/video extraction and SVG rendering support. Install this extra when using Parakeet ASR through `extract_method="audio"` so audio decoding and resampling dependencies are available:
+- **`multimedia`** — Audio/video extraction and SVG rendering support. Install this extra when using Parakeet ASR through `GraphIngestor.extract_audio()` so audio decoding and resampling dependencies are available:
   ```bash
   uv pip install "nemo-retriever[multimedia]"
   # or, for local GPU inference:
@@ -179,8 +240,18 @@ uv run python nemo_retriever/src/nemo_retriever/examples/batch_pipeline.py /path
 
 ```python
 # ingestor.ingest() actually executes the pipeline
-chunks = ingestor.ingest()  # pandas.DataFrame (batch and inprocess)
+chunks = ingestor.ingest(return_results=True)  # Extracted rows as a pandas.DataFrame.
 ```
+
+Omitting `return_results` or setting it to `None` selects the pipeline default.
+Batch graphs return a summary only with a final streaming-capable VDB upload,
+`error_policy="raise"`, and `return_failures=False`. Other graph configurations
+return full records. In service mode, `.ingest()` and `.ingest_async()` return
+completion metadata without downloading rows; pass `return_results=True` to
+populate `ServiceIngestResult.dataframe`. `.save_to_disk(...)` still fetches
+payloads needed to write files. Refer to
+[ingest result defaults](../docs/docs/extraction/nemo-retriever-api-reference.md#return-ingest-results)
+for the complete contract.
 
 ### Ingest a test corpus (CLI)
 
@@ -524,8 +595,7 @@ print(f"{result.latency_s:.2f}s on {result.model}")
 
 Local-GPU shortcut: if you ingested with default `retriever ingest` flags
 (`[local]` extra installed), omit `embed_kwargs`. The `Retriever` reads the
-logical `nvidia/nemotron-3-embed-1b` model from the LanceDB table metadata and
-resolves it to a checkpoint that supports the local GPU.
+embedding model from the LanceDB table metadata and loads that checkpoint.
 
 Live RAG with scoring and an LLM judge (requires a ground-truth `reference`):
 ```python
@@ -623,7 +693,7 @@ ingestor = (
   ingestor.files(documents)
   .extract(split_config={"text": {"max_tokens": 5}, "html": {"max_tokens": 5}}) # 1024 by default, set low here to demonstrate chunking
 )
-results = ingestor.ingest()
+results = ingestor.ingest(return_results=True)
 document_path = results["path"].iloc[0]
 document_results = results[results["path"] == document_path]
 markdown_doc = to_markdown(document_results)
@@ -855,10 +925,11 @@ After installing the headers, restart the pipeline.
 
 ## Benchmarking
 
-End-to-end Retriever experiments and benchmark orchestration are maintained in
-the [NeMo Retriever Benchmark (NRB) repository](https://gitlab-master.nvidia.com/charlesb/nemo-retriever-benchmark/).
-This repository continues to provide the library, CLI workflows, service
-implementation, and Helm chart that NRB benchmarks.
+NVIDIA runs end-to-end Retriever benchmarks with an internal benchmarking
+harness. To evaluate retrieval on your own setup, use the example notebooks in
+[`examples/`](../examples/), such as
+[ViDoRe v3 HR ingestion and retrieval evaluation](../examples/vidore_v3_hr.ipynb)
+and [RAG evaluation with RAGAS](../examples/nrl_ragas.ipynb).
 
 ### Ingest image storage
 

@@ -29,7 +29,7 @@ import nemo_retriever.cli.ingest.graph_commands as ingest_cli_graph
 import nemo_retriever.cli.ingest.shared as ingest_cli_shared
 import nemo_retriever.cli.shared as cli_shared
 from nemo_retriever.ingestor.graph_ingestor import GraphIngestor
-from nemo_retriever.models import NEMOTRON_3_EMBED_MODEL
+from nemo_retriever.models import NEMOTRON_35_EMBED_BF16_MODEL, NEMOTRON_35_EMBED_MODEL
 from nemo_retriever.common.params import (
     ASRParams,
     AudioChunkParams,
@@ -98,7 +98,7 @@ def test_root_help_lists_only_product_workflows() -> None:
 
 @pytest.mark.parametrize(
     "removed_command",
-    ("txt", "html", "local", "audio", "image", "pdf", "chart", "compare", "pipeline", "harness"),
+    ("txt", "html", "local", "audio", "image", "pdf", "chart", "compare", "pipeline", "harness", "recall"),
 )
 def test_removed_root_commands_are_not_callable(removed_command: str) -> None:
     result = RUNNER.invoke(cli_main.app, [removed_command, "--help"])
@@ -107,7 +107,7 @@ def test_removed_root_commands_are_not_callable(removed_command: str) -> None:
     assert f"No such command '{removed_command}'" in result.output
 
 
-@pytest.mark.parametrize("command", ("recall", "skill-eval"))
+@pytest.mark.parametrize("command", ("skill-eval",))
 def test_evaluation_commands_remain_callable(command: str) -> None:
     result = RUNNER.invoke(cli_main.app, [command, "--help"])
 
@@ -161,7 +161,7 @@ def test_root_ingest_runs_default_execution_chain(monkeypatch, tmp_path) -> None
     extract_params = fake_ingestor.extract.call_args.args[0]
     assert isinstance(extract_params, ExtractParams)
     assert extract_params.dpi == 200
-    assert extract_params.extract_infographics is False
+    assert extract_params.extract_infographics is True
     assert extract_params.extract_page_as_image is True
     assert fake_ingestor.extract.call_args.kwargs == {}
     # Graph actor selection, not the CLI driver, chooses the default checkpoint.
@@ -196,19 +196,22 @@ def test_root_ingest_without_mode_defaults_to_local(monkeypatch, tmp_path) -> No
     assert fake_ingestor.files.call_args.args == ([str(document)],)
 
 
-def test_explicit_n3_keeps_legacy_index_identity(monkeypatch, tmp_path) -> None:
+def test_explicit_n3_identity_comes_from_selected_actor(monkeypatch, tmp_path) -> None:
     fake_ingestor = _make_fake_ingestor()
     document = tmp_path / "old-model.pdf"
     document.write_bytes(b"%PDF-1.4\n")
     monkeypatch.setattr(ingest_execution, "create_ingestor", lambda **kwargs: fake_ingestor)
+    monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", lambda: False)
     result = RUNNER.invoke(
         cli_main.app,
-        ["ingest", "local", str(document), "--embed-model-name", NEMOTRON_3_EMBED_MODEL],
+        ["ingest", "local", str(document), "--embed-model-name", NEMOTRON_35_EMBED_MODEL],
     )
     assert result.exit_code == 0, result.output
-    params = fake_ingestor.vdb_upload.call_args.args[0]
-    assert params.vdb_kwargs["embedding_model_name"] == NEMOTRON_3_EMBED_MODEL
-    assert "embedding_model_revision" not in params.vdb_kwargs
+    assert fake_ingestor.embed.call_args.args[0].embed_model_name == NEMOTRON_35_EMBED_BF16_MODEL
+    assert fake_ingestor.embed.call_args.args[0].embed_model_revision is None
+    vdb_kwargs = fake_ingestor.vdb_upload.call_args.args[0].vdb_kwargs
+    assert "embedding_model_name" not in vdb_kwargs
+    assert "embedding_model_revision" not in vdb_kwargs
 
 
 def test_root_ingest_without_mode_accepts_local_options_before_documents(monkeypatch, tmp_path) -> None:
@@ -318,7 +321,7 @@ def test_root_ingest_service_mode_uses_service_ingest_core(tmp_path, monkeypatch
     assert captured["dedup_params"].iou_threshold == 0.6
     assert captured["caption_params"].context_text_max_chars == 12
     assert captured["embed_params"].embed_granularity == "page"
-    assert captured["ingest_kwargs"] == {"return_results": True}
+    assert captured["ingest_kwargs"] == {"return_results": False}
     assert "through retriever service http://retriever-service:7670" in result.output
 
 
@@ -464,8 +467,6 @@ def test_root_ingest_service_mode_rejects_local_only_options(tmp_path, flag: str
 
 @pytest.mark.parametrize("requested_model", [None, "nvidia/Nemotron-3.5-Embed-1B-NVFP4"])
 def test_root_ingest_passes_vdb_options_and_run_mode(monkeypatch, tmp_path, requested_model) -> None:
-    from nemo_retriever.models.hf_model_registry import get_hf_revision
-
     driver_probe = MagicMock(side_effect=AssertionError("Batch defaults must not probe driver CUDA"))
     monkeypatch.setattr("nemo_retriever.models._cuda_supports_native_nvfp4", driver_probe)
     fake_ingestor = _make_fake_ingestor()
@@ -513,15 +514,6 @@ def test_root_ingest_passes_vdb_options_and_run_mode(monkeypatch, tmp_path, requ
         "table_name": "docs",
         "overwrite": True,
         "hybrid": True,
-        **(
-            {
-                "embedding_model_name": requested_model,
-                "embedding_model_revision": get_hf_revision(requested_model),
-                "vector_dim": None,
-            }
-            if requested_model
-            else {}
-        ),
     }
     assert "Ingested 2 file(s) → 12 row(s) in LanceDB /tmp/lancedb/docs." in result.output
 
@@ -1135,6 +1127,66 @@ def test_execute_ingest_plan_requires_vdb_stage_for_row_verification(monkeypatch
         ingest_execution.execute_ingest_plan(plan)
 
 
+@pytest.mark.parametrize("return_results", [None, True, False])
+def test_execute_ingest_plan_counts_summary_rows_and_forwards_option(monkeypatch, tmp_path, return_results) -> None:
+    import pandas as pd
+
+    fake_ingestor = _make_fake_ingestor()
+    fake_ingestor.ingest.return_value = pd.DataFrame([{"input_rows": 7, "submitted_records": 5}])
+    document = tmp_path / "summary.txt"
+    document.write_text("document")
+    monkeypatch.setattr(ingest_execution, "create_ingestor", lambda **_kwargs: fake_ingestor)
+    counts = iter([2, 7])
+    monkeypatch.setattr(ingest_execution, "_count_lancedb_rows", lambda *_, **__: next(counts))
+    plan = ingest_plan.resolve_ingest_plan(
+        ingest_plan.IngestPlanRequest(
+            source=ingest_plan.IngestSourceOptions(documents=[str(document)]),
+            runtime=ingest_plan.IngestRuntimeOptions(run_mode="batch"),
+            storage=ingest_plan.IngestStorageOptions(overwrite=False),
+        )
+    )
+
+    execution = ingest_execution.execute_ingest_plan(plan, return_results=return_results)
+
+    fake_ingestor.ingest.assert_called_once_with(return_results=return_results)
+    assert execution.result_n_rows == 7
+    assert execution.n_rows == 7
+    assert execution.to_summary_dict()["result_n_rows"] == 7
+
+
+def test_root_ingest_rejects_zero_summary_with_existing_table(monkeypatch, tmp_path) -> None:
+    import pandas as pd
+
+    document = tmp_path / "empty.txt"
+    document.write_text("document")
+    fake_ingestor = _make_fake_ingestor()
+    fake_ingestor.ingest.return_value = pd.DataFrame([{"input_rows": 0, "submitted_records": 0}])
+    monkeypatch.setattr(ingest_execution, "create_ingestor", lambda **_kwargs: fake_ingestor)
+    monkeypatch.setattr(ingest_execution, "_count_lancedb_rows", lambda *_, **__: 9)
+
+    result = RUNNER.invoke(cli_main.app, ["ingest", "batch", str(document), "--append"])
+
+    assert result.exit_code != 0
+    assert "produced 0 rows before LanceDB write" in result.output
+
+
+def test_root_ingest_reports_summary_input_rows(monkeypatch, tmp_path) -> None:
+    import pandas as pd
+
+    document = tmp_path / "summary.txt"
+    document.write_text("document")
+    fake_ingestor = _make_fake_ingestor()
+    fake_ingestor.ingest.return_value = pd.DataFrame([{"input_rows": 7, "submitted_records": 5}])
+    monkeypatch.setattr(ingest_execution, "create_ingestor", lambda **_kwargs: fake_ingestor)
+    counts = iter([2, 7])
+    monkeypatch.setattr(ingest_execution, "_count_lancedb_rows", lambda *_, **__: next(counts))
+
+    result = RUNNER.invoke(cli_main.app, ["ingest", "batch", str(document), "--append"])
+
+    assert result.exit_code == 0, result.output
+    assert "7 row(s)" in result.output
+
+
 def test_root_ingest_reports_empty_directory_error(tmp_path) -> None:
     result = RUNNER.invoke(cli_main.app, ["ingest", "local", str(tmp_path)])
 
@@ -1196,7 +1248,7 @@ def test_root_ingest_help_defaults_to_local_workflow(monkeypatch: pytest.MonkeyP
     assert "Usage: retriever ingest [OPTIONS] {documents}..." in result.output
     assert "input formats, not commands" in result.output
     assert "CPU-only hosts use NVIDIA's hosted embedding endpoint" in result.output
-    assert NEMOTRON_3_EMBED_MODEL in result.output
+    assert NEMOTRON_35_EMBED_MODEL in result.output
     assert "retriever ingest batch --help" in result.output
     assert "retriever ingest service --help" in result.output
     for option in (
@@ -1262,7 +1314,6 @@ def test_root_ingest_local_help_uses_shared_graph_contract() -> None:
     assert "--service-url" not in result.output
     assert "--ray-address" in result.output
     assert "--profile" in result.output
-    assert "<auto|fast-text>" in result.output
     assert "--extract-images" in result.output
     assert "--use-page" not in result.output
     assert "--use-graphic" not in result.output
@@ -1338,7 +1389,7 @@ def test_root_ingest_service_help_hides_local_only_options(monkeypatch: pytest.M
 
 
 def test_root_ingest_dry_run_prints_plan_without_creating_ingestor(monkeypatch, tmp_path) -> None:
-    document = tmp_path / "fast.pdf"
+    document = tmp_path / "manual.pdf"
     document.write_bytes(b"%PDF-1.4\n")
 
     def fail_create_ingestor(**_kwargs: Any) -> Any:
@@ -1348,18 +1399,15 @@ def test_root_ingest_dry_run_prints_plan_without_creating_ingestor(monkeypatch, 
 
     result = RUNNER.invoke(
         cli_main.app,
-        ["ingest", "local", str(document), "--profile", "fast-text", "--dry-run"],
+        ["ingest", "local", str(document), "--dry-run"],
     )
 
     assert result.exit_code == 0
     payload = json.loads(result.output)
     assert payload["dry_run"] is True
-    assert payload["profile"] == "fast-text"
+    assert payload["profile"] == "auto"
     assert payload["create_ingestor"] == {"run_mode": "inprocess"}
-    assert payload["extract"]["method"] == "pdfium"
-    assert payload["extract"]["extract_images"] is False
-    assert payload["extract"]["use_page_elements"] is False
-    assert payload["extract"]["extract_tables"] is False
+    assert payload["extract"]["method"] == "pdfium_hybrid"
 
 
 @pytest.mark.parametrize("mode", ["local", "batch"])
@@ -1489,6 +1537,7 @@ def test_root_ingest_passes_high_level_extract_overrides(monkeypatch, tmp_path) 
             "--no-extract-tables",
             "--no-extract-images",
             "--no-extract-charts",
+            "--no-extract-infographics",
             "--no-extract-page-as-image",
         ],
     )
@@ -1677,14 +1726,17 @@ def test_root_ingest_auto_passes_video_params(monkeypatch, tmp_path) -> None:
     assert kwargs["av_fuse_params"].enabled is False
 
 
-def test_root_ingest_rejects_removed_profiles(tmp_path) -> None:
+@pytest.mark.parametrize("profile", ["fast-text", "ocr"])
+def test_root_ingest_rejects_removed_profiles(profile: str, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(typer_rich_utils, "MAX_WIDTH", 200)
+    monkeypatch.setattr(typer_rich_utils, "FORCE_TERMINAL", False)
     document = tmp_path / "manual.pdf"
     document.write_bytes(b"%PDF-1.4\n")
 
-    result = RUNNER.invoke(cli_main.app, ["ingest", "local", str(document), "--profile", "ocr"])
+    result = RUNNER.invoke(cli_main.app, ["ingest", "local", str(document), "--profile", profile])
 
     assert result.exit_code == 2
-    assert "is not one of 'auto', 'fast-text'" in result.output
+    assert f"'{profile}' is not one of 'auto'" in result.output
 
 
 def test_root_ingest_routes_tiff_inputs_by_default_to_auto_planner(monkeypatch, tmp_path) -> None:

@@ -13,7 +13,9 @@ first upload.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 from nemo_retriever.models.local_embedder_spec import LocalEmbedderSpec
@@ -44,6 +46,21 @@ def clear_warmed_models() -> None:
     _REGISTRY.clear()
     _IDENTITIES.clear()
     _WARMED = False
+
+
+@contextlib.contextmanager
+def lend_warmed_model(key: str, model: Any, identity: LocalEmbedderSpec) -> Iterator[None]:
+    """Register ``model`` under ``key`` only inside the block, then restore the previous entry."""
+    previous = _REGISTRY.get(key), _IDENTITIES.get(key)
+    _REGISTRY[key], _IDENTITIES[key] = model, identity
+    try:
+        yield
+    finally:
+        if previous[0] is None:
+            _REGISTRY.pop(key, None)
+            _IDENTITIES.pop(key, None)
+        else:
+            _REGISTRY[key], _IDENTITIES[key] = previous
 
 
 def build_warmup_spec(

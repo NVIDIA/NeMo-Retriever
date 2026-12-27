@@ -16,15 +16,21 @@ __all__ = [
     "NemotronOCRV1",
     "NemotronOCRV2",
     "NemotronTableStructureV1",
-    "NemotronParseV12",
+    "NemotronParse35",
     "NemotronRerankV2",
     "NemotronRerankVLV2",
+    "Nemotron35Reranker",
+    "Nemotron35RerankerHF",
     "NemotronVLMCaptioner",
     "ParakeetCTC1B1ASR",
 ]
 
 
 def __getattr__(name: str):
+    if name in {"Nemotron35Reranker", "Nemotron35RerankerHF"}:
+        from nemo_retriever.models.local.nemotron35_rerank import Nemotron35Reranker, Nemotron35RerankerHF
+
+        return {"Nemotron35Reranker": Nemotron35Reranker, "Nemotron35RerankerHF": Nemotron35RerankerHF}[name]
     if name == "NemotronPageElementsV3":
         from nemo_retriever.models.local.nemotron_page_elements_v3 import NemotronPageElementsV3
 
@@ -41,10 +47,10 @@ def __getattr__(name: str):
         from nemo_retriever.models.local.nemotron_table_structure_v1 import NemotronTableStructureV1
 
         return NemotronTableStructureV1
-    if name == "NemotronParseV12":
-        from nemo_retriever.models.local.nemotron_parse_v1_2 import NemotronParseV12
+    if name == "NemotronParse35":
+        from nemo_retriever.models.local.nemotron_parse35 import NemotronParse35
 
-        return NemotronParseV12
+        return NemotronParse35
     if name == "NemotronRerankV2":
         from nemo_retriever.models.local.nemotron_rerank_v2 import NemotronRerankV2
 

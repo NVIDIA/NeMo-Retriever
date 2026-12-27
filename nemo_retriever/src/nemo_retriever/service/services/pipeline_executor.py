@@ -426,6 +426,8 @@ def _resolve_extract_params(
     if extract_kwargs.get("method", "pdfium") != "nemotron_parse":
         extract_kwargs.pop("nemotron_parse_invoke_url", None)
         extract_kwargs.pop("nemotron_parse_model", None)
+        if "nemotron_parse_dflash_tokens" not in (extract_override or {}):
+            extract_kwargs.pop("nemotron_parse_dflash_tokens", None)
     return ExtractParams(**extract_kwargs)
 
 
@@ -827,7 +829,7 @@ def _run_pipeline_in_process(
         from nemo_retriever.common.vdb.records import to_client_vdb_records
         from nemo_retriever.service.services.pipeline_pool import DocumentWriteContext
 
-        records = to_client_vdb_records(result_df)
+        records = to_client_vdb_records(result_df, embedding_column=embedding_column or "embedding")
         _post_records_to_vectordb(
             records,
             vectordb_url,

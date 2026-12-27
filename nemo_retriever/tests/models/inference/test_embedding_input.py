@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from typing import Sequence
 from unittest.mock import Mock, patch
 
@@ -21,8 +22,19 @@ from nemo_retriever.models.inference.embedding_input import (
     prepare_embedding_inputs,
     resolve_embedding_input_policy,
 )
+from nemo_retriever.models.inference.main_text_embed import _close_embed_http_resources
 from nemo_retriever.models.inference.runtime import embed_text_main_text_embed
 from nemo_retriever.models.local.llama_nemotron_embed_1b_v2_embedder import LlamaNemotronEmbed1BV2Embedder
+
+
+@pytest.fixture(autouse=True)
+def _isolate_embed_http_resources():
+    # Each test owns its MockTransport; keep pooled clients within that test.
+    _close_embed_http_resources()
+    try:
+        yield
+    finally:
+        _close_embed_http_resources()
 
 
 class _LengthEmbedder:
@@ -43,6 +55,10 @@ class _RecordingEmbedder:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.call_batch_sizes: list[int] = []
+        self.loaded = False
+
+    def _ensure_loaded(self) -> None:
+        self.loaded = True
 
     def embed(self, texts: Sequence[str], *, batch_size: int):
         self.calls.append(list(texts))
@@ -212,9 +228,11 @@ def test_systemic_failure_is_not_replayed_or_exposed(caplog) -> None:
         {"unembedded": 1, "failed": 1},
         {"unembedded": 1, "failed": 1},
     ]
-    assert result.loc[0, "text_embeddings_1b_v2"]["error"] == (
-        "RuntimeError: embedding batch failed; inspect embed-stage logs for the cause"
+    assert (
+        result["embedding_error"].tolist()
+        == ["RuntimeError: embedding batch failed; inspect embed-stage logs for the cause"] * 2
     )
+    assert not any("echoed document" in error for error in result["embedding_error"])
     assert "failed=2 embedded=0 unembedded=2" in caplog.text
 
 
@@ -254,7 +272,7 @@ def test_oversized_middle_row_is_split_below_the_formatted_model_limit(caplog) -
         "after",
     ]
     assert result["page_number"].tolist() == [2, 7, 7, 7, 9]
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True] * 5
+    assert result["embedding"].notna().tolist() == [True] * 5
 
     child_metadata = result.loc[1:3, "metadata"].tolist()
     assert [metadata["chunk_index"] for metadata in child_metadata] == [4, 4, 4]
@@ -323,7 +341,7 @@ def test_split_children_reach_text_embedder_without_whitespace_normalization() -
 
     assert result["text"].tolist() == [" x ", "ab ", " cd"]
     assert embedder.calls == [["passage: x", "passage: ab ", "passage:  cd"]]
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True, True, True]
+    assert result["embedding"].notna().tolist() == [True, True, True]
 
 
 @pytest.mark.parametrize(("input_type", "prefix"), [("passage", "p"), ("query", "q")])
@@ -355,7 +373,7 @@ def test_whitespace_only_split_child_preserves_local_embedder_cardinality(
 
     assert result["text"].tolist() == ["x", " ab", " ", "y"]
     assert model_inputs == ["x", " ab", " ", "y"]
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True, True, True, True]
+    assert result["embedding"].notna().tolist() == [True, True, True, True]
 
 
 @pytest.mark.parametrize("text", ["😀" * 40, "中文 café 😀\n" * 20])
@@ -369,7 +387,7 @@ def test_unicode_splits_preserve_text_tokens_and_neighbors(text: str) -> None:
 
     assert result.iloc[0]["text"] == "before"
     assert result.iloc[-1]["text"] == "after"
-    assert result["text_embeddings_1b_v2_has_embedding"].all()
+    assert result["embedding"].notna().all()
     expected_inputs = ["passage: " + value for value in result["text"]]
     assert [value for batch in embedder.calls for value in batch] == expected_inputs * 2
     assert all(
@@ -393,8 +411,10 @@ def test_unicode_splits_preserve_text_tokens_and_neighbors(text: str) -> None:
 def test_policy_fails_closed_when_tokenizer_decode_changes_source_text() -> None:
     policy = EmbeddingInputPolicy(tokenizer=_NormalizingWhitespaceTokenizer(), max_tokens=4, prefix="passage: ")
 
-    with pytest.raises(ValueError, match="without changing its (token sequence|source text)"):
+    with pytest.raises(ValueError, match="without changing its (token sequence|source text)") as exc_info:
         prepare_embedding_inputs(pd.DataFrame({"text": ["one  two three four five"]}), policy=policy)
+    assert "does not expose source offsets" in str(exc_info.value)
+    assert "pinned fast tokenizer" in str(exc_info.value)
 
 
 def test_policy_batches_admission_and_preserves_non_overlength_rows_exactly() -> None:
@@ -469,7 +489,7 @@ def test_text_image_without_image_is_split_on_the_actual_text_route() -> None:
     assert model.calls == [["ab", "  ", "cd"]]
     assert model.call_batch_sizes == [8]
     assert result["page_number"].tolist() == [7, 7, 7]
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True, True, True]
+    assert result["embedding"].notna().tolist() == [True, True, True]
 
 
 def test_default_text_image_fallback_preserves_raw_text_and_multimodal_batch_cap() -> None:
@@ -507,7 +527,7 @@ def test_nullable_default_modality_neighbor_is_not_lost_from_a_mixed_batch() -> 
 
     assert result["row_id"].tolist() == ["before", "long", "long", "long", "nullable-neighbor", "image"]
     assert result["row_id"].tolist().count("nullable-neighbor") == 1
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True] * 6
+    assert result["embedding"].notna().tolist() == [True] * 6
     assert model.image_calls == [["image-data"]]
 
 
@@ -558,19 +578,14 @@ def test_policy_resolver_caps_runtime_length_at_checkpoint_support(monkeypatch, 
 
 @pytest.mark.parametrize(
     "model_name",
-    [
-        None,
-        "nemotron-3-embed-1b",
-        "nvidia/nemotron-3-embed-1b",
-        "nvidia/Nemotron-3-Embed-1B-BF16",
-    ],
+    [None, "nvidia/nemotron-3.5-embed-1b", "nvidia/Nemotron-3.5-Embed-1B-BF16"],
 )
 @pytest.mark.parametrize("endpoint_key", ["embedding_endpoint", "embed_invoke_url"])
-def test_default_remote_policy_uses_pinned_nemotron3_checkpoint(model_name, endpoint_key) -> None:
+def test_default_remote_policy_uses_pinned_nemotron35_checkpoint(model_name, endpoint_key) -> None:
     from nemo_retriever.models.hf_model_registry import HF_MODEL_REVISIONS
     from nemo_retriever.models.inference import embedding_input
 
-    model_id = "nvidia/Nemotron-3-Embed-1B-BF16"
+    model_id = "nvidia/Nemotron-3.5-Embed-1B-BF16"
     checkpoint = Mock(
         model_id=model_id,
         revision=HF_MODEL_REVISIONS[model_id],
@@ -671,7 +686,8 @@ def test_unpinned_model_fails_closed_before_embedding() -> None:
             input_type="passage",
         )
 
-    assert "embed_model_revision" not in str(exc_info.value)
+    assert "Set embed_model_revision" in str(exc_info.value)
+    assert "immutable commit SHA" in str(exc_info.value)
 
 
 def test_local_actor_reuses_checkpoint_when_local_metadata_changes(monkeypatch, tmp_path) -> None:
@@ -685,6 +701,7 @@ def test_local_actor_reuses_checkpoint_when_local_metadata_changes(monkeypatch, 
     monkeypatch.setattr("nemo_retriever.models.warmup_registry.get_warmed_model", lambda *args, **kwargs: None)
     monkeypatch.setattr(embedding_input, "load_chunk_tokenizer", tokenizer)
     actor = _BatchEmbedActor(params=EmbedParams(model_name=str(tmp_path), local_ingest_embed_backend="hf"))
+    assert create.return_value.loaded
     tokenizer.assert_not_called()
 
     _write_local_text_policy_metadata(tmp_path, prompts={"document": "changed: "}, max_input_tokens=1)
@@ -699,7 +716,7 @@ def test_local_actor_reuses_checkpoint_when_local_metadata_changes(monkeypatch, 
     policy = actor._kwargs["embedding_input_policy"]
     assert policy.prefix == checkpoint.document_prefix == "document: "
     assert policy.max_tokens == checkpoint.max_input_tokens == 32
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True]
+    assert result["embedding"].notna().tolist() == [True]
     tokenizer.assert_called_once()
 
 
@@ -764,6 +781,7 @@ def test_local_image_only_actor_never_resolves_text_admission(monkeypatch) -> No
     actor = object.__new__(gpu_operator._BatchEmbedActor)
     actor._kwargs = {"embed_modality": "image"}
     actor._model = object()
+    actor._serial = threading.Lock()
     actor.process(pd.DataFrame({"_embed_modality": ["image"], "_image_b64": ["image-data"]}))
 
     resolver.assert_not_called()
@@ -841,7 +859,7 @@ def test_runtime_max_length_bounds_text_for_both_models_and_backends(monkeypatch
             <= min(limit, checkpoint.max_input_tokens)
             for text in result["text"]
         )
-        assert result["text_embeddings_1b_v2_has_embedding"].all()
+        assert result["embedding"].notna().all()
         outputs.append(result)
 
     assert outputs[0]["text"].tolist() == source["text"].tolist()
@@ -887,7 +905,7 @@ def test_remote_default_text_image_fallback_preserves_raw_text_and_batch_cap() -
 
     assert sorted(len(payload["input"]) for payload in payloads) == [1, 4]
     assert sorted(text for payload in payloads for text in payload["input"]) == sorted(source_texts)
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True] * 5
+    assert result["embedding"].notna().tolist() == [True] * 5
 
 
 @pytest.mark.parametrize(("with_policy", "split_text"), [(False, False), (True, False), (True, True)])
@@ -931,12 +949,12 @@ def test_remote_mixed_requests_preserve_image_policy_and_row_order(split_text: b
         prepare_embedding_inputs(source, policy=policy, default_modality="text_image").frame if with_policy else source
     )
     pd.testing.assert_frame_equal(result[source.columns], expected[source.columns])
-    assert result["text_embeddings_1b_v2_has_embedding"].all()
+    assert result["embedding"].notna().all()
     for _, row in result.iterrows():
         prompt = row["text"]
         if isinstance(row["_image_b64"], str):
             prompt = (prompt + "\n" if prompt else "") + "data:image/png;base64," + row["_image_b64"]
-        assert row["metadata"]["embedding"] == [float(ord(c)) for c in prompt]
+        assert np.asarray(row["embedding"], dtype=np.float32).tolist() == [float(ord(c)) for c in prompt]
     for payload in payloads:
         modalities = payload["modality"]
         modalities = [modalities] * len(payload["input"]) if isinstance(modalities, str) else modalities
@@ -964,7 +982,7 @@ def test_remote_image_batch_with_cached_text_policy_keeps_end_truncation(modalit
             embedding_input_policy=policy,
         )
 
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True]
+    assert result["embedding"].notna().tolist() == [True]
     assert len(payloads) == 1
     assert payloads[0]["truncate"] == "END"
 
@@ -1034,8 +1052,8 @@ def test_local_and_remote_adapters_apply_the_same_split_policy() -> None:
     )
     assert not any(column.startswith("_embedding_input_") for column in local.columns)
     assert not any(column.startswith("_embedding_input_") for column in remote.columns)
-    assert local["text_embeddings_1b_v2_has_embedding"].tolist() == [True] * 5
-    assert remote["text_embeddings_1b_v2_has_embedding"].tolist() == [True] * 5
+    assert local["embedding"].notna().tolist() == [True] * 5
+    assert remote["embedding"].notna().tolist() == [True] * 5
     assert remote_payloads and all(payload["truncate"] == "NONE" for payload in remote_payloads)
 
 
@@ -1084,7 +1102,7 @@ def test_persisted_split_child_with_nullable_source_field_uses_exact_metadata_co
     result = embed_text_main_text_embed(row, model=model)
 
     assert model.calls == [["ab"]]
-    assert result["text_embeddings_1b_v2_has_embedding"].tolist() == [True]
+    assert result["embedding"].notna().tolist() == [True]
 
 
 def test_persisted_split_content_is_admitted_even_when_source_column_is_stale() -> None:

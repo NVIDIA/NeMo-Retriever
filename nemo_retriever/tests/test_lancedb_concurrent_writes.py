@@ -18,6 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+from types import SimpleNamespace
+
 import pytest
 
 lancedb = pytest.importorskip("lancedb")
@@ -56,9 +58,9 @@ def _record(text: str, vector: list[float]) -> dict:
     }
 
 
-def _backend(tmp_path) -> LanceDB:
+def _backend(tmp_path, **overrides) -> LanceDB:
     """Build the backend the VectorDB service uses for ``index_mode='hybrid'``."""
-    return LanceDB(
+    settings = dict(
         uri=str(tmp_path),
         table_name=_TABLE,
         vector_dim=_DIM,
@@ -68,6 +70,7 @@ def _backend(tmp_path) -> LanceDB:
         num_partitions=2,
         num_sub_vectors=2,
     )
+    return LanceDB(**{**settings, **overrides})
 
 
 def _seed(backend: LanceDB) -> None:
@@ -235,6 +238,7 @@ def test_rows_are_committed_while_another_writer_builds_its_index(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A later write must not be held behind an in-flight index build."""
+    monkeypatch.setattr(lancedb_module, "_RETRAIN_GROWTH", 1)
     backend = _backend(tmp_path)
     _seed(backend)
     entered, release = _gate_first_index_build(monkeypatch)
@@ -261,6 +265,7 @@ def test_index_rebuilds_stay_serialized_and_coalesce(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Writers queued behind one index build share a single follow-up rebuild."""
+    monkeypatch.setattr(lancedb_module, "_RETRAIN_GROWTH", 1)
     backend = _backend(tmp_path)
     _seed(backend)
 
@@ -305,3 +310,141 @@ def test_index_rebuilds_stay_serialized_and_coalesce(
     assert len(builds) == 2
     stored = {row["text"] for row in _open_table(backend).to_arrow().to_pylist()}
     assert {"gamma_comet", *followers} <= stored
+
+
+def _index_segments(backend: LanceDB, column: str) -> int:
+    table = _open_table(backend)
+    name = next(index.name for index in table.list_indices() if tuple(index.columns) == (column,))
+    return int(table.index_stats(name).num_indices)
+
+
+def _seed_rows(backend: LanceDB, count: int) -> None:
+    backend.run([[_record(f"seed_{i}", [float(i % 7), float(i % 5), float(i % 3), 1.0]) for i in range(count)]])
+
+
+def _record_full_builds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    builds: list[str] = []
+    original = LanceTable.create_index
+
+    def create_index(self, *args, **kwargs):
+        builds.append("vector")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(LanceTable, "create_index", create_index)
+    return builds
+
+
+def test_small_append_stays_a_searchable_tail(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _backend(tmp_path)
+    _seed_rows(backend, 40)
+    builds = _record_full_builds(monkeypatch)
+
+    backend.run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+
+    assert builds == []
+    assert _unindexed_rows(backend, "vector") == _unindexed_rows(backend, "text") == 1
+    hits = backend.retrieval([[0.0, 0.0, 9.0, 0.0]], query_texts=["gamma_comet"], top_k=1)
+    assert hits[0][0]["text"] == "gamma_comet"
+
+
+def test_large_tail_folds_into_indexes_without_retraining(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lancedb_module, "_INDEX_TAIL_MIN_ROWS", 0)
+    backend = _backend(tmp_path)
+    _seed_rows(backend, 40)
+    builds = _record_full_builds(monkeypatch)
+
+    backend.run([[_record(f"tail_{i}", [1.0, 2.0, 3.0, float(i)]) for i in range(5)]])
+
+    assert builds == []
+    assert _unindexed_rows(backend, "vector") == _unindexed_rows(backend, "text") == 0
+    assert _index_segments(backend, "vector") == _index_segments(backend, "text") == 2
+
+
+def test_delta_indexes_merge_at_the_segment_limit(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lancedb_module, "_INDEX_TAIL_MIN_ROWS", 0)
+    monkeypatch.setattr(lancedb_module, "_MAX_INDEX_SEGMENTS", 2)
+    backend = _backend(tmp_path)
+    _seed_rows(backend, 40)
+    builds = _record_full_builds(monkeypatch)
+
+    for batch in range(2):
+        backend.run([[_record(f"tail_{batch}_{i}", [1.0, 2.0, float(batch), float(i)]) for i in range(5)]])
+
+    assert builds == []
+    assert _unindexed_rows(backend, "vector") == 0
+    assert _index_segments(backend, "vector") == _index_segments(backend, "text") == 2
+
+
+def test_folded_rows_count_toward_retraining_across_uploads(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lancedb_module, "_INDEX_TAIL_MIN_ROWS", 0)
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+
+    for batch in range(3):
+        rows = [_record(f"tail_{batch}_{i}", [1.0, 2.0, float(batch), float(i)]) for i in range(15)]
+        _backend(tmp_path).run([rows])
+        assert builds == ([] if batch < 2 else ["vector"])
+
+    assert _index_segments(_backend(tmp_path), "vector") == 1
+
+
+def test_merged_deltas_do_not_reset_the_retraining_baseline(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lancedb_module, "_INDEX_TAIL_MIN_ROWS", 0)
+    monkeypatch.setattr(lancedb_module, "_MAX_INDEX_SEGMENTS", 2)
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+
+    for batch in range(4):
+        rows = [_record(f"tail_{batch}_{i}", [1.0, 2.0, float(batch), float(i)]) for i in range(12)]
+        _backend(tmp_path).run([rows])
+        assert builds == ([] if batch < 3 else ["vector"])
+        assert _index_segments(_backend(tmp_path), "vector") == (2 if batch < 3 else 1)
+
+
+def test_first_append_to_an_empty_sparse_table_builds_the_index(tmp_path) -> None:
+    backend = _backend(tmp_path, sparse=True, hybrid=False)
+    backend.run([[]])
+
+    backend.run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+
+    assert _unindexed_rows(backend, "text") == 0
+
+
+def test_append_without_index_details_rebuilds(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+    original = LanceTable.list_indices
+    monkeypatch.setattr(
+        LanceTable,
+        "list_indices",
+        lambda self: [SimpleNamespace(name=i.name, columns=i.columns) for i in original(self)],
+    )
+
+    _backend(tmp_path).run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+
+    assert builds == ["vector"]
+
+
+def test_doubling_the_table_retrains_the_indexes(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _backend(tmp_path)
+    _seed_rows(backend, 40)
+    builds = _record_full_builds(monkeypatch)
+
+    _seed_rows(backend, 40)
+
+    assert builds == ["vector"]
+    assert _unindexed_rows(backend, "vector") == 0
+    assert _index_segments(backend, "vector") == 1
+
+
+@pytest.mark.parametrize("change", [{"metric": "cosine"}, {"index_type": "IVF_FLAT"}, {"fts_language": "French"}])
+def test_append_with_changed_index_settings_rebuilds(tmp_path, monkeypatch: pytest.MonkeyPatch, change) -> None:
+    _seed_rows(_backend(tmp_path), 40)
+    builds = _record_full_builds(monkeypatch)
+    backend = _backend(tmp_path, **change)
+
+    backend.run([[_record("gamma_comet", [0.0, 0.0, 9.0, 0.0])]])
+    backend.run([[_record("delta_pulsar", [0.0, 0.0, 0.0, 9.0])]])
+
+    assert builds == ["vector"]
+    assert _unindexed_rows(backend, "vector") == 1
