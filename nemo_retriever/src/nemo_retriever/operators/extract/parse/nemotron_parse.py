@@ -73,6 +73,17 @@ except Exception:  # pragma: no cover
 NEMOTRON_PARSE_REMOTE_DEFAULT_MODEL = "nvidia/nemotron-parse-v1.2"
 NEMOTRON_PARSE_HOSTED_MODEL = "nvidia/nemotron-parse"
 NEMOTRON_PARSE_DEFAULT_TASK_PROMPT = NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT
+# Full-page GenerationSettings defaults of the HF DocumentParser at the pinned
+# Parse 3.5 revision in hf_model_registry. Every pipeline mode passes these
+# explicitly, so review them whenever that revision changes.
+_PARSE35_FULL_PAGE_GENERATION = {
+    "temperature": 0.2,
+    "repetition_penalty": 1.05,
+    "max_tokens": 8744,
+    "top_k": 50,
+    "top_p": 1.0,
+    "seed": 0,
+}
 
 
 def _is_parse35_model(model_name: Optional[str]) -> bool:
@@ -424,7 +435,8 @@ def _parse35_multipass(
         except Exception as exc:
             raise hf.GenerationError(stage, {"error": str(exc)}) from exc
 
-    parser = hf.DocumentParser(model=model_name, backend=backend, fullpage=hf.GenerationSettings(**sampling))
+    fullpage = {**_PARSE35_FULL_PAGE_GENERATION, **sampling}
+    parser = hf.DocumentParser(model=model_name, backend=backend, fullpage=hf.GenerationSettings(**fullpage))
     if invoke_url:
         pages = [Image.fromarray(image) for image in images]
         return parser.parse_many(pages, mode=mode, concurrency=retry.remote_max_pool_workers)
@@ -465,10 +477,10 @@ def nemotron_parse_pages(
     ``HTML``, ``markdown``, or ``latex`` for Parse 3.5 Table blocks only.
     ``parse_sampling_params`` contains validated Parse 3.5 generation overrides
     (temperature, repetition_penalty, top_k, top_p, seed, max_tokens). Remote
-    overrides require chat-completions URLs. In single mode, local adapters must
-    be configured with those settings at construction, as the GPU actor does.
-    Multi-pass supplies settings per call and uses HF defaults for unset fields.
-    Unset single-pass settings retain the selected backend's defaults.
+    overrides require chat-completions URLs. In single mode, the GPU actor
+    configures the local adapter with the full-page defaults and overrides.
+    Callers that supply their own adapter must configure its generation settings.
+    Multi-pass supplies settings per call and uses HF defaults for detection and crops.
     Unsupported models or endpoints raise ValueError before inference.
     With no format selection, legacy models retain Markdown tables.
     ``task_prompt=None`` preserves the default prompt with picture text disabled.
@@ -638,8 +650,6 @@ def nemotron_parse_pages(
                     contract = _resolve_nemotron_parse_contract(invoke_url, nemotron_parse_model)
                     uses_tool_call_routing = contract.uses_tool_call_routing
                     extra_body: Dict[str, Any] = {"max_tokens": 8192}
-                    if parse35:
-                        extra_body.update(max_tokens=8744, top_k=1, skip_special_tokens=False)
                     if contract.profile == _NemotronParseContractProfile.LEGACY_TOOL_CALL:
                         extra_body["tools"] = [{"type": "function", "function": {"name": "markdown_bbox"}}]
                     _chat_kw = dict(
@@ -656,13 +666,11 @@ def nemotron_parse_pages(
                         max_retries=int(retry.remote_max_retries),
                         max_429_retries=int(retry.remote_max_429_retries),
                     )
-                    if sampling:
-                        for key in ("temperature", "repetition_penalty"):
-                            if key in sampling:
-                                _chat_kw[key] = sampling[key]
-                        extra_body.update(
-                            {k: v for k, v in sampling.items() if k not in ("temperature", "repetition_penalty")}
-                        )
+                    if parse35:
+                        generation = {**_PARSE35_FULL_PAGE_GENERATION, **sampling}
+                        _chat_kw["temperature"] = generation.pop("temperature")
+                        _chat_kw["repetition_penalty"] = generation.pop("repetition_penalty")
+                        extra_body.update(generation, skip_special_tokens=False)
                     if nim_client is not None:
                         raw_texts = nim_client.invoke_chat_completions_images(**_chat_kw)
                     else:
@@ -917,18 +925,15 @@ class NemotronParseGPUActor(AbstractOperator, GPUOperator):
             )
         from nemo_retriever.models.local import NemotronParse35
 
-        model_kwargs: Dict[str, Any] = {
-            "task_prompt": self._task_prompt if self._task_prompt is not None else NEMOTRON_PARSE_DEFAULT_TASK_PROMPT,
-            "backend": "vllm",
-        }
-        model_kwargs["dflash_tokens"] = self._nemotron_parse_dflash_tokens
-        if self._parse_sampling_params:
-            model_kwargs["sampling_params"] = {
-                key: value for key, value in self._parse_sampling_params.items() if key != "max_tokens"
-            }
-            if "max_tokens" in self._parse_sampling_params:
-                model_kwargs["max_tokens"] = self._parse_sampling_params["max_tokens"]
-        self._model = NemotronParse35(**model_kwargs)
+        generation = {**_PARSE35_FULL_PAGE_GENERATION, **self._parse_sampling_params}
+        max_tokens = generation.pop("max_tokens")
+        self._model = NemotronParse35(
+            task_prompt=self._task_prompt if self._task_prompt is not None else NEMOTRON_PARSE_DEFAULT_TASK_PROMPT,
+            max_tokens=max_tokens,
+            backend="vllm",
+            dflash_tokens=self._nemotron_parse_dflash_tokens,
+            sampling_params=generation,
+        )
 
     def cleanup(self) -> None:
         """Shut down the local engine and its event-loop thread; repeated calls are safe."""

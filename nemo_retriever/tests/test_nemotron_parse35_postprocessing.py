@@ -251,9 +251,14 @@ def test_remote_chat_35_selects_version_prompt(helpers: SimpleNamespace, prompt:
     )
     assert client.invoke_chat_completions_images.call_args.kwargs["model"] == NEMOTRON_PARSE35_MODEL
 
-    assert client.invoke_chat_completions_images.call_args.kwargs["extra_body"] == {
+    kwargs = client.invoke_chat_completions_images.call_args.kwargs
+    assert kwargs["temperature"] == 0.2
+    assert kwargs["repetition_penalty"] == 1.05
+    assert kwargs["extra_body"] == {
         "max_tokens": 8744,
-        "top_k": 1,
+        "top_k": 50,
+        "top_p": 1.0,
+        "seed": 0,
         "skip_special_tokens": False,
     }
 

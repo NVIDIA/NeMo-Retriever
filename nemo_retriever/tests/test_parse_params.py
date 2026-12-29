@@ -129,23 +129,28 @@ def test_parse_auth_inherits_or_disables_only_parse_key(monkeypatch):
     assert build_parse_actor_kwargs(reference)["api_key"] == "parse-key"
 
 
-def test_local_fullpage_adapter_receives_explicit_sampling():
+@pytest.mark.parametrize("overrides", [SAMPLING, {"temperature": 0, "max_tokens": 99}])
+def test_local_fullpage_adapter_merges_sampling_overrides_with_defaults(overrides):
     with patch("nemo_retriever.models.local.NemotronParse35") as factory:
-        actor = NemotronParseGPUActor(parse_sampling_params=SAMPLING)
+        actor = NemotronParseGPUActor(parse_sampling_params=overrides)
         actor._ensure_model()
     kwargs = factory.call_args.kwargs
-    assert kwargs["max_tokens"] == 8744
-    assert kwargs["sampling_params"] == {k: v for k, v in SAMPLING.items() if k != "max_tokens"}
-    assert actor.get_constructor_kwargs()["parse_sampling_params"] == SAMPLING
+    expected = {**SAMPLING, **overrides}
+    assert kwargs["max_tokens"] == expected.pop("max_tokens")
+    assert kwargs["sampling_params"] == expected
+    assert actor.get_constructor_kwargs()["parse_sampling_params"] == overrides
 
 
-def test_remote_fullpage_sends_zero_temperature_and_all_overrides(monkeypatch):
+@pytest.mark.parametrize(
+    "sampling", [{"temperature": 0, "max_tokens": 12}, {**SAMPLING, "temperature": 0, "max_tokens": 12}]
+)
+def test_remote_fullpage_merges_overrides_with_defaults(monkeypatch, sampling):
     from nemo_retriever.operators.extract.parse import nemotron_parse as module
 
     monkeypatch.setattr(module, "_route_parsed_elements", lambda *a, **kw: ([], [], [], "text"))
     client = Mock()
     client.invoke_chat_completions_images.return_value = ["raw"]
-    sampling = {**SAMPLING, "temperature": 0, "top_k": -1, "seed": 0, "max_tokens": 12}
+    sampling = {**sampling, "top_k": -1}
     result = nemotron_parse_pages(
         pd.DataFrame([{"page_image": {"image_b64": "encoded"}}]),
         invoke_url=URL,

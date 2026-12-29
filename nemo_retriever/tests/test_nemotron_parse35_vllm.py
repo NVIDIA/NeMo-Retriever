@@ -77,8 +77,13 @@ def test_vllm_pins_plugin_and_weights_and_uses_native_prompt(
     assert vllm_runtime.download.call_args.kwargs["revision"] == get_hf_revision(NEMOTRON_PARSE35_MODEL)
     assert vllm_runtime.llm.call_args.kwargs["model"] == vllm_runtime.download.return_value
     assert vllm_runtime.llm.call_args.kwargs["enable_prefix_caching"] is False
-    assert vllm_runtime.sampling.call_args.kwargs["skip_special_tokens"] is False
-    assert vllm_runtime.sampling.call_args.kwargs["max_tokens"] == 123
+    assert vllm_runtime.sampling.call_args.kwargs == {
+        "temperature": 0,
+        "top_k": 1,
+        "repetition_penalty": 1.1,
+        "max_tokens": 123,
+        "skip_special_tokens": False,
+    }
     request = vllm_runtime.engine.generate.call_args.args[0][0]
     assert request["prompt"] == "<pad>" + parser._task_prompt
     assert request["multi_modal_data"]["image"].size == (16, 20)

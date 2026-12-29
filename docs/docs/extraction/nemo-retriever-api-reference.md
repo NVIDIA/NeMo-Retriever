@@ -211,6 +211,8 @@ or `cuda:0` within the worker's visible GPU set; other devices raise
 Direct adapter callers can select `NemotronParse35(backend="transformers")`
 for Transformers GPU inference, or
 `NemotronParse35(backend="transformers", device="cpu")` for CPU inference.
+Direct calls use greedy decoding by default with both backends. Set
+`sampling_params` to override generation settings for direct vLLM calls.
 The adapter does not fall back to Transformers or CPU automatically.
 On vLLM, batch parsing converts every page in the batch, then submits the
 pages together to one asynchronous engine that generates up to 128 pages
@@ -323,10 +325,9 @@ results.
 
 ### Configure Parse 3.5 { #configure-parse-35 }
 
-Pass `ParseParams` as `ExtractParams(parse=ParseParams(...))` for full-page
-Parse or chart routing. Unset fields inherit the selected path's defaults.
-For a remote Parse 3.5 endpoint, set
-`model="nvidia/Nemotron-3.5-Parse"` to select Parse 3.5 postprocessing.
+Configure the full-page pipeline with
+`ExtractParams(method="nemotron_parse", parse=ParseParams(...))`.
+You can also use `ParseParams` to [configure chart routing](#route-chart-crops-to-parse-35).
 
 Blank or whitespace-only Parse-specific endpoints are treated as unset.
 Full-page extraction then falls back to `ExtractParams.invoke_url`; chart
@@ -336,12 +337,13 @@ The following settings configure Parse independently of the OCR model.
 
 | Field | Behavior |
 | --- | --- |
-| `mode` | Select `single` (default), `double`, or `triple`. Double and triple require full-page Parse 3.5. Refer to [Multi-pass parsing](#parse-35-multi-pass). |
-| `model`, `invoke_url` | Select the model and optional remote endpoint. Omit the URL for local inference. Parse 3.5 sampling and chart routing use `/v1/chat/completions` endpoints. |
+| `mode` | Choose which passes run. Select `single` (default), `double`, or `triple`. Refer to [Multi-pass parsing](#parse-35-multi-pass). |
+| `invoke_url` | Set the endpoint URL for remote inference. Omit the URL for local GPU inference. |
+| `model` | For a remote Parse 3.5 endpoint, set `"nvidia/Nemotron-3.5-Parse"` to select Parse 3.5 postprocessing. |
 | `api_key`, `request_timeout_s` | Override only Parse credentials and the positive request timeout. Unset values inherit extraction settings. `NO_API_KEY` disables authentication for Parse only. |
 | `table_format` | Select `simple_html`, `HTML`, `markdown`, or `latex`. All full-page modes and chart routing default to `simple_html`. |
 | `task_prompt` | Override the native Parse control-token prompt for single-pass full-page extraction or chart routing. The default, `None`, preserves the selected model's prompt. Double and triple modes require `None` and use the Hugging Face stage prompts. |
-| `temperature`, `repetition_penalty`, `top_k`, `top_p`, `seed`, `max_tokens` | Override generation settings for local Parse 3.5 or a Parse 3.5 chat-completions endpoint. In double and triple modes, overrides affect only the full-page stage. Legacy models retain their defaults. |
+| `temperature`, `repetition_penalty`, `top_k`, `top_p`, `seed`, `max_tokens` | Override [generation defaults](#parse-35-generation-defaults) for local vLLM or a Parse 3.5 chat-completions endpoint. |
 
 To include text inside pictures, pass the complete control-token prompt.
 This setting applies to single-pass full-page Parse and chart routing.
@@ -384,6 +386,25 @@ and `content_columns` take precedence over edits to their assembled text.
 If an edit makes region positions or identities ambiguous, collapse and
 Markdown export raise `ValueError`. Edit the original extraction fields and
 collapse them again to resolve the ambiguity.
+
+#### Generation defaults { #parse-35-generation-defaults }
+
+The full-page pipeline uses the same generation defaults in all three modes
+with local vLLM and Parse 3.5 `/v1/chat/completions` endpoints. Each stage uses
+the following defaults from the pinned Hugging Face `DocumentParser`.
+
+| Stage | Temperature | Repetition penalty | Maximum output tokens |
+| --- | --- | --- | --- |
+| Full page in all modes | `0.2` | `1.05` | `8744` |
+| Detection in triple mode | `0.2` | `1.05` | `4096` |
+| Table or chart crop in double and triple modes | `0.1` | `1.0` | `8744` |
+
+All stages use `top_k=50`, `top_p=1.0`, and `seed=0` by default. Set
+generation fields in `ParseParams` to override individual settings for the
+full-page stage. Set `temperature=0` for greedy decoding. To restore the
+previous single-pass output, also set `repetition_penalty=1.1`, and set
+`max_tokens=9000` with local vLLM. For native `/v1/parse` endpoints, the
+server selects the generation settings.
 
 #### Multi-pass parsing { #parse-35-multi-pass }
 
@@ -453,33 +474,17 @@ ParseParams(
 )
 ```
 
-Multi-pass parsing uses the following Hugging Face stage defaults.
+Multi-pass parsing uses the pinned Hugging Face defaults for image
+preparation, crop limits, margins, and the `alternatives` merge policy.
 
-| Stage | Temperature | Repetition penalty | Maximum output tokens |
-| --- | --- | --- | --- |
-| Full page | `0.2` | `1.05` | `8744` |
-| Detection, in triple mode | `0.2` | `1.05` | `4096` |
-| Table or chart crop | `0.1` | `1.0` | `8744` |
-
-All stages default to `top_k=50`, `top_p=1.0`, and `seed=0`. Explicit
-`ParseParams` generation settings override only the full-page stage.
-Detection and crop settings, image preparation, crop limits, margins, and the
-`alternatives` merge policy retain the pinned Hugging Face defaults.
-
-For a controlled comparison across modes, configure single-pass parsing with
-the same full-page prompt and generation settings as multi-pass parsing.
+For a controlled comparison across modes, set the single-pass prompt to match
+the full-page prompt for double and triple modes.
 
 ```python
 ParseParams(
     model="nvidia/Nemotron-3.5-Parse",
     mode="single",
     task_prompt="</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>",
-    temperature=0.2,
-    repetition_penalty=1.05,
-    top_k=50,
-    top_p=1.0,
-    seed=0,
-    max_tokens=8744,
 )
 ```
 

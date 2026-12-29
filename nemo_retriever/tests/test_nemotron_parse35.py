@@ -41,7 +41,7 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     snapshot_download = MagicMock(return_value="/snapshot")
     model_loader = MagicMock(return_value=model)
     processor_loader = MagicMock(return_value=processor)
-    generation_config = SimpleNamespace(max_new_tokens=9000)
+    generation_config = SimpleNamespace(max_new_tokens=9000, do_sample=False, num_beams=1, repetition_penalty=1.1)
     generation_loader = MagicMock(return_value=generation_config)
     monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
     monkeypatch.setattr("transformers.AutoModel.from_pretrained", model_loader)
@@ -77,7 +77,12 @@ def test_lazy_loading_pins_native_assets_and_preserves_tags(runtime: SimpleNames
     assert runtime.processor.call_args.kwargs["add_special_tokens"] is False
     assert runtime.processor.call_args.kwargs["text"] == NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT
     assert runtime.processor.batch_decode.call_args.kwargs["skip_special_tokens"] is False
-    assert runtime.generation_config.max_new_tokens == 123
+    assert vars(runtime.generation_config) == {
+        "max_new_tokens": 123,
+        "do_sample": False,
+        "num_beams": 1,
+        "repetition_penalty": 1.1,
+    }
     assert runtime.model.generate.call_args.kwargs["generation_config"] is runtime.generation_config
 
 
@@ -88,6 +93,7 @@ def test_batch_order_prompt_override_and_empty_batch(runtime: SimpleNamespace) -
     runtime.processor.batch_decode.side_effect = [["first"], ["second"]]
     assert parser.invoke_batch([Image.new("RGB", (16, 16))] * 2, task_prompt="picture text") == ["first", "second"]
     assert runtime.model.generate.call_count == 2
+    assert runtime.generation_config.max_new_tokens == 9000
     assert all(call.kwargs["text"] == "picture text" for call in runtime.processor.call_args_list)
     runtime.snapshot_download.assert_called_once()
 
@@ -248,7 +254,13 @@ def test_gpu_actor_uses_only_parse35_and_loads_once(model_id: str | None) -> Non
         actor = NemotronParseGPUActor(nemotron_parse_model=model_id)
         actor._ensure_model()
         actor._ensure_model()
-    parser.assert_called_once_with(task_prompt=NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT, backend="vllm", dflash_tokens=32)
+    parser.assert_called_once_with(
+        task_prompt=NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT,
+        max_tokens=8744,
+        backend="vllm",
+        dflash_tokens=32,
+        sampling_params=dict(temperature=0.2, top_k=50, top_p=1.0, repetition_penalty=1.05, seed=0),
+    )
     assert actor.get_constructor_kwargs()["nemotron_parse_model"] == model_id
 
 
@@ -392,7 +404,8 @@ def test_dflash_survives_actor_reconstruction_and_reaches_local_model():
     reconstructed = NemotronParseGPUActor(**actor.get_constructor_kwargs())
     with patch("nemo_retriever.models.local.NemotronParse35") as parser:
         reconstructed._ensure_model()
-    parser.assert_called_once_with(task_prompt=NEMOTRON_PARSE35_DEFAULT_TASK_PROMPT, backend="vllm", dflash_tokens=32)
+    parser.assert_called_once()
+    assert parser.call_args.kwargs["dflash_tokens"] == 32
 
 
 @pytest.mark.parametrize(
