@@ -575,8 +575,12 @@ class ParseParams(_ParamsModel):
 
     Pass this group as ``ExtractParams(parse=ParseParams(...))``. Unset fields
     inherit the extraction configuration and the selected path's defaults.
-    Full-page Parse 3.5 and chart routing default to ``simple_html``. Chart
-    routing defaults to temperature=0.1, repetition_penalty=1.0, top_k=50, top_p=1.0,
+    Full-page Parse 3.5 and chart routing default to ``simple_html``.
+    Full-page Parse 3.5 defaults, in single, double, and triple mode with
+    local or chat-completions inference, to temperature=0.2,
+    repetition_penalty=1.05, top_k=50, top_p=1.0, seed=0, max_tokens=8744.
+    Chart routing defaults to temperature=0.1,
+    repetition_penalty=1.0, top_k=50, top_p=1.0,
     seed=0, max_tokens=8744. Sampling overrides require local Parse 3.5 or a
     Parse 3.5 chat-completions endpoint. Legacy models keep their defaults.
 
@@ -608,7 +612,7 @@ class ParseParams(_ParamsModel):
     mode: Literal["single", "double", "triple"] = Field(
         default="single",
         description=(
-            "Full-page Parse mode. Single preserves backend defaults; double refines Table/Chart crops; "
+            "Full-page Parse mode. Double refines Table/Chart crops; "
             "triple also detects regions with Parse 3.5. Multi-pass sampling overrides affect only the full page."
         ),
     )
@@ -651,21 +655,20 @@ class ParseParams(_ParamsModel):
         ge=0,
         allow_inf_nan=False,
         description=(
-            "Nonnegative sampling temperature; zero selects greedy decoding. Unset inherits the page "
-            "backend default or 0.1 for chart crops."
+            "Nonnegative sampling temperature; zero selects greedy decoding. Unset uses 0.2 for full "
+            "pages or 0.1 for chart crops."
         ),
     )
     repetition_penalty: Optional[float] = Field(
         default=None,
         gt=0,
         allow_inf_nan=False,
-        description="Positive repetition penalty. Unset inherits the page backend default or 1.0 for chart crops.",
+        description="Positive repetition penalty. Unset uses 1.05 for full pages or 1.0 for chart crops.",
     )
     top_k: Optional[int] = Field(
         default=None,
         description=(
-            "Positive top-k cutoff, or -1 to disable filtering. Unset inherits the page backend default "
-            "or 50 for chart crops."
+            "Positive top-k cutoff, or -1 to disable filtering. Unset uses 50 for full pages and chart crops."
         ),
     )
     top_p: Optional[float] = Field(
@@ -673,20 +676,17 @@ class ParseParams(_ParamsModel):
         gt=0,
         le=1,
         allow_inf_nan=False,
-        description="Nucleus probability in (0, 1]. Unset inherits the page backend default or 1.0 for chart crops.",
+        description="Nucleus probability in (0, 1]. Unset uses 1.0 for full pages and chart crops.",
     )
     seed: Optional[int] = Field(
         default=None,
         ge=0,
-        description="Nonnegative sampling seed. Unset inherits the page backend default or 0 for chart crops.",
+        description="Nonnegative sampling seed. Unset uses 0 for full pages and chart crops.",
     )
     max_tokens: Optional[int] = Field(
         default=None,
         gt=0,
-        description=(
-            "Positive output token limit per page or crop. Unset inherits the page backend default or "
-            "8744 for chart crops."
-        ),
+        description=("Positive output token limit per page or crop. Unset uses 8744 for full pages and chart crops."),
     )
 
     @model_serializer(mode="wrap")
