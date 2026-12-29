@@ -30,6 +30,7 @@ from nemo_retriever.operators.extract.parse.nemotron_parse import (
 )
 
 TABLE = '<table><tr><th rowspan="1" colspan="2">Group</th></tr><tr><td rowspan="2" colspan="1">A</td></tr></table>'
+SIMPLE_TABLE = '<table><tr><th colspan="2">Group</th></tr><tr><td rowspan="2">A</td></tr></table>'
 CHART = '<table><tr><td colspan="1">Chart label</td></tr></table>'
 RAW_TABLE = r"\begin{tabular}{cc} A & B \\ 1 & 2 \\ \end{tabular}"
 RAW = "<x_0.1><y_0.2>" + RAW_TABLE + "<x_0.9><y_0.8><class_Table>"
@@ -90,15 +91,19 @@ def test_model_version_selects_prompt_and_postprocessing(helpers: SimpleNamespac
     )
     assert result.iloc[0]["nemotron_parse_v1_2"]["error"] is None
     if is35:
-        assert result.iloc[0]["table"][0]["text"] == TABLE
+        assert result.iloc[0]["table"][0]["text"] == SIMPLE_TABLE
         helpers.postprocess_document.assert_called_once_with(RAW)
     else:
         helpers.postprocess_document.assert_not_called()
         assert "<table" not in result.iloc[0]["table"][0]["text"]
 
 
-def test_explicit_remote_35_honors_format_and_prompt_override(helpers: SimpleNamespace) -> None:
-    table_format = "simple_html"
+@pytest.mark.parametrize(
+    "table_format, expected", [(None, SIMPLE_TABLE), ("simple_html", SIMPLE_TABLE), ("HTML", TABLE)]
+)
+def test_explicit_remote_35_honors_format_and_prompt_override(
+    helpers: SimpleNamespace, table_format: str | None, expected: str
+) -> None:
     client = Mock()
     client.invoke_parse_pages.return_value = [{"content": RAW, "finish_reason": "stop"}]
     result = nemotron_parse_pages(
@@ -111,10 +116,7 @@ def test_explicit_remote_35_honors_format_and_prompt_override(helpers: SimpleNam
         extract_tables=True,
     )
     assert result.iloc[0]["nemotron_parse_v1_2"]["error"] is None
-    assert (
-        result.iloc[0]["table"][0]["text"]
-        == adapter._postprocess_parse35_blocks(RAW, table_format=table_format)[0]["content"]
-    )
+    assert result.iloc[0]["table"][0]["text"] == expected
 
 
 def test_actor_retains_explicit_prompt_and_format() -> None:
@@ -899,7 +901,7 @@ def test_remote_parse35_keeps_truncated_chat_text(monkeypatch, helpers):
         extract_tables=True,
     )
     assert result.iloc[0]["nemotron_parse_v1_2"]["error"] is None
-    assert result.iloc[0]["table"][0]["text"] == TABLE
+    assert result.iloc[0]["table"][0]["text"] == SIMPLE_TABLE
     helpers.postprocess_document.assert_called_once_with(RAW)
 
 

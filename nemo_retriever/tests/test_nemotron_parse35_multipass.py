@@ -154,26 +154,35 @@ def frame(count=1):
 
 
 @pytest.mark.parametrize("mode", ["double", "triple"])
-@pytest.mark.parametrize("model_name", [NEMOTRON_PARSE35_MODEL, "Nemotron-3.5-Parse"])
-def test_pipeline_routes_merged_content_and_records_metadata(monkeypatch, mode, model_name):
+@pytest.mark.parametrize(
+    "connection",
+    [
+        {"model": Mock(model_name=NEMOTRON_PARSE35_MODEL)},
+        {"model": Mock(model_name="Nemotron-3.5-Parse")},
+        {"invoke_url": URL, "nemotron_parse_model": NEMOTRON_PARSE35_MODEL},
+    ],
+)
+def test_pipeline_routes_merged_content_and_records_metadata(monkeypatch, mode, connection):
+    table = '<table><tr><td rowspan="1" colspan="2">merged table</td></tr></table>'
+    simple_table = '<table><tr><td colspan="2">merged table</td></tr></table>'
     document = {
         "raw_out": RAW,
         "inference": {"mode": mode, "requests": 3, "sampling": {}},
         "blocks": [
             {"class": "Text", "bbox": [0, 0, 1, 0.1], "content": "merged heading"},
-            {"class": "Table", "bbox": [0.1, 0.2, 0.9, 0.8], "content": "merged table"},
+            {"class": "Table", "bbox": [0.1, 0.2, 0.9, 0.8], "content": table},
         ],
     }
     monkeypatch.setattr(operator, "_parse35_multipass", Mock(return_value=[document]))
     render = Mock(side_effect=AssertionError("Merged output has already been rendered"))
     monkeypatch.setattr(postprocessing, "_load_parse35_helpers", lambda: SimpleNamespace(postprocess_document=render))
     output = operator.nemotron_parse_pages(
-        frame(), model=Mock(model_name=model_name), parse_mode=mode, extract_text=True, extract_tables=True
+        frame(), parse_mode=mode, extract_text=True, extract_tables=True, **connection
     )
     render.assert_not_called()
     assert output.iloc[0]["text"] == "merged heading"
-    assert output.iloc[0]["table"][0]["text"] == "merged table"
-    assert output.iloc[0]["ordered_page_text"] == "merged heading\n\nmerged table"
+    assert output.iloc[0]["table"][0]["text"] == simple_table
+    assert output.iloc[0]["ordered_page_text"] == f"merged heading\n\n{simple_table}"
     assert output.iloc[0]["table_parse"] == output.iloc[0]["table"]
     meta = output.iloc[0]["nemotron_parse_v1_2"]
     assert meta["error"] is None

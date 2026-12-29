@@ -71,7 +71,7 @@ def _load_parse35_helpers() -> ModuleType:
 
 
 def _postprocess_parse35_blocks(
-    raw_text: str, *, table_format: str = "HTML", document: dict[str, Any] | None = None
+    raw_text: str, *, table_format: str | None = None, document: dict[str, Any] | None = None
 ) -> list[dict[str, Any]]:
     """Decode tagged model output and set the rendering of Table blocks.
 
@@ -79,14 +79,16 @@ def _postprocess_parse35_blocks(
     run HF postprocessing on the tagged output. Keep the block order and
     all non-Table content, including Chart rendering.
 
-    For Table blocks, ``HTML`` keeps the HF rendering. ``simple_html`` removes
-    only cell spans equal to one, preserving merged cells. ``markdown`` and
+    For Table blocks, ``HTML`` keeps the HF rendering. The default, ``simple_html``,
+    removes only cell spans equal to one, preserving merged cells. ``markdown`` and
     ``latex`` call HF's text formatter on the raw Table text. If Markdown
     conversion fails, retain the HTML content and log a warning.
 
     Return the blocks with only their Table ``content`` fields reformatted;
     the raw ``text``, class labels, and bounding boxes remain available.
     """
+    if table_format is None:
+        table_format = "simple_html"
     if table_format not in ("HTML", "simple_html", "markdown", "latex"):
         raise ValueError("table_format must be HTML, simple_html, markdown, or latex.")
     helpers = _load_parse35_helpers()
