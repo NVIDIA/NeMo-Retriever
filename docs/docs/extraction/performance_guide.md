@@ -12,6 +12,66 @@ Use this guide to document practical recommendations for:
 - NIM endpoint sizing and concurrency settings
 - Benchmarking methodology and repeatable test setups
 
+## Capture configuration with benchmark results { #capture-benchmark-configuration }
+
+!!! note "Unreleased API"
+
+    Configuration reporting is under development and is not available in a
+    released package.
+
+For Python benchmarks in `inprocess` or `batch` mode, save
+`ingestor.get_config(scope="last_run")` with each measurement. This report
+captures the configuration used for that ingestion attempt. A current
+configuration snapshot can differ if you reconfigure the instance afterward.
+
+The following example records elapsed ingestion time and configuration in
+one JSON file. Replace `report.pdf` with a PDF that you supply. Set
+`run_mode="inprocess"` to use the same pattern without Ray.
+
+```python
+import json
+from pathlib import Path
+from time import perf_counter
+
+from nemo_retriever import create_ingestor
+
+ingestor = (
+    create_ingestor(run_mode="batch")
+    .files(["report.pdf"])
+    .extract(method="pdfium")
+)
+
+started = perf_counter()
+try:
+    result = ingestor.ingest()
+finally:
+    elapsed_seconds = perf_counter() - started
+    benchmark = {
+        "dataset_id": "my-corpus-v1",
+        "elapsed_seconds": elapsed_seconds,
+        "configuration": ingestor.get_config(scope="last_run"),
+    }
+    Path("benchmark.json").write_text(
+        json.dumps(benchmark, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+```
+
+Capture is always active; export occurs only when your script writes the
+report. The `finally` block also preserves a report when ingestion raises.
+Check the run status and coverage before comparing measurements. Batch
+configuration includes the final scheduling settings, which can differ from
+requested worker counts after resource preflight. Scheduled concurrency does
+not establish how many actors ran concurrently throughout the measurement.
+
+Keep the dataset version, input distribution, warmup procedure, cache state,
+and relevant deployment information with the benchmark. Worker-internal
+model settings and remote service configuration are not fully observed by the
+report. Matching configuration does not guarantee equivalent runtime
+conditions or outputs. Refer to
+[Inspect ingestion configuration](nemo-retriever-api-reference.md#ingestor-configuration-report)
+for snapshot semantics and reporting limits.
+
 ## Batch resource sizing
 
 In batch mode, NeMo Retriever Library sizes unspecified Ray actor pools from Ray CPU and GPU resources. The library uses the resources that Ray reports as available immediately before it submits the pipeline. This prevents default extraction, OCR, and embedding pools from reserving more resources than the cluster can schedule.
