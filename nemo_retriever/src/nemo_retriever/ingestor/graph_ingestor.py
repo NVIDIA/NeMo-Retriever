@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Tuple, Union
+
+import pandas as pd
 
 from nemo_retriever.graph import InprocessExecutor, RayDataExecutor
 from nemo_retriever.graph.executor import (
@@ -38,6 +41,7 @@ from nemo_retriever.graph.executor import (
     call_pandas_function_on_arrow,
     resolve_batch_return_results,
 )
+from nemo_retriever.graph.live_executor import LiveInputError, _LiveWorkers
 from nemo_retriever.ingestor.branch_extraction import ExtractionBranchExecutor, merge_node_overrides
 from nemo_retriever.ingestor.execute_flags import resolve_return_results_option
 from nemo_retriever.graph.ingestor_runtime import (
@@ -106,7 +110,7 @@ from nemo_retriever.common.url_fetch import (
 )
 from nemo_retriever.common.remote_auth import resolve_remote_api_key
 from nemo_retriever.common.ray_runtime import ensure_local_ray_runtime
-from nemo_retriever.common.ray_resource_hueristics import gather_cluster_resources
+from nemo_retriever.common.ray_resource_hueristics import ClusterResources, gather_cluster_resources
 from nemo_retriever.common.stage_errors import (
     ERROR_FIELD_KEYS,
     is_populated_error_field,
@@ -545,6 +549,8 @@ class GraphIngestor(ingestor):
         self._show_progress = show_progress
         self._error_policy = error_policy
         self._rd_dataset: Any = None
+        self._live_workers: _LiveWorkers | None = None
+        self._shared_live_request = False
         self._fetched_urls: list[FetchedUrl] = []
         self._url_failures: list[UrlFetchFailure] = []
         self._url_source_map: dict[str, str] = {}
@@ -1004,6 +1010,8 @@ class GraphIngestor(ingestor):
         post_extract_order = tuple(s for s in effective_stage_order if s != "extract")
 
         if execute_branches:
+            if self._live_workers is not None:
+                raise LiveInputError("Submit each extraction type in a separate request.")
             result = self._execute_extraction_branches(
                 default_branches,
                 dedup_params=effective_dedup_params,
@@ -1077,8 +1085,6 @@ class GraphIngestor(ingestor):
             and not self._all_buffers()
             and is_blank_inline_corpus(self._inline_texts or [])
         ):
-            import pandas as pd
-
             result = (
                 empty_text_chunks_df() if return_results else pd.DataFrame([{"input_rows": 0, "submitted_records": 0}])
             )
@@ -1114,6 +1120,19 @@ class GraphIngestor(ingestor):
                 - {name for name, override in self._node_overrides.items() if "concurrency" in override}
             ),
         )
+        if self._live_workers is not None:
+            publishes = self._vdb_upload_params is not None or self._webhook_params is not None
+            self._rd_dataset = self._live_workers.run(
+                executor,
+                cluster_resources,
+                self._input_dataframe(),
+                mode=effective_extraction.extraction_mode,
+                shared=self._shared_live_request,
+                return_results=return_results,
+                validate=self._stage_error_validator() if publishes else None,
+                collect=self._error_policy == "collect",
+            )
+            return self._rd_dataset
         executor_input = self._inline_text_dataset(ray.data) if self._inline_texts else self._documents
         if return_results:
             result = executor.ingest(executor_input, return_results=True)
@@ -1154,13 +1173,8 @@ class GraphIngestor(ingestor):
         )
         executor = InprocessExecutor(graph, show_progress=self._show_progress)
         self._rd_dataset = None
-        if self._inline_texts:
-            return executor.ingest(self._inline_text_dataframe())
-        if self._all_buffers():
-            import pandas as pd
-
-            df = pd.DataFrame([{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()])
-            return executor.ingest(df)
+        if self._inline_texts or self._all_buffers():
+            return executor.ingest(self._input_dataframe())
         return executor.ingest(self._documents)
 
     def _execute_extraction_branches(
@@ -1209,9 +1223,15 @@ class GraphIngestor(ingestor):
         self._rd_dataset = result if self._run_mode == "batch" else None
         return result
 
-    def _ensure_batch_runtime(self) -> tuple[Any, Any]:
-        ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
-        return ray, gather_cluster_resources(ray)
+    def _ensure_batch_runtime(self) -> tuple[Any, ClusterResources]:
+        # Ray startup temporarily changes the driver's environment.
+        with self._live_workers.lock if self._live_workers is not None else nullcontext():
+            ray = ensure_local_ray_runtime(self._ray_address, log_to_driver=self._ray_log_to_driver)
+        cluster = gather_cluster_resources(ray)
+        if self._live_workers is not None:
+            # Reuse workers already holding part of the cluster's resources.
+            cluster = cluster.model_copy(update={"available_resources": cluster.total_resources})
+        return ray, cluster
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1247,10 +1267,14 @@ class GraphIngestor(ingestor):
             {"text": text, "path": inline_text_source_id(index)} for index, text in enumerate(self._inline_texts or [])
         ]
 
-    def _inline_text_dataframe(self) -> Any:
-        import pandas as pd
-
-        return pd.DataFrame(self._inline_text_rows(), columns=["text", "path"])
+    def _input_dataframe(self) -> pd.DataFrame:
+        if not self._inline_texts:
+            return pd.DataFrame([{"bytes": buf.getvalue(), "path": name} for name, buf in self._all_buffers()])
+        frame = pd.DataFrame(self._inline_text_rows(), columns=["text", "path"])
+        if self._shared_live_request and len(frame) > 1:
+            # Each client supplied one source. Keep distinct paths for routing results.
+            frame["_source_path"] = inline_text_source_id(0)
+        return frame
 
     def _inline_text_dataset(self, ray_data: Any) -> Any:
         return ray_data.from_items(self._inline_text_rows())
@@ -1296,7 +1320,8 @@ class GraphIngestor(ingestor):
         ]
         if mismatched:
             examples = self._input_type_examples(mismatched)
-            raise ValueError(f"Input file type(s) do not match extraction_mode={extraction_mode!r}: {examples}")
+            error = LiveInputError if self._live_workers is not None else ValueError
+            raise error(f"Input file type(s) do not match extraction_mode={extraction_mode!r}: {examples}")
 
     def _plan_default_extraction_branches(self) -> tuple[ExtractionBranchPlan, ...] | None:
         if self._extraction_mode is not None:
@@ -1349,6 +1374,8 @@ class GraphIngestor(ingestor):
 
     def _resolve_effective_extraction_inputs(self) -> ResolvedExtractionInputs:
         extraction_mode = self._extraction_mode
+        if self._live_workers is not None and extraction_mode == "auto" and self._inline_texts:
+            extraction_mode = "text"
         classified = self._classified_input_paths()
         if extraction_mode is not None:
             self._validate_explicit_extraction_mode_inputs(extraction_mode, classified)
@@ -1715,8 +1742,6 @@ class GraphIngestor(ingestor):
         return batch[mask]
 
     def get_error_rows(self, dataset: Any = None) -> Any:
-        import pandas as pd
-
         target = dataset if dataset is not None else self._rd_dataset
         if target is None:
             raise RuntimeError("No Ray Dataset available to inspect for errors.")

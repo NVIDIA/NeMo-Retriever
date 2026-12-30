@@ -2,6 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import Mock
+
 import lancedb
 import pyarrow as pa
 import pytest
@@ -67,6 +69,18 @@ def _upload_kwargs(tmp_path, **vdb_kwargs):
 )
 def test_resolve_vdb_upload_kwargs_new_tables_and_explicit_modes(tmp_path, vdb_kwargs, expected) -> None:
     assert _upload_kwargs(tmp_path, **vdb_kwargs) == {"uri": str(tmp_path), **vdb_kwargs, **expected}
+
+
+def test_append_while_first_table_version_is_uncommitted(tmp_path, monkeypatch):
+    db = Mock()
+    db.list_tables.return_value.tables = ["docs"]
+    db.open_table.side_effect = ValueError("Table 'docs' was not found")
+    monkeypatch.setattr(lancedb, "connect", lambda uri: db)
+    assert _upload_kwargs(tmp_path, table_name="docs", overwrite=False)["hybrid"] is True
+
+    db.open_table.side_effect = ValueError("Invalid table")
+    with pytest.raises(ValueError, match="Invalid table"):
+        _upload_kwargs(tmp_path, table_name="docs", overwrite=False)
 
 
 @pytest.mark.parametrize(

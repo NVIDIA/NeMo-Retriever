@@ -33,6 +33,8 @@ Before you call `.ingest()`, `.ingest_stream()`, or `.aingest_stream()`,
 configure at least one input source by calling `.files()`, `.urls()`,
 `.texts()`, or `.buffers()` with a nonempty value. Omitting input configuration
 or passing an empty collection raises `ValueError` before pipeline execution.
+For a [live deployment](#live-deployment), leave the server pipeline inputs
+empty. Each client supplies the inputs in its request.
 
 A configured source can legitimately produce blank text or an empty result.
 For example, OCR can find no text on an image-only page. This outcome does not
@@ -815,6 +817,7 @@ Use the following public import paths:
 
 - Import `create_ingestor` and `GraphIngestionError` from `nemo_retriever`.
 - Import `GraphIngestor` from `nemo_retriever.ingestor.graph_ingestor`.
+- Import `create_app` and `LiveClient` from `nemo_retriever.live`.
 - Import `ServiceIngestor` from `nemo_retriever.service.service_ingestor`.
 - Import generation operators from `nemo_retriever.operators.generation`.
 - Import LLM client, task, and result types from `nemo_retriever.models.llm`.
@@ -896,6 +899,91 @@ configuration and raises `ValueError` otherwise.
 ::: nemo_retriever.ingestor.graph_ingestor.GraphIngestionError
     options:
       heading_level: 4
+      show_docstring_description: false
+
+### Deploy a live pipeline over HTTP { #live-deployment }
+
+Use a live deployment when several clients need the same ingestion pipeline.
+`create_app()` copies the configuration of a batch ingestor without inputs.
+To change stages, models, or storage, create a new app and redeploy it.
+
+Set `LIVE_API_KEY` to the same secret on the server and each client.
+Save the following code as `deployment.py` on the server.
+
+```python
+import os
+
+from nemo_retriever import create_ingestor
+from nemo_retriever.live import create_app
+
+pipeline = create_ingestor(run_mode="batch").extract()
+app = create_app(pipeline, api_key=os.environ["LIVE_API_KEY"])
+```
+
+Start one Uvicorn process so clients share the same Ray workers.
+The first request starts the workers it needs. Later requests reuse them.
+If you mount the app inside FastAPI, start its lifespan from the parent
+with `async with app.router.lifespan_context(app)` so workers drain on shutdown.
+
+```bash
+uvicorn deployment:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Run this example in another process to verify that the server returns your text.
+
+```python
+import os
+
+from nemo_retriever.live import LiveClient
+
+client = LiveClient("http://127.0.0.1:8000", api_key=os.environ["LIVE_API_KEY"])
+result = client.ingest(texts=["Hello from a live client."])
+print(result["text"].tolist())
+```
+
+To upload a file, call `client.ingest(files=["report.pdf"])`. The server
+identifies the file as `upload://report.pdf`. Use distinct filenames within a
+request. Send files that need different extraction graphs in separate requests.
+
+`LiveClient` sends `POST /v1/ingest` with `Authorization: Bearer <key>` and
+either `texts` form fields or `files` uploads. The response contains `columns`
+and `rows`. The client returns a DataFrame with the [batch pipeline's default
+result](#return-ingest-results). Check for [row-level errors](#row-level-error-payloads)
+even on HTTP `200`. `GET /v1/health` checks only that the server responds.
+
+#### Share workers and control request limits
+
+With the example pipeline, the server can process single PDFs concurrently
+and batch requests that each contain one nonblank text. Each client receives
+only its own results. Use `create_app()` to adjust the limits. By default,
+the server accepts up to 64 MiB per file and 128 MiB per request.
+
+At capacity, the server returns HTTP `503` with `Retry-After: 1`. Wait at
+least 1 second before retrying. For HTTP `413`, reduce the upload size.
+For HTTP `422`, check the input types and whether your PDFs open correctly.
+
+To append to local LanceDB, add `.embed().vdb_upload(vdb_kwargs={"overwrite": False})`
+to the server pipeline. The default replaces the table. Omit `stream_operation_id`
+because each request is a separate write. A write can continue after a client
+timeout. Check the table before retrying.
+
+::: nemo_retriever.live.create_app
+    options:
+      heading_level: 4
+      docstring_style: numpy
+      show_docstring_description: false
+
+::: nemo_retriever.live.LiveClient
+    options:
+      heading_level: 4
+      docstring_style: numpy
+      show_docstring_description: false
+      members: false
+
+::: nemo_retriever.live.LiveClient.ingest
+    options:
+      heading_level: 5
+      docstring_style: numpy
       show_docstring_description: false
 
 ### Service ingest { #service-ingestor }

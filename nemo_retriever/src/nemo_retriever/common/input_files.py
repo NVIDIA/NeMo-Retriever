@@ -75,7 +75,9 @@ InputPath = str | PathLike[str]
 
 
 def _is_explicit_glob_path(input_path: InputPath) -> bool:
-    return glob.has_magic(fspath(input_path))
+    # Uploaded buffers have literal source names, even when they contain brackets.
+    path = fspath(input_path)
+    return not path.startswith("upload://") and glob.has_magic(path)
 
 
 def input_type_for_path(input_path: InputPath) -> str | None:
