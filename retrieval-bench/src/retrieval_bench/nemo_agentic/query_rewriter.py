@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from ..usage_utils import bind_usage_agent
 from . import llm_handler
 
 _SYSTEM_PROMPT = """You are the query rewriting component of an agentic retrieval system.
@@ -35,7 +36,7 @@ Also important: **INCLUDE ALL THE INFORMATION FROM THE SUB-QUERY IN THE REWRITTE
 
 <Output Formatting>
 Only output the rewritten query. Do not ask questions or add commentary.
-</Output Formatting>"""
+</Output Formatting>"""  # noqa: E501
 
 
 async def rewrite_query(llm: llm_handler.LLM, main_query: str, sub_query: str) -> str:
@@ -47,9 +48,10 @@ async def rewrite_query(llm: llm_handler.LLM, main_query: str, sub_query: str) -
         {"role": "user", "content": [{"type": "text", "text": txt_msg}]},
     ]
 
-    response = await llm.acompletion(
-        messages=msg_list,
-        return_metadata=True,
-    )
+    with bind_usage_agent("query_rewriter"):
+        response = await llm.acompletion(
+            messages=msg_list,
+            return_metadata=True,
+        )
     response = response["response"]
     return response.choices[0].message.content

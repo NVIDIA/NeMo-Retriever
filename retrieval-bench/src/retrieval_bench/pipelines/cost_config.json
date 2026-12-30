@@ -1,0 +1,102 @@
+{
+  "_comment": "Default LLM rate card. Values in USD per 1,000,000 tokens. Anthropic Claude source: https://platform.claude.com/docs/en/about-claude/pricing (snapshotted 2026-05-25, refreshed 2026-06-02 to add claude-opus-4-8). Cache write multipliers: 5m = 1.25x base input, 1h = 2x base input. Cache read = 0.1x base input. OpenAI GPT source: https://openai.com/api/pricing/ (snapshotted 2026-06-02, short-context tier <272K input tokens). OpenAI uses implicit caching with NO cache-write charge; cache_5m_write / cache_1h_write are set to the base input price (i.e. the model pays no premium for writes) so the math degenerates cleanly when cost.py's _extract_token_counts encounters an OpenAI usage shape. Models without a rate-card entry (for example self-hosted or NIM-hosted open-weight models such as nvidia_nim/nvidia/nemotron-3-ultra-nvfp4) have no bundled per-token list price; the cost CLI / CSV aggregator will leave their cost cells blank rather than guess.",
+  "claude-opus-4-8": {
+    "input_per_mtok": 5.0,
+    "cache_5m_write_per_mtok": 6.25,
+    "cache_1h_write_per_mtok": 10.0,
+    "cache_read_per_mtok": 0.5,
+    "output_per_mtok": 25.0
+  },
+  "claude-opus-4-7": {
+    "input_per_mtok": 5.0,
+    "cache_5m_write_per_mtok": 6.25,
+    "cache_1h_write_per_mtok": 10.0,
+    "cache_read_per_mtok": 0.5,
+    "output_per_mtok": 25.0
+  },
+  "claude-opus-4-6": {
+    "input_per_mtok": 5.0,
+    "cache_5m_write_per_mtok": 6.25,
+    "cache_1h_write_per_mtok": 10.0,
+    "cache_read_per_mtok": 0.5,
+    "output_per_mtok": 25.0
+  },
+  "claude-opus-4-5": {
+    "input_per_mtok": 5.0,
+    "cache_5m_write_per_mtok": 6.25,
+    "cache_1h_write_per_mtok": 10.0,
+    "cache_read_per_mtok": 0.5,
+    "output_per_mtok": 25.0
+  },
+  "claude-opus-4-1": {
+    "input_per_mtok": 15.0,
+    "cache_5m_write_per_mtok": 18.75,
+    "cache_1h_write_per_mtok": 30.0,
+    "cache_read_per_mtok": 1.5,
+    "output_per_mtok": 75.0
+  },
+  "claude-opus-4": {
+    "input_per_mtok": 15.0,
+    "cache_5m_write_per_mtok": 18.75,
+    "cache_1h_write_per_mtok": 30.0,
+    "cache_read_per_mtok": 1.5,
+    "output_per_mtok": 75.0
+  },
+  "claude-sonnet-4-6": {
+    "input_per_mtok": 3.0,
+    "cache_5m_write_per_mtok": 3.75,
+    "cache_1h_write_per_mtok": 6.0,
+    "cache_read_per_mtok": 0.3,
+    "output_per_mtok": 15.0
+  },
+  "claude-sonnet-4-5": {
+    "input_per_mtok": 3.0,
+    "cache_5m_write_per_mtok": 3.75,
+    "cache_1h_write_per_mtok": 6.0,
+    "cache_read_per_mtok": 0.3,
+    "output_per_mtok": 15.0
+  },
+  "claude-sonnet-4": {
+    "input_per_mtok": 3.0,
+    "cache_5m_write_per_mtok": 3.75,
+    "cache_1h_write_per_mtok": 6.0,
+    "cache_read_per_mtok": 0.3,
+    "output_per_mtok": 15.0
+  },
+  "claude-haiku-4-5": {
+    "input_per_mtok": 1.0,
+    "cache_5m_write_per_mtok": 1.25,
+    "cache_1h_write_per_mtok": 2.0,
+    "cache_read_per_mtok": 0.1,
+    "output_per_mtok": 5.0
+  },
+  "claude-haiku-3-5": {
+    "input_per_mtok": 0.8,
+    "cache_5m_write_per_mtok": 1.0,
+    "cache_1h_write_per_mtok": 1.6,
+    "cache_read_per_mtok": 0.08,
+    "output_per_mtok": 4.0
+  },
+  "_openai_comment": "OpenAI GPT-5 family. Short-context tier (<272K input tokens). cache_5m_write / cache_1h_write match input_per_mtok because OpenAI's implicit caching has no separate write charge; setting them to base input is a no-op when the upstream usage shape has no cache_creation_input_tokens field (which it doesn't for OpenAI).",
+  "gpt-5.5": {
+    "input_per_mtok": 5.0,
+    "cache_5m_write_per_mtok": 5.0,
+    "cache_1h_write_per_mtok": 5.0,
+    "cache_read_per_mtok": 0.5,
+    "output_per_mtok": 30.0
+  },
+  "gpt-5.4": {
+    "input_per_mtok": 2.5,
+    "cache_5m_write_per_mtok": 2.5,
+    "cache_1h_write_per_mtok": 2.5,
+    "cache_read_per_mtok": 0.25,
+    "output_per_mtok": 15.0
+  },
+  "gpt-5.4-mini": {
+    "input_per_mtok": 0.75,
+    "cache_5m_write_per_mtok": 0.75,
+    "cache_1h_write_per_mtok": 0.75,
+    "cache_read_per_mtok": 0.075,
+    "output_per_mtok": 4.5
+  }
+}

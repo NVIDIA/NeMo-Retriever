@@ -9,7 +9,7 @@ external repository (formerly imported via sys.path injection). It is maintained
 in-tree so this repo can run without depending on that external checkout.
 """
 
+from . import tool_helpers  # noqa: F401
 from .agent import Agent  # noqa: F401
 from .configs import AgentConfig, LLMConfig  # noqa: F401
 from .llm_handler import LLM  # noqa: F401
-from . import tool_helpers  # noqa: F401

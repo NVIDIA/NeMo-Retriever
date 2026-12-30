@@ -2,7 +2,9 @@
 cache/
 results/
 traces/
+logs/
 nemo_agentic_logs/
+submit_logs/
 shards/
 
 # Environment

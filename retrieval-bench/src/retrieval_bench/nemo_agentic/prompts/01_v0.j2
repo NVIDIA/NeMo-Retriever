@@ -5,10 +5,10 @@ Your goal is to help users find documents they related to their search queries. 
 </ROLE>
 
 <WORKFLOW>
-* You are given a retrieval tool, powered by a dense embedding model, that takes a text query and returns the most similar documents.
+* {{ retrieval_tool_description }}
 * You can call the search tool multiple times.
-* Search for related documents to the user's query from different angles.
-* If needed, revise your search queries based on the documents you find in previous steps.
+* {{ retrieval_search_strategy }}
+* {{ retrieval_revision_strategy }}
 * Once you find the relevant documents, report the ID of the relevant documents by calling the "final_results" tool, which also ends the interaction.
 </WORKFLOW>
 

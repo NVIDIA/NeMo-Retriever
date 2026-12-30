@@ -14,8 +14,8 @@ class SelectionThinkTool(BaseTool):
     def __init__(self, extended_relevance: bool = False):
         if extended_relevance:
             ext = [
-                "- When it is difficult to understand what is the intent of the user and what they are trying to find with this query, use this tool to think about potential definitions of relevance that could be meaningful/useful to the user for this task.",
-                "- If the intention of the user is vague especially given the available documents, use this tool to think how you should decide what documents are relevant and what the metric of relevance is.",
+                "- When it is difficult to understand what is the intent of the user and what they are trying to find with this query, use this tool to think about potential definitions of relevance that could be meaningful/useful to the user for this task.",  # noqa: E501
+                "- If the intention of the user is vague especially given the available documents, use this tool to think how you should decide what documents are relevant and what the metric of relevance is.",  # noqa: E501
             ]
             ext = "\n".join(ext) + "\n"
         else:
@@ -31,7 +31,7 @@ Common use cases:
 - If a query is vague or hard to understand, you can use this tool to think about clues in the query that help you identify the connections between a document and the query.
 - You can use this tool to think what pieces of information in each document are the most important or relevant for the given query.
 
-The tool simply logs your thought process for better transparency and does not make any changes.""",
+The tool simply logs your thought process for better transparency and does not make any changes.""",  # noqa: E501
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -65,13 +65,20 @@ class LogSelectedDocs(BaseTool):
         self.top_k = int(top_k)
         self.allowed_doc_ids = set(candidate_docids)
 
-        desc = f"""Records the selected documents and signals the end of the task.
-
-Use this tool when you have carefully considered the candidate documents and have selected exactly the {self.top_k} most relevant documents to the query.
-
-The message argument should explain your reasoning and justification for selecting this specific set of documents as the most relevant to the query.
-
-**Note**: the list of document IDs passed as the `doc_ids` argument must be sorted in the decreasing level of relevance. In other words, the first document in `doc_ids` list is the most relevant to the query, the second document is the second most relevant document, and so on."""
+        desc = (
+            "Records the selected documents and signals the end of the task.\n\n"
+            "Use this tool when you have carefully considered the candidate "
+            f"documents and have selected exactly {self.top_k} of the most "
+            "relevant documents to the query.\n\n"
+            "The message argument should explain your reasoning and "
+            "justification for selecting this specific set of documents as "
+            "the most relevant to the query.\n\n"
+            "**Note**: the list of document IDs passed as the `doc_ids` "
+            "argument must be sorted in the decreasing level of relevance. "
+            "In other words, the first document in `doc_ids` list is the "
+            "most relevant to the query, the second document is the second "
+            "most relevant document, and so on."
+        )
 
         self.spec_dict = {
             "type": "function",
@@ -84,12 +91,17 @@ The message argument should explain your reasoning and justification for selecti
                     "properties": {
                         "message": {
                             "type": "string",
-                            "description": "A message for the user to explain why you think the selected are the most relevant to the query. Also, explain why this specific order of document IDs satisfies the most to least relevant ordering criteria.",
+                            "description": "A message for the user to explain why you think the selected are the most relevant to the query. Also, explain why this specific order of document IDs satisfies the most to least relevant ordering criteria.",  # noqa: E501
                         },
                         "doc_ids": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": f"The ID of the {self.top_k} most relevant documents to the given query. The IDs must be sorted in the decreasing level of relevance. I.e., the first document must be the most relevant to the query.",
+                            "description": (
+                                f"The IDs of the {self.top_k} most relevant documents to the given query. "
+                                "The IDs must be sorted in the decreasing "
+                                "level of relevance. I.e., the first document must be the "
+                                "most relevant to the query."
+                            ),
                         },
                     },
                 },
