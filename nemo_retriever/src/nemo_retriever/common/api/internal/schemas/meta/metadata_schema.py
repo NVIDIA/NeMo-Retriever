@@ -369,7 +369,11 @@ class MetadataSchema(BaseModelNoExt):
     @model_validator(mode="before")
     @classmethod
     def check_metadata_type(cls, values):
-        content_type = values.get("content_metadata", {}).get("type", None)
+        content_metadata = values.get("content_metadata")
+        if isinstance(content_metadata, ContentMetadataSchema):
+            content_type = content_metadata.type
+        else:
+            content_type = (content_metadata or {}).get("type")
         if content_type != ContentTypeEnum.AUDIO:
             values["audio_metadata"] = None
         if content_type != ContentTypeEnum.IMAGE:
