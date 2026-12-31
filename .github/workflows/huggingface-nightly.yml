@@ -44,6 +44,11 @@ on:
 permissions:
   contents: read
 
+# Serialize publications so concurrent runs cannot allocate two versions for one identity.
+concurrency:
+  group: hf-package-publication
+  cancel-in-progress: false
+
 jobs:
   # One dev suffix for the whole workflow so matrix legs (e.g. OCR x86 + aarch64) share
   # the same version. UTC YYYYMMDDHHmmss (14 digits) is unique per second and stays
@@ -52,7 +57,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       nightly_date_suffix: ${{ steps.suffix.outputs.nightly_date_suffix }}
+      ocr_source_revision: ${{ steps.source.outputs.source_revision }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - id: suffix
         shell: bash
         env:
@@ -77,6 +87,31 @@ jobs:
             fi
           fi
           echo "nightly_date_suffix=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      # Resolve the HF default branch once so every OCR matrix leg builds the same commit.
+      - name: Resolve OCR source revision
+        id: source
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.package == 'all' || inputs.package == 'nemotron-ocr-v2' }}
+        run: |
+          python -m pip install "packaging>=24"
+          python ci/scripts/hf_publication.py resolve-source \
+            --repo-url https://huggingface.co/nvidia/nemotron-ocr-v2 --github-output "$GITHUB_OUTPUT"
+
+      - name: Report superseded OCR nightlies
+        if: ${{ steps.source.outcome == 'success' }}
+        continue-on-error: true
+        # Keep versions that branch lockfiles still pin; release/26.08.1 pins 2.0.1.dev20260720042916.
+        run: |
+          python ci/scripts/hf_publication.py retention-report --output ocr-retention-report.json \
+            --keep 2.0.1.dev20260720042916
+
+      - name: Upload retention report
+        if: ${{ steps.source.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-retention-report
+          path: ocr-retention-report.json
+          if-no-files-found: ignore
 
   build:
     needs: nightly_coordinate
@@ -124,9 +159,25 @@ jobs:
           echo "upload_to=${upload_to}" >> "$GITHUB_OUTPUT"
           echo "skip_existing=${skip_existing}" >> "$GITHUB_OUTPUT"
 
-      - name: Build (and maybe upload)
+      - name: Plan package publication
+        id: publication
         env:
-          NIGHTLY_DATE_SUFFIX: ${{ needs.nightly_coordinate.outputs.nightly_date_suffix }}
+          UPLOAD_TO: ${{ steps.target.outputs.upload_to }}
+        run: |
+          python -m pip install "packaging>=24"
+          force_args=()
+          if [[ "${UPLOAD_TO}" == "none" ]]; then force_args=(--force-build); fi
+          python ci/scripts/hf_publication.py plan \
+            --project "${{ matrix.repo.id }}" --repo-url "${{ matrix.repo.url }}" \
+            --base-version "${{ matrix.repo.nightly_base_version }}" \
+            --nightly-suffix "${{ needs.nightly_coordinate.outputs.nightly_date_suffix }}" \
+            --python-tag py3 --arch any --require-sdist \
+            "${force_args[@]}" --github-output "$GITHUB_OUTPUT"
+
+      - name: Build (and maybe upload)
+        if: ${{ steps.publication.outputs.should_build == 'true' }}
+        env:
+          NIGHTLY_DATE_SUFFIX: ${{ steps.publication.outputs.nightly_suffix }}
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         shell: bash
         run: |
@@ -148,6 +199,8 @@ jobs:
           python ci/scripts/nightly_build_publish.py \
             --repo-id "${{ matrix.repo.id }}" \
             --repo-url "${{ matrix.repo.url }}" \
+            --source-revision "${{ steps.publication.outputs.source_revision }}" \
+            --wheel-build-id "${{ steps.publication.outputs.build_id }}" \
             --work-dir ".work" \
             --dist-dir "dist-out" \
             --project-subdir "${{ matrix.repo.project_subdir }}" \
@@ -199,6 +252,9 @@ jobs:
             nightly_base_version: "2.0.2"
     container:
       image: ${{ matrix.platform.cuda_image }}
+    env:
+      OCR_TORCH_VERSION: "2.11.0"
+      OCR_TORCHVISION_VERSION: "0.26.0"
     steps:
       - name: Install system deps (git, lfs, build tools)
         shell: bash
@@ -266,15 +322,43 @@ jobs:
           echo "upload_to=${upload_to}" >> "$GITHUB_OUTPUT"
           echo "skip_existing=${skip_existing}" >> "$GITHUB_OUTPUT"
 
-      - name: Build ${{ matrix.ocr.id }} (and maybe upload) for Python ${{ matrix.python.version }}
+      - name: Plan OCR publication
+        id: publication
         env:
-          NIGHTLY_DATE_SUFFIX: ${{ needs.nightly_coordinate.outputs.nightly_date_suffix }}
+          UPLOAD_TO: ${{ steps.target.outputs.upload_to }}
+          INPUT_RELEASE_TYPE: ${{ inputs.release_type }}
+          INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install "packaging>=24"
+          plan_args=()
+          if [[ "${UPLOAD_TO}" == "none" ]]; then plan_args+=(--force-build); fi
+          if [[ "${{ matrix.platform.arch }}" == "x86_64" && "${{ matrix.python.version }}" == "3.12" ]]; then
+            plan_args+=(--require-sdist)
+          fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${INPUT_RELEASE_TYPE}" == "stable" ]]; then
+            plan_args+=(--release-version "${INPUT_RELEASE_VERSION}")
+          fi
+          python ci/scripts/hf_publication.py plan \
+            --project nemotron-ocr --repo-url "${{ matrix.ocr.url }}" \
+            --source-revision "${{ needs.nightly_coordinate.outputs.ocr_source_revision }}" \
+            --base-version "${{ matrix.ocr.nightly_base_version }}" \
+            --profile "torch${OCR_TORCH_VERSION}/torchvision${OCR_TORCHVISION_VERSION}" \
+            --nightly-suffix "${{ needs.nightly_coordinate.outputs.nightly_date_suffix }}" \
+            --python-tag "${{ matrix.python.tag }}" --arch "${{ matrix.platform.arch }}" \
+            "${plan_args[@]}" --github-output "$GITHUB_OUTPUT"
+
+      - name: Build ${{ matrix.ocr.id }} (and maybe upload) for Python ${{ matrix.python.version }}
+        if: ${{ steps.publication.outputs.should_build == 'true' }}
+        env:
+          NIGHTLY_DATE_SUFFIX: ${{ steps.publication.outputs.nightly_suffix }}
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
           CUDA_HOME: /usr/local/cuda
           BUILD_CPP_EXTENSION: "1"
           BUILD_CPP_FORCE: "1"
-          OCR_TORCH_VERSION: "2.11.0"
-          OCR_TORCHVISION_VERSION: "0.26.0"
+          OCR_SOURCE_REVISION: ${{ steps.publication.outputs.source_revision }}
+          OCR_BUILD_ID: ${{ steps.publication.outputs.build_id }}
           INPUT_RELEASE_TYPE: ${{ inputs.release_type }}
           INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
           TORCH_CUDA_ARCH_LIST: "8.0;8.6;8.9;9.0;10.0;12.0+PTX"
@@ -325,6 +409,8 @@ jobs:
           python ci/scripts/nightly_build_publish.py \
             --repo-id "${{ matrix.ocr.id }}" \
             --repo-url "${{ matrix.ocr.url }}" \
+            --source-revision "${OCR_SOURCE_REVISION}" \
+            --wheel-build-id "${OCR_BUILD_ID}" \
             --work-dir ".work" \
             --dist-dir "dist-out" \
             --project-subdir "nemotron-ocr" \
