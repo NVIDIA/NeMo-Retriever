@@ -4,7 +4,7 @@
 
 This development branch defaults to the Nemotron 3.5 Embed 1B family for local inference. These changes are not part of the documented 26.08.1 release.
 
-This integration remains experimental while the checkpoints require private repository access. Validate retrieval quality on your data before deployment; successful model loading alone is not production retrieval validation.
+This integration remains experimental. Validate retrieval quality on your data before deployment; successful model loading alone is not production retrieval validation.
 
 When you omit the local embedding model, the library selects a checkpoint as follows:
 
@@ -15,7 +15,7 @@ When you omit the local embedding model, the library selects a checkpoint as fol
 
 The default modality remains `text`. Nemotron 3.5 also supports `image` and `text_image` inputs when you explicitly select those modalities.
 
-The prerelease checkpoints require Hugging Face repository access. Set `HF_TOKEN` to a token from an account with access before loading them. Do not include tokens in source files or shared configuration.
+The Nemotron 3.5 Embed 1B checkpoints are public on Hugging Face, so loading them does not require `HF_TOKEN`.
 
 For Nemotron 3.5, local inference uses the checkpoint's processor and retrieval chat template for query and document formatting. Pass unformatted content; do not add `query: ` or `passage: ` yourself. By default, the local backends produce normalized, masked mean-pooled embeddings.
 
